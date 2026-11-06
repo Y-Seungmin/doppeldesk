@@ -39,14 +39,16 @@ browsers and Electron apps their own empty profile folder, which makes them a se
 Explorer and Office cannot be separated this way; use the Sandbox backend for them.
 
 The hidden desktop also shares your clipboard (it is in your window station): when the agent copies, what you had
-copied is replaced, and when it pastes, your clipboard goes into its app. Windows Sandbox has its own clipboard
-(doppeldesk turns clipboard sharing off). A fresh profile may go online
+copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get` and
+`clipboard_set` refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
+environment (for Claude Code: `claude mcp add doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows
+Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. A fresh profile may go online
 on first start (VS Code installs its chat extension). None of this applies to Windows Sandbox, which is a separate
 machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing reaches your desktop.
 
 ## v1 tools
 
-`session_start`, `session_stop`, `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `ui_tree`
+`session_start`, `session_stop`, `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `ui_tree`, `clipboard_get`, `clipboard_set`
 
 ## Layout
 

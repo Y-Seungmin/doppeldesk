@@ -138,6 +138,38 @@ def main():
             print("drag moved 300 px (%s):" % want, bool(dragged), [w["title"] for w in windows(c)][:1]); ok &= bool(dragged)
         else:
             print("drag strip not in ui_tree"); ok = False
+        # The user's own clipboard must not change: compare its change counter only, never its content.
+        # (Copying something yourself while the test runs makes this check fail.)
+        seq0 = ctypes.windll.user32.GetClipboardSequenceNumber()
+        if BACKEND == "sandbox":
+            # The sandbox's own clipboard: round trip, long text in pieces, paste into the form, copy out of it.
+            text = "doppel 클립 😀\ttab"
+            c.call("clipboard_set", text=text)
+            r, _ = c.call("clipboard_get"); got = r["content"][0]["text"]
+            print("clipboard round trip:", got == text); ok &= got == text
+            long = "".join("%04d가" % i for i in range(700))  # 3500 characters: seven pieces
+            c.call("clipboard_set", text=long)
+            r, _ = c.call("clipboard_get"); got = r["content"][0]["text"]
+            print("long clipboard text in pieces:", got == long, len(got)); ok &= got == long
+            c.call("clipboard_set", text="PASTED-HERE")
+            c.call("click", x=w["x"] + w["w"] // 2, y=w["y"] + w["h"] // 2)
+            # ui_tree shows only the first 200 characters of a value, so the form's own ctrl+s file tells what it holds.
+            c.call("key", keys="ctrl+end"); c.call("key", keys="ctrl+v"); c.call("key", keys="ctrl+s")
+            pasted = wait(lambda: open(saved, encoding="utf-8").read().endswith("PASTED-HERE"), 5)
+            print("ctrl+v pasted the clipboard into the form:", bool(pasted)); ok &= bool(pasted)
+            # The .NET Framework text box has no ctrl+a, so select the last line with shift+home.
+            c.call("key", keys="shift+home"); c.call("key", keys="ctrl+c")
+            r, _ = c.call("clipboard_get"); got = r["content"][0]["text"]
+            copied = got == "line 79 tab\therePASTED-HERE"
+            print("ctrl+c in the form reaches clipboard_get:", copied, repr(got[:60])); ok &= copied
+        else:
+            r, _ = c.call("clipboard_get")
+            refused = r.get("isError") and "DOPPEL_SHARED_CLIPBOARD" in r["content"][0]["text"]
+            r, _ = c.call("clipboard_set", text="x")
+            refused &= bool(r.get("isError"))
+            print("clipboard tools refuse on the hidden desktop:", bool(refused)); ok &= bool(refused)
+        untouched = ctypes.windll.user32.GetClipboardSequenceNumber() == seq0
+        print("the user's clipboard did not change:", untouched); ok &= untouched
         if BACKEND == "hidden":
             leaked = [t for t in titles_on_my_desktop() if t in (TITLE, "saved", "done clicked")]
             print("test windows on the user's desktop:", leaked); ok &= not leaked

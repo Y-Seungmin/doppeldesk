@@ -52,6 +52,21 @@ impl Doppel {
         }
     }
 
+    /// The hidden desktop's clipboard is the user's own: reading it could hand the agent whatever the user copied
+    /// (a password), writing it replaces that. Only the user can allow it, in the server's environment.
+    async fn clipboard_allowed(&self) -> Result<(), String> {
+        if let Some(Session::Hidden(_)) = self.session.lock().await.as_ref()
+            && std::env::var(SHARED_CLIPBOARD_ENV).as_deref() != Ok("1")
+        {
+            return Err(format!(
+                "the hidden desktop shares the user's own clipboard, so clipboard_get and clipboard_set are off there; \
+                 type text with type_text instead. The user can allow them by setting {SHARED_CLIPBOARD_ENV}=1 in this \
+                 MCP server's environment. In Windows Sandbox the clipboard is separate and always available."
+            ));
+        }
+        Ok(())
+    }
+
     async fn ask(&self, action: Action, timeout: Duration) -> Result<(doppel_proto::Response, Vec<u8>), String> {
         let mut guard = self.session.lock().await;
         let mb = guard.as_mut().ok_or("no session: call session_start first")?.mailbox();
@@ -69,7 +84,8 @@ Electron and standard controls work, but apps that read the real cursor (games, 
 clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
 (a browser with the same profile) may open its window there instead: launch browsers and Electron apps with their \
 own --user-data-dir (see launch). The clipboard is the user's own: copying (ctrl+c, ctrl+x) replaces what the user \
-had copied, and pasting inserts it, so avoid both unless the user asked for it.";
+had copied, and pasting inserts it, so avoid both unless the user asked for it; clipboard_get and clipboard_set are \
+off here unless the user allowed them.";
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +163,14 @@ pub struct DragArgs {
     #[serde(default)]
     pub button: MouseButton,
 }
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ClipboardSetArgs {
+    pub text: String,
+}
+
+/// Set by the user in the MCP server's environment to let the hidden desktop's clipboard tools work.
+const SHARED_CLIPBOARD_ENV: &str = "DOPPEL_SHARED_CLIPBOARD";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct LaunchArgs {
@@ -297,6 +321,47 @@ this works for drags inside a window (sliders, canvases, text selection, resizin
             Ok(_) => done(format!("scrolled {} at {},{}", a.dy, a.x, a.y)),
             Err(e) => fail(e),
         }
+    }
+
+    #[tool(
+        description = "Read the text on the agent desktop's clipboard (for example after the agent copied something there). \
+Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own."
+    )]
+    async fn clipboard_get(&self) -> CallToolResult {
+        if let Err(e) = self.clipboard_allowed().await {
+            return fail(e);
+        }
+        match self.ask(Action::ClipboardGet, Duration::from_secs(10)).await {
+            Ok((r, _)) => match r.data.get("text").and_then(|t| t.as_str()) {
+                Some(t) => {
+                    let n = r.data.get("chars").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let cut = t.chars().count() as u64;
+                    let note = if n > cut { format!("\n(first {cut} of {n} characters)") } else { String::new() };
+                    done(format!("{t}{note}"))
+                }
+                None => done("(the clipboard holds no text)"),
+            },
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Put text on the agent desktop's clipboard, replacing what is there, so an app can paste it (ctrl+v). \
+Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own."
+    )]
+    async fn clipboard_set(&self, Parameters(a): Parameters<ClipboardSetArgs>) -> CallToolResult {
+        if let Err(e) = self.clipboard_allowed().await {
+            return fail(e);
+        }
+        // The inbox holds 4096 bytes: long text goes in pieces, each after the first appended to the clipboard.
+        let chars: Vec<char> = a.text.chars().collect();
+        let pieces: Vec<String> = if chars.is_empty() { vec![String::new()] } else { chars.chunks(500).map(|c| c.iter().collect()).collect() };
+        for (i, text) in pieces.into_iter().enumerate() {
+            if let Err(e) = self.ask(Action::ClipboardSet { text, append: i > 0 }, Duration::from_secs(10)).await {
+                return fail(e);
+            }
+        }
+        done(format!("clipboard set ({} characters)", chars.len()))
     }
 
     #[tool(

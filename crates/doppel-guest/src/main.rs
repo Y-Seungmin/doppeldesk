@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod clipboard;
 mod hidden_input;
 mod input;
 mod launch;
@@ -109,6 +110,15 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::Launch { command, args } => launch::launch(&command, &args, !hidden).map(|pid| {
             res.data.insert("pid".into(), pid.into());
         }),
+        Action::ClipboardGet => clipboard::get().map(|t| {
+            let text = t.map(|t| {
+                let n = t.chars().count();
+                res.data.insert("chars".into(), n.into());
+                t.chars().take(clipboard::MAX_GET_CHARS).collect::<String>()
+            });
+            res.data.insert("text".into(), text.into());
+        }),
+        Action::ClipboardSet { text, append } => clipboard::set(&text, append),
         Action::ListWindows => windows_list::list().map(|w| {
             res.data.insert("windows".into(), w.into());
         }),

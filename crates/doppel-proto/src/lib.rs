@@ -128,6 +128,13 @@ pub enum Action {
         args: Vec<String>,
     },
     ListWindows,
+    ClipboardGet,
+    /// `append`: add to the text already there (the host sends long text in pieces).
+    ClipboardSet {
+        text: String,
+        #[serde(default)]
+        append: bool,
+    },
     /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6;
     /// `find`: only the controls whose name or id contains this, searched through the whole window.
     UiTree {
