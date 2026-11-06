@@ -74,6 +74,12 @@ python scripts/smoke.py release
 
 Use with an MCP client: command `doppel.exe`, argument `mcp`.
 
+Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
+
+```
+python scripts/package.py
+```
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
