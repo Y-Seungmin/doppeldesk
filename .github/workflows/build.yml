@@ -17,7 +17,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust toolchain
         run: |
@@ -38,7 +38,7 @@ jobs:
       - name: Third-party notices are up to date in the repository
         run: git diff --exit-code -- THIRD-PARTY-NOTICES.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: doppeldesk-windows-x64
           path: dist/*
@@ -51,9 +51,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: doppeldesk-windows-x64
           path: dist
