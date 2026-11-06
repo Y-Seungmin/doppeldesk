@@ -138,6 +138,16 @@ pub struct ScrollArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct DragArgs {
+    pub from_x: i32,
+    pub from_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    #[serde(default)]
+    pub button: MouseButton,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct LaunchArgs {
     /// Program path or name on the agent desktop.
     pub command: String,
@@ -259,6 +269,23 @@ impl Doppel {
         }
         match self.ask(Action::Key { keys: a.keys.clone() }, Duration::from_secs(10)).await {
             Ok(_) => done(format!("pressed {}", a.keys)),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Drag with a mouse button held: press at from, move there in small steps, release at to. On the hidden desktop \
+this works for drags inside a window (sliders, canvases, text selection, resizing panes) but not for drag and drop between windows or apps."
+    )]
+    async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> CallToolResult {
+        let button = match a.button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        let action = Action::Drag { from_x: a.from_x, from_y: a.from_y, to_x: a.to_x, to_y: a.to_y, button };
+        match self.ask(action, Duration::from_secs(10)).await {
+            Ok(_) => done(format!("dragged {},{} -> {},{}", a.from_x, a.from_y, a.to_x, a.to_y)),
             Err(e) => fail(e),
         }
     }

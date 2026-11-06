@@ -125,6 +125,29 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Press on the control under the start point, then moves and the release all to that control, in its client
+/// coordinates (which may leave it), as a real drag does once the control holds the mouse capture. Pointer drags
+/// work this way (sliders, canvases, selection); OLE drag and drop between windows reads the real mouse and does not.
+pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
+    let (target, p0) = at_point(from.0, from.1).ok_or_else(|| format!("no window at {},{}", from.0, from.1))?;
+    *LAST_CLICK.lock().unwrap() = target.0 as usize;
+    let (down, mk) = match button {
+        Button::Left => (0x201, 0x1),
+        Button::Right => (0x204, 0x2),
+        Button::Middle => (0x207, 0x10),
+    };
+    let (ox, oy) = (from.0 - p0.x, from.1 - p0.y); // screen position of the control's client origin
+    post(target, WM_MOUSEMOVE, 0, make_lparam(p0.x, p0.y))?;
+    post(target, down, mk, make_lparam(p0.x, p0.y))?;
+    let steps = crate::input::DRAG_STEPS;
+    for i in 1..=steps {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (x, y) = (from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
+        post(target, WM_MOUSEMOVE, mk, make_lparam(x - ox, y - oy))?;
+    }
+    post(target, down + 1, 0, make_lparam(to.0 - ox, to.1 - oy))
+}
+
 pub fn scroll(x: i32, y: i32, dy: i32) -> Result<(), String> {
     let (target, _) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
     let delta: i16 = if dy > 0 { -120 } else { 120 };

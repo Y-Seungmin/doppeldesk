@@ -11,10 +11,11 @@
 <button id="twice">Double me</button>
 <button id="menu">Right-click me</button>
 <br><input id="field" aria-label="Field" placeholder="type here" size="40">
+<div id="drag" style="width:600px;height:60px;background:#cde;touch-action:none">drag pad</div>
 <div id="pad">scroll area</div>
 <script>
   // Every action ends up in the title, which list_windows can read from outside.
-  const s = { clicks: 0, dbl: 0, ctx: 0, chord: "", text: "", y: 0 };
+  const s = { clicks: 0, dbl: 0, ctx: 0, chord: "", text: "", y: 0, drag: 0 };
   const show = () => document.title = "dd-test " + JSON.stringify(s);
   press.onclick = () => { s.clicks++; show(); };
   twice.ondblclick = () => { s.dbl++; show(); };
@@ -23,6 +24,10 @@
   document.onkeydown = e => {
     if (e.ctrlKey && e.key.toLowerCase() === "k") { s.chord = "ctrl+k"; e.preventDefault(); show(); }
   };
+  let x0 = null;
+  drag.onpointerdown = e => { x0 = e.clientX; drag.setPointerCapture(e.pointerId); };
+  // In screen pixels, as the agent gave them (CSS pixels are smaller when Windows scaling is above 100%).
+  drag.onpointerup = e => { if (x0 !== null) { s.drag = Math.round((e.clientX - x0) * devicePixelRatio); x0 = null; show(); } };
   addEventListener("scroll", () => { s.y = Math.round(scrollY); show(); });
   show();
 </script>

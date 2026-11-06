@@ -107,6 +107,12 @@ def edge(c):
           repr((page_state(c) or {}).get("text")))
     c.call("key", keys="ctrl+k")
     check("edge: ctrl+k reaches the page", wait(lambda: (page_state(c) or {}).get("chord") == "ctrl+k", 5))
+    r, _ = c.call("ui_tree", window="dd-test", find="drag pad")
+    pad = re.search(r'\[(-?\d+),(-?\d+),(\d+),(\d+)\]', r["content"][0]["text"])
+    if check("edge: drag pad in ui_tree", pad, r["content"][0]["text"].strip()[:100]):
+        px, py, pw, ph = map(int, pad.groups())
+        c.call("drag", from_x=px + 50, from_y=py + ph // 2, to_x=px + 350, to_y=py + ph // 2)
+        check("edge: drag moved 300 px", wait(lambda: (page_state(c) or {}).get("drag") == 300, 5), "drag=%s" % (page_state(c) or {}).get("drag"))
     c.call("scroll", x=press[0], y=press[1] + 300, dy=10)
     check("edge: scroll", wait(lambda: (page_state(c) or {}).get("y", 0) > 0, 5), "y=%s" % (page_state(c) or {}).get("y"))
     shot(c, "edge-2-after")

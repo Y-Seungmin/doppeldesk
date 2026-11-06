@@ -24,6 +24,9 @@ $t = New-Object Windows.Forms.TextBox; $t.Multiline = $true; $t.AcceptsReturn = 
 $t.ScrollBars = 'Vertical'; $t.Dock = 'Fill'; $t.Font = New-Object Drawing.Font('Consolas', 14); $f.Controls.Add($t)
 $b = New-Object Windows.Forms.Button; $b.Text = 'Done'; $b.Name = 'doneButton'; $b.Dock = 'Bottom'; $b.Height = 40
 $b.Add_Click({ $f.Text = 'done clicked' }); $f.Controls.Add($b)
+$d = New-Object Windows.Forms.Label; $d.Text = 'drag strip'; $d.Dock = 'Top'; $d.Height = 40; $d.BackColor = 'LightSteelBlue'
+$d.Add_MouseDown({ $script:x0 = $_.X })
+$d.Add_MouseUp({ $f.Text = 'dragged ' + [math]::Round(($_.X - $script:x0) / $d.Width, 3) }); $f.Controls.Add($d)
 $f.Add_KeyDown({ if ($_.Control -and $_.KeyCode -eq 'S') {
   [IO.File]::WriteAllText('%s', $t.Text, (New-Object Text.UTF8Encoding $false))
   $f.Text = 'saved'; $_.SuppressKeyPress = $true } })
@@ -123,11 +126,23 @@ def main():
             c.call("click", x=x + bw // 2, y=y + bh // 2)
             clicked = wait(lambda: form(c, "done clicked"), 5)
             print("click at the ui_tree rectangle pressed Done:", bool(clicked)); ok &= bool(clicked)
+        # Drag 300 px along the strip at the top of the form. The form is not DPI aware, so it reports the distance as
+        # a share of the strip's width, which is the same in its pixels and in the screen's.
+        r, _ = c.call("ui_tree", window="done clicked", find="drag strip")
+        strip = re.search(r'\[(-?\d+),(-?\d+),(\d+),(\d+)\]', r["content"][0]["text"])
+        if strip:
+            sx, sy, sw, sh = map(int, strip.groups())
+            c.call("drag", from_x=sx + 50, from_y=sy + sh // 2, to_x=sx + 350, to_y=sy + sh // 2)
+            want = "dragged %s" % round(300 / sw, 3)
+            dragged = wait(lambda: form(c, want), 5)
+            print("drag moved 300 px (%s):" % want, bool(dragged), [w["title"] for w in windows(c)][:1]); ok &= bool(dragged)
+        else:
+            print("drag strip not in ui_tree"); ok = False
         if BACKEND == "hidden":
             leaked = [t for t in titles_on_my_desktop() if t in (TITLE, "saved", "done clicked")]
             print("test windows on the user's desktop:", leaked); ok &= not leaked
         r, _ = c.call("key", keys="alt+f4"); ok &= not r.get("isError")
-        gone = wait(lambda: not form(c, "saved") and not form(c, "done clicked"), 10)
+        gone = wait(lambda: not any(w["title"] in ("saved", "done clicked") or w["title"].startswith("dragged") for w in windows(c)), 10)
         print("window closed by alt+f4:", gone); ok &= gone
     c.call("session_stop")
     c.p.stdin.close(); c.p.wait(10)

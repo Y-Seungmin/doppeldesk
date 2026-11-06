@@ -79,10 +79,14 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::TypeText { text } if hidden => hidden_input::type_text(&text),
         Action::Key { keys } if hidden => hidden_input::key(&keys),
         Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
+        Action::Drag { from_x, from_y, to_x, to_y, button } if hidden => hidden_input::drag((from_x, from_y), (to_x, to_y), button),
         Action::Click { x, y, button, double } => input::click(x, y, button, double).map_err(|e| e.to_string()),
         Action::TypeText { text } => input::type_text(&text),
         Action::Key { keys } => input::key(&keys),
         Action::Scroll { x, y, dy } => input::scroll(x, y, dy).map_err(|e| e.to_string()),
+        Action::Drag { from_x, from_y, to_x, to_y, button } => {
+            input::drag((from_x, from_y), (to_x, to_y), button).map_err(|e| e.to_string())
+        }
         Action::Launch { command, args } => launch::launch(&command, &args, !hidden).map(|pid| {
             res.data.insert("pid".into(), pid.into());
         }),

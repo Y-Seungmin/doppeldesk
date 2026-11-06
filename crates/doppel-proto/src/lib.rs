@@ -36,6 +36,15 @@ pub enum Action {
     Key { keys: String },
     /// Wheel notches at (x, y); positive `dy` scrolls down.
     Scroll { x: i32, y: i32, dy: i32 },
+    /// Press at (from_x, from_y), move to (to_x, to_y) in small steps, release.
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        button: Button,
+    },
     Launch {
         command: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

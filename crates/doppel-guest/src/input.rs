@@ -79,6 +79,27 @@ pub fn type_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Steps a drag moves in, 10 ms apart: enough for apps that only start dragging past a threshold.
+pub const DRAG_STEPS: i32 = 20;
+
+/// Press, move the real cursor in steps, release.
+pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> windows::core::Result<()> {
+    let (down, up) = match button {
+        Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    unsafe { SetCursorPos(from.0, from.1)? };
+    send(down)?;
+    for i in 1..=DRAG_STEPS {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (x, y) = (from.0 + (to.0 - from.0) * i / DRAG_STEPS, from.1 + (to.1 - from.1) * i / DRAG_STEPS);
+        unsafe { SetCursorPos(x, y)? };
+    }
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    send(up)
+}
+
 /// Wheel at (x, y), one WHEEL_DELTA (120) event per notch like a real wheel: controls such as the Edit box scroll
 /// at most a page per event, so one big delta would be cut short. Positive `dy` scrolls down (negative delta).
 pub fn scroll(x: i32, y: i32, dy: i32) -> windows::core::Result<()> {
