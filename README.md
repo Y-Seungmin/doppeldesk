@@ -80,6 +80,10 @@ Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sh
 python scripts/package.py
 ```
 
+GitHub Actions (`.github/workflows/build.yml`) runs clippy, the unit tests and the same packaging on every push and
+pull request and keeps the zip as an artifact. Pushing a tag `v<version>` that matches `Cargo.toml` publishes a GitHub
+release with the zip and its `.sha256`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
