@@ -5,9 +5,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    GetKeyState, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, SetCursorPos};
 
 fn send_all(inputs: &[INPUT]) -> windows::core::Result<()> {
     if unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize != inputs.len() {
@@ -49,11 +49,13 @@ pub fn key(chord: &str) -> Result<(), String> {
     send_all(&inputs).map_err(|e| e.to_string())
 }
 
-/// Type text as Unicode key events, so any layout or language works. Newline and tab are sent as the real keys
+/// Type text as Unicode key events, so any layout or language works (in a console, as real keys where the layout has
+/// them: see console_in_front). Newline and tab are sent as the real keys
 /// (many controls ignore a Unicode U+000A), and CR is dropped so "\r\n" gives one Enter.
 pub fn type_text(text: &str) -> Result<(), String> {
     const ENTER: Key = Key { vk: 0x0D, extended: false };
     const TAB: Key = Key { vk: 0x09, extended: false };
+    let console = console_in_front();
     let mut inputs = Vec::new();
     for c in text.chars() {
         match c {
@@ -62,13 +64,21 @@ pub fn type_text(text: &str) -> Result<(), String> {
                 let k = if c == '\n' { ENTER } else { TAB };
                 inputs.extend([vk_event(k, false), vk_event(k, true)]);
             }
-            _ => {
-                let mut units = [0u16; 2];
-                for &u in c.encode_utf16(&mut units).iter() {
-                    inputs.push(kbd(0, u, KEYEVENTF_UNICODE));
-                    inputs.push(kbd(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            _ if console => match layout_key(c) {
+                Some((vk, shift)) => {
+                    const SHIFT: Key = Key { vk: 0x10, extended: false };
+                    let k = Key { vk, extended: false };
+                    if shift {
+                        inputs.push(vk_event(SHIFT, false));
+                    }
+                    inputs.extend([vk_event(k, false), vk_event(k, true)]);
+                    if shift {
+                        inputs.push(vk_event(SHIFT, true));
+                    }
                 }
-            }
+                None => push_unicode(&mut inputs, c),
+            },
+            _ => push_unicode(&mut inputs, c),
         }
     }
     // Small batches with a pause, so slow apps keep up instead of dropping characters.
@@ -77,6 +87,39 @@ pub fn type_text(text: &str) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Ok(())
+}
+
+fn push_unicode(inputs: &mut Vec<INPUT>, c: char) {
+    let mut units = [0u16; 2];
+    for &u in c.encode_utf16(&mut units).iter() {
+        inputs.push(kbd(0, u, KEYEVENTF_UNICODE));
+        inputs.push(kbd(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+}
+
+/// A console window in front. PowerShell's line editor (PSReadLine) drops Unicode key events (VK_PACKET), so
+/// there text goes in as the layout's real keys where it can.
+fn console_in_front() -> bool {
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) } as usize;
+    String::from_utf16_lossy(&name[..n]) == "ConsoleWindowClass"
+}
+
+/// The key and Shift state that type `c` on the current layout, or None if it needs Ctrl/Alt or is not on it.
+fn layout_key(c: char) -> Option<(u16, bool)> {
+    let mut units = [0u16; 2];
+    let [u] = c.encode_utf16(&mut units) else { return None };
+    let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
+    plan_key(unsafe { VkKeyScanW(*u) }, caps && c.is_ascii_alphabetic())
+}
+
+/// VkKeyScanW's answer to (vk, shift): -1 is "not on the layout", modifier bits above Shift need Ctrl/Alt.
+/// Caps Lock flips Shift for letters.
+fn plan_key(scan: i16, caps_letter: bool) -> Option<(u16, bool)> {
+    if scan == -1 || (scan >> 8) & !1 != 0 {
+        return None;
+    }
+    Some(((scan & 0xff) as u16, ((scan >> 8) & 1 != 0) ^ caps_letter))
 }
 
 /// Steps a drag moves in, 10 ms apart: enough for apps that only start dragging past a threshold.
@@ -130,4 +173,19 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> windows::core::Res
         send(up)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_key;
+
+    #[test]
+    fn plans_layout_keys() {
+        assert_eq!(plan_key(0x41, false), Some((0x41, false))); // a
+        assert_eq!(plan_key(0x141, false), Some((0x41, true))); // A
+        assert_eq!(plan_key(0x41, true), Some((0x41, true))); // a with Caps Lock on needs Shift
+        assert_eq!(plan_key(0x131, false), Some((0x31, true))); // !
+        assert_eq!(plan_key(0x631, false), None); // needs Ctrl+Alt (AltGr)
+        assert_eq!(plan_key(-1, false), None);
+    }
 }
