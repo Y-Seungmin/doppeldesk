@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{Action, INBOX_NAME, READY_NAME, Request, Response, empty_inbox, encode_inbox, response_name};
+use doppel_proto::READY_NAME;
+
+use crate::mailbox::Mailbox;
 
 const SANDBOX_PROCESSES: [&str; 4] =
     ["WindowsSandboxRemoteSession.exe", "WindowsSandboxServer.exe", "WindowsSandbox.exe", "WindowsSandboxClient.exe"];
@@ -18,8 +20,7 @@ pub struct Options {
 }
 
 pub struct Sandbox {
-    mailbox: PathBuf,
-    seq: u64,
+    pub mailbox: Mailbox,
     pub boot: Duration,
 }
 
@@ -80,19 +81,17 @@ impl Sandbox {
         // Outside OneDrive and similar sync folders, which would fight over the mailbox.
         let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
         let work = PathBuf::from(local).join("doppeldesk").join("sandbox");
-        let (tools, mailbox) = (work.join("tools"), work.join("mailbox"));
+        let tools = work.join("tools");
         let _ = std::fs::remove_dir_all(&work);
-        for d in [&tools, &mailbox] {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
+        std::fs::create_dir_all(&tools).map_err(|e| format!("{}: {e}", tools.display()))?;
         std::fs::copy(&guest, tools.join("doppel-guest.exe")).map_err(|e| e.to_string())?;
-        std::fs::write(mailbox.join(INBOX_NAME), empty_inbox()).map_err(|e| e.to_string())?; // before boot, see proto
+        let mailbox = Mailbox::create(work.join("mailbox"))?; // before boot, see proto
         let config = work.join("doppeldesk.wsb");
-        std::fs::write(&config, wsb(&tools, &mailbox, &o)).map_err(|e| e.to_string())?;
+        std::fs::write(&config, wsb(&tools, mailbox.dir(), &o)).map_err(|e| e.to_string())?;
 
         let t0 = Instant::now();
         Command::new(exe()).arg(&config).spawn().map_err(|e| format!("could not start Windows Sandbox: {e}"))?;
-        let ready = mailbox.join(READY_NAME);
+        let ready = mailbox.dir().join(READY_NAME);
         while !ready.exists() {
             if t0.elapsed() > BOOT_TIMEOUT {
                 stop();
@@ -100,47 +99,8 @@ impl Sandbox {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Ok(Sandbox { mailbox, seq: 0, boot: t0.elapsed() })
+        Ok(Sandbox { mailbox, boot: t0.elapsed() })
     }
-
-    /// One request at a time (the caller holds the session lock).
-    pub async fn request(&mut self, action: Action, timeout: Duration) -> Result<Response, String> {
-        self.seq += 1;
-        let raw = encode_inbox(&Request { seq: self.seq, action })?;
-        write_in_place(&self.mailbox.join(INBOX_NAME), &raw).map_err(|e| format!("inbox: {e}"))?;
-        let res = self.mailbox.join(response_name(self.seq));
-        let t0 = Instant::now();
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&res) {
-                let _ = std::fs::remove_file(&res);
-                let r: Response = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
-                return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
-            }
-            if t0.elapsed() > timeout {
-                return Err(format!("no reply from the sandbox within {} s", timeout.as_secs()));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    pub fn take_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        if name.contains(['/', '\\']) || name.starts_with('.') {
-            return Err(format!("unexpected file name from guest: {name}"));
-        }
-        let path = self.mailbox.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        Ok(bytes)
-    }
-}
-
-/// Overwrite the existing file from offset 0 without truncating or replacing it (see doppel-proto).
-fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(raw)?;
-    f.sync_all()
 }
 
 /// Close every Windows Sandbox process. There is no API for one instance, and only one can run anyway.

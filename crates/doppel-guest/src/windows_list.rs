@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -39,27 +39,37 @@ pub fn find(title: &str) -> Result<HWND, String> {
         .ok_or_else(|| format!("no window title contains {title:?} (see list_windows)"))
 }
 
-/// Front-to-back (EnumWindows gives Z order).
-pub fn list() -> Result<Vec<Value>, String> {
+/// Visible, uncloaked top-level windows on this thread's desktop, front to back (EnumWindows gives Z order).
+/// `titled` also drops untitled ones (menus, tooltips), which a screenshot still needs.
+pub fn visible(titled: bool) -> Vec<HWND> {
     let mut all: Vec<HWND> = Vec::new();
-    unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }.map_err(|e| e.to_string())?;
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) };
+    all.retain(|&hwnd| unsafe {
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        IsWindowVisible(hwnd).as_bool() && cloaked == 0 && (!titled || GetWindowTextLengthW(hwnd) > 0)
+    });
+    all
+}
+
+/// The foreground window if it is on this desktop, else the front-most titled, not minimized window. On the
+/// hidden desktop GetForegroundWindow can name a window of the user's own desktop, which must not be used.
+pub fn foreground() -> Option<HWND> {
+    let wins = visible(true);
     let fg = unsafe { GetForegroundWindow() };
+    if wins.contains(&fg) {
+        return Some(fg);
+    }
+    wins.into_iter().find(|&h| unsafe { !IsIconic(h).as_bool() })
+}
+
+pub fn list() -> Result<Vec<Value>, String> {
+    let fg = foreground();
     let mut out = Vec::new();
-    for hwnd in all {
+    for hwnd in visible(true) {
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                continue;
-            }
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-            if cloaked != 0 {
-                continue;
-            }
             let mut buf = [0u16; 512];
-            let n = GetWindowTextW(hwnd, &mut buf);
-            if n <= 0 {
-                continue;
-            }
+            let n = GetWindowTextW(hwnd, &mut buf).max(0);
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let mut pid = 0u32;
@@ -71,7 +81,7 @@ pub fn list() -> Result<Vec<Value>, String> {
                 "process": process_name(pid),
                 "x": r.left, "y": r.top, "w": r.right - r.left, "h": r.bottom - r.top,
                 "minimized": IsIconic(hwnd).as_bool(),
-                "foreground": hwnd == fg,
+                "foreground": Some(hwnd) == fg,
             }));
         }
     }

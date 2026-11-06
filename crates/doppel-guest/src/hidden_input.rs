@@ -1,0 +1,214 @@
+//! Input on the hidden desktop (Windows Home backend). SendInput and SetCursorPos act on the user's own desktop,
+//! so nothing here calls them: every action is a window message to the control under the point or with focus.
+//! What follows from that (measured in the spike, see README):
+//!   - Chromium/Electron and most controls take coordinates from the message, so clicks work.
+//!   - Standard Win32 buttons get BM_CLICK, which does not depend on the cursor.
+//!   - Apps that read the real cursor (GetCursorPos) or raw input, such as Tk and games, do not see clicks.
+
+use std::sync::Mutex;
+
+use doppel_proto::{Button, Key, parse_chord};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
+    GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+    PostMessageW, WS_EX_TRANSPARENT,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
+};
+
+const WM_KEYDOWN: u32 = 0x100;
+const WM_KEYUP: u32 = 0x101;
+const WM_CHAR: u32 = 0x102;
+const WM_SYSKEYDOWN: u32 = 0x104;
+const WM_SYSKEYUP: u32 = 0x105;
+const WM_MOUSEMOVE: u32 = 0x200;
+const WM_MOUSEWHEEL: u32 = 0x20A;
+const BM_CLICK: u32 = 0xF5;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12; // alt
+
+/// The control the last click went to, so typing right after a click lands there.
+static LAST_CLICK: Mutex<usize> = Mutex::new(0);
+
+fn hwnd(v: usize) -> HWND {
+    HWND(v as *mut _)
+}
+
+fn post(h: HWND, msg: u32, w: usize, l: isize) -> Result<(), String> {
+    unsafe { PostMessageW(Some(h), msg, WPARAM(w), LPARAM(l)) }.map_err(|e| format!("PostMessage: {e}"))
+}
+
+/// Synchronous, so text arrives in order and the call returns once the app has handled it.
+fn send(h: HWND, msg: u32, w: usize, l: isize) {
+    unsafe { SendMessageTimeoutW(h, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, None) };
+}
+
+fn make_lparam(x: i32, y: i32) -> isize {
+    ((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize
+}
+
+/// Deepest visible child under screen point (x, y), and the point in its client coordinates. Click-through
+/// windows (WS_EX_TRANSPARENT overlays) are passed over, as the real hit test does.
+fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
+    let top = crate::windows_list::visible(false).into_iter().find(|&h| unsafe {
+        let mut r = RECT::default();
+        let click_through = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+        !click_through
+            && !IsIconic(h).as_bool()
+            && GetWindowRect(h, &mut r).is_ok()
+            && x >= r.left
+            && x < r.right
+            && y >= r.top
+            && y < r.bottom
+    })?;
+    let mut h = top;
+    loop {
+        let mut p = POINT { x, y };
+        let _ = unsafe { ScreenToClient(h, &mut p) };
+        let c = unsafe { ChildWindowFromPointEx(h, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+        if c.is_invalid() || c == h {
+            return Some((h, p));
+        }
+        h = c;
+    }
+}
+
+fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Where keys go: the focus of the front window's thread, else the last clicked control, else the front window.
+fn focus_target() -> Result<HWND, String> {
+    let top = crate::windows_list::foreground().ok_or("no window on the agent desktop to type into")?;
+    let tid = unsafe { GetWindowThreadProcessId(top, None) };
+    let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.is_invalid() {
+        return Ok(gti.hwndFocus);
+    }
+    let last = hwnd(*LAST_CLICK.lock().unwrap());
+    if unsafe { IsWindow(Some(last)) }.as_bool() && unsafe { GetAncestor(last, GA_ROOT) } == top {
+        return Ok(last);
+    }
+    Ok(top)
+}
+
+pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String> {
+    let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    *LAST_CLICK.lock().unwrap() = target.0 as usize;
+    // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    let _ = unsafe { SetWindowPos(root, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    if button == Button::Left && class_name(target).eq_ignore_ascii_case("button") {
+        for _ in 0..if double { 2 } else { 1 } {
+            post(target, BM_CLICK, 0, 0)?;
+        }
+        return Ok(());
+    }
+    let (down, mk) = match button {
+        Button::Left => (0x201, 0x1),
+        Button::Right => (0x204, 0x2),
+        Button::Middle => (0x207, 0x10),
+    };
+    let l = make_lparam(p.x, p.y);
+    post(target, WM_MOUSEMOVE, 0, l)?;
+    post(target, down, mk, l)?;
+    post(target, down + 1, 0, l)?;
+    if double {
+        post(target, down + 2, mk, l)?; // a real double click's second press arrives as *BUTTONDBLCLK
+        post(target, down + 1, 0, l)?;
+    }
+    Ok(())
+}
+
+pub fn scroll(x: i32, y: i32, dy: i32) -> Result<(), String> {
+    let (target, _) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    let delta: i16 = if dy > 0 { -120 } else { 120 };
+    for _ in 0..dy.unsigned_abs().min(100) {
+        post(target, WM_MOUSEWHEEL, (delta as u16 as usize) << 16, make_lparam(x, y))?; // wheel lParam is in screen pixels
+    }
+    Ok(())
+}
+
+fn key_lparam(k: Key, up: bool, alt: bool) -> isize {
+    let scan = unsafe { MapVirtualKeyW(k.vk as u32, MAPVK_VK_TO_VSC) };
+    let mut l = 1 | (scan & 0xFF) << 16;
+    if k.extended {
+        l |= 1 << 24;
+    }
+    if alt {
+        l |= 1 << 29;
+    }
+    if up {
+        l |= 3 << 30;
+    }
+    l as i32 as isize
+}
+
+/// Typed text goes in as WM_CHAR (one per UTF-16 unit); Enter and Tab as the key down / char / up a real key makes.
+pub fn type_text(text: &str) -> Result<(), String> {
+    let target = focus_target()?;
+    for c in text.chars() {
+        match c {
+            '\r' => {}
+            '\n' | '\t' => {
+                let k = Key { vk: if c == '\n' { 0x0D } else { 0x09 }, extended: false };
+                send(target, WM_KEYDOWN, k.vk as usize, key_lparam(k, false, false));
+                send(target, WM_CHAR, if c == '\n' { 0x0D } else { 0x09 }, key_lparam(k, false, false));
+                send(target, WM_KEYUP, k.vk as usize, key_lparam(k, true, false));
+            }
+            _ => {
+                let mut units = [0u16; 2];
+                for &u in c.encode_utf16(&mut units).iter() {
+                    send(target, WM_CHAR, u as usize, 1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Posted key messages do not change the keyboard state apps read for modifiers (GetKeyState), so for the length
+/// of the chord this thread shares the target's input state and sets the modifiers in it.
+pub fn key(chord: &str) -> Result<(), String> {
+    let keys = parse_chord(chord)?;
+    let target = focus_target()?;
+    let has = |vk| keys.iter().any(|k| k.vk == vk);
+    let sys = has(VK_MENU) && !has(VK_CONTROL); // alt chords travel as WM_SYSKEY*, as from a real keyboard
+    let (down, up) = if sys { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
+    unsafe {
+        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(target, None));
+        let attached = me != them && AttachThreadInput(me, them, true).as_bool();
+        let mut saved = [0u8; 256];
+        let _ = GetKeyboardState(&mut saved);
+        let mut state = saved;
+        for k in &keys {
+            state[k.vk as usize] |= 0x80;
+            // The generic modifier and its left variant: apps check either.
+            match k.vk {
+                0x10 => state[0xA0] |= 0x80,
+                0x11 => state[0xA2] |= 0x80,
+                0x12 => state[0xA4] |= 0x80,
+                _ => {}
+            }
+        }
+        let _ = SetKeyboardState(&state);
+        let mut result = Ok(());
+        for &k in &keys {
+            result = result.and(post(target, down, k.vk as usize, key_lparam(k, false, sys)));
+        }
+        for &k in keys.iter().rev() {
+            result = result.and(post(target, up, k.vk as usize, key_lparam(k, true, sys)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150)); // let the app read the state while handling them
+        let _ = SetKeyboardState(&saved);
+        if attached {
+            let _ = AttachThreadInput(me, them, false);
+        }
+        result
+    }
+}

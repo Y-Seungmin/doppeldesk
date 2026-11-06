@@ -10,7 +10,6 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     UIA_ValuePatternId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// Enough for a busy dialog; a browser page can have thousands, so the agent narrows with depth instead.
 const MAX_NODES: usize = 800;
@@ -41,11 +40,8 @@ struct Walk {
 pub fn tree(window: Option<&str>, depth: u32) -> Result<Tree, String> {
     let hwnd = match window {
         Some(t) => crate::windows_list::find(t)?,
-        None => unsafe { GetForegroundWindow() },
+        None => crate::windows_list::foreground().ok_or("no window on the agent desktop; pass window=<title>")?,
     };
-    if hwnd.is_invalid() {
-        return Err("no foreground window; pass window=<title>".into());
-    }
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
         let root = uia.ElementFromHandle(HWND(hwnd.0)).map_err(|e| format!("window: {e}"))?;

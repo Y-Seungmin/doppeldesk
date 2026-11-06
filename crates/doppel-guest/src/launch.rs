@@ -1,5 +1,7 @@
 //! Start a program on the agent desktop. CreateProcess (std::process::Command) first, which finds names on PATH;
 //! if that finds nothing, ShellExecuteEx, which also knows App Paths (msedge, ...), URLs and documents.
+//! Not on the hidden desktop: the shell may hand the request to a process on the user's desktop (a running
+//! browser, Explorer), and the window would open on the user's screen.
 
 use std::io::ErrorKind;
 
@@ -10,10 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR};
 
 /// Process id, or None when the shell handed the request to an already running process.
-pub fn launch(command: &str, args: &[String]) -> Result<Option<u32>, String> {
+/// The child inherits this process's desktop, so on the hidden desktop it opens there.
+pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Option<u32>, String> {
     match std::process::Command::new(command).args(args).spawn() {
         Ok(child) => Ok(Some(child.id())),
-        Err(e) if e.kind() == ErrorKind::NotFound => shell_execute(command, args).map_err(|se| format!("{command}: {e}; shell: {se}")),
+        Err(e) if e.kind() == ErrorKind::NotFound && allow_shell => shell_execute(command, args).map_err(|se| format!("{command}: {e}; shell: {se}")),
         Err(e) => Err(format!("{command}: {e}")),
     }
 }

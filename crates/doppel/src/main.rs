@@ -3,6 +3,8 @@
 //!
 //! Usage: doppel mcp | doppel --version
 
+mod hidden;
+mod mailbox;
 mod sandbox;
 mod tools;
 

@@ -13,33 +13,61 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use crate::hidden::Hidden;
+use crate::mailbox::Mailbox;
 use crate::sandbox::{self, Sandbox};
+
+pub enum Session {
+    Sandbox(Sandbox),
+    Hidden(Hidden),
+}
+
+impl Session {
+    fn mailbox(&mut self) -> &mut Mailbox {
+        match self {
+            Session::Sandbox(s) => &mut s.mailbox,
+            Session::Hidden(h) => &mut h.mailbox,
+        }
+    }
+
+    /// Dropping a Hidden session kills its job; a Sandbox has to be closed by hand.
+    fn stop(self) {
+        if let Session::Sandbox(_) = self {
+            sandbox::stop();
+        }
+    }
+}
 
 /// One agent desktop per server. The lock also keeps one mailbox request in flight at a time.
 #[derive(Clone, Default)]
 pub struct Doppel {
-    session: Arc<Mutex<Option<Sandbox>>>,
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 impl Doppel {
-    /// Called when the MCP client goes away, so no sandbox is left running.
+    /// Called when the MCP client goes away, so no agent desktop is left running.
     pub async fn shutdown(&self) {
-        if self.session.lock().await.take().is_some() {
-            sandbox::stop();
+        if let Some(s) = self.session.lock().await.take() {
+            s.stop();
         }
     }
 
     async fn ask(&self, action: Action, timeout: Duration) -> Result<(doppel_proto::Response, Vec<u8>), String> {
         let mut guard = self.session.lock().await;
-        let sb = guard.as_mut().ok_or("no session: call session_start first")?;
-        let r = sb.request(action, timeout).await?;
+        let mb = guard.as_mut().ok_or("no session: call session_start first")?.mailbox();
+        let r = mb.request(action, timeout).await?;
         let file = match r.data.get("file").and_then(|f| f.as_str()) {
-            Some(name) => sb.take_file(name)?,
+            Some(name) => mb.take_file(name)?,
             None => Vec::new(),
         };
         Ok((r, file))
     }
 }
+
+const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in as window messages, so browsers, \
+Electron and standard controls work, but apps that read the real cursor (games, some custom-drawn UIs) may ignore \
+clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
+(a browser with the same profile) may open its window there instead.";
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -137,8 +165,10 @@ impl Doppel {
     #[tool(description = "Start the agent's own desktop. Nothing appears on the user's screen. Takes 10-60 s the first time.")]
     async fn session_start(&self, Parameters(a): Parameters<SessionStartArgs>) -> CallToolResult {
         let mut guard = self.session.lock().await;
-        if let Some(sb) = guard.as_ref() {
-            return done(format!("already running (sandbox, booted in {:.1} s)", sb.boot.as_secs_f64()));
+        match guard.as_ref() {
+            Some(Session::Sandbox(s)) => return done(format!("already running (sandbox, booted in {:.1} s)", s.boot.as_secs_f64())),
+            Some(Session::Hidden(h)) => return done(format!("already running (hidden desktop, ready in {:.1} s)", h.boot.as_secs_f64())),
+            None => {}
         }
         let use_sandbox = match a.backend {
             BackendChoice::Sandbox => true,
@@ -146,13 +176,20 @@ impl Doppel {
             BackendChoice::Auto => sandbox::available(),
         };
         if !use_sandbox {
-            return fail("the hidden-desktop backend (Windows Home) is not implemented yet; Windows Sandbox is needed for now");
+            return match Hidden::start().await {
+                Ok(h) => {
+                    let msg = format!("{HIDDEN_LIMITS}\nready in {:.1} s", h.boot.as_secs_f64());
+                    *guard = Some(Session::Hidden(h));
+                    done(msg)
+                }
+                Err(e) => fail(e),
+            };
         }
         let opts = sandbox::Options { network: a.network.unwrap_or(true), memory_mb: a.memory_mb.unwrap_or(4096) };
         match Sandbox::start(opts).await {
             Ok(sb) => {
                 let msg = format!("sandbox ready in {:.1} s", sb.boot.as_secs_f64());
-                *guard = Some(sb);
+                *guard = Some(Session::Sandbox(sb));
                 done(msg)
             }
             Err(e) => fail(e),
@@ -161,11 +198,13 @@ impl Doppel {
 
     #[tool(description = "Stop the agent desktop and throw it away.")]
     async fn session_stop(&self) -> CallToolResult {
-        if self.session.lock().await.take().is_none() {
-            return done("no session was running");
+        match self.session.lock().await.take() {
+            Some(s) => {
+                s.stop();
+                done("stopped")
+            }
+            None => done("no session was running"),
         }
-        sandbox::stop();
-        done("stopped")
     }
 
     #[tool(description = "Capture the agent desktop as JPEG.")]

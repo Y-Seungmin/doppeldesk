@@ -1,12 +1,15 @@
-//! Runs inside Windows Sandbox (started by the .wsb logon command). Reads `inbox.json` in place,
-//! writes `res-<seq>.json` through a temp file + rename. See `doppel-proto` for why.
+//! Runs inside Windows Sandbox (started by the .wsb logon command), or on the hidden desktop the host creates on
+//! Windows Home (`--hidden`). Reads `inbox.json` in place, writes `res-<seq>.json` through a temp file + rename.
+//! See `doppel-proto` for why.
 //!
-//! Usage: doppel-guest [mailbox dir]   (default C:\agent\mailbox)
+//! Usage: doppel-guest [mailbox dir] [--hidden]   (default C:\agent\mailbox)
+//! `--hidden` never uses SendInput or SetCursorPos, which would act on the user's own desktop.
 
 // No console window: it would sit on the agent's desktop and cover the apps it works with.
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod hidden_input;
 mod input;
 mod launch;
 mod ui_tree;
@@ -28,8 +31,10 @@ fn main() {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    let dir = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\agent\mailbox"));
-    let ready = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "user": std::env::var("USERNAME").ok() });
+    let hidden = std::env::args().skip(1).any(|a| a == "--hidden");
+    let dir = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let dir = dir.unwrap_or_else(|| PathBuf::from(r"C:\agent\mailbox"));
+    let ready = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "user": std::env::var("USERNAME").ok(), "hidden": hidden });
     put(&dir, READY_NAME, &ready);
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
@@ -37,7 +42,7 @@ fn main() {
         if let Some(raw) = read_shared(&inbox) {
             let reply = match decode_inbox(&raw, done) {
                 Inbox::Idle => None,
-                Inbox::New(req) => Some(handle(&dir, req.seq, req.action)),
+                Inbox::New(req) => Some(handle(&dir, req.seq, req.action, hidden)),
                 Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
             };
             if let Some(res) = reply {
@@ -49,14 +54,14 @@ fn main() {
     }
 }
 
-fn handle(dir: &Path, seq: u64, action: Action) -> Response {
+fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
     let outcome: Result<(), String> = match action {
         Action::Ping => Ok(()),
         Action::Screenshot { scale, quality } => {
             let name = format!("shot-{seq:06}.jpg");
             let tmp = dir.join(format!(".tmp-{name}"));
-            capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80))
+            capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80), hidden)
                 .map_err(|e| e.to_string())
                 .and_then(|shot| {
                     fs::rename(&tmp, dir.join(&name)).map_err(|e| e.to_string())?;
@@ -70,11 +75,15 @@ fn handle(dir: &Path, seq: u64, action: Action) -> Response {
                     Ok(())
                 })
         }
+        Action::Click { x, y, button, double } if hidden => hidden_input::click(x, y, button, double),
+        Action::TypeText { text } if hidden => hidden_input::type_text(&text),
+        Action::Key { keys } if hidden => hidden_input::key(&keys),
+        Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
         Action::Click { x, y, button, double } => input::click(x, y, button, double).map_err(|e| e.to_string()),
         Action::TypeText { text } => input::type_text(&text),
         Action::Key { keys } => input::key(&keys),
         Action::Scroll { x, y, dy } => input::scroll(x, y, dy).map_err(|e| e.to_string()),
-        Action::Launch { command, args } => launch::launch(&command, &args).map(|pid| {
+        Action::Launch { command, args } => launch::launch(&command, &args, !hidden).map(|pid| {
             res.data.insert("pid".into(), pid.into());
         }),
         Action::ListWindows => windows_list::list().map(|w| {
