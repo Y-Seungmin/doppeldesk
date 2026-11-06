@@ -3,6 +3,7 @@ name = "doppel"
 description = "doppeldesk: a second Windows desktop for AI agents, served over MCP"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "doppel"

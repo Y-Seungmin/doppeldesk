@@ -3,6 +3,7 @@ name = "doppel-guest"
 description = "Helper that runs inside Windows Sandbox and answers doppeldesk requests through the mailbox"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 doppel-proto.workspace = true

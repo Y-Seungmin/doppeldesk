@@ -73,3 +73,7 @@ python scripts/smoke.py release
 ```
 
 Use with an MCP client: command `doppel.exe`, argument `mcp`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
