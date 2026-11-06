@@ -12,6 +12,7 @@ use crate::mailbox::Mailbox;
 
 const SANDBOX_PROCESSES: [&str; 4] =
     ["WindowsSandboxRemoteSession.exe", "WindowsSandboxServer.exe", "WindowsSandbox.exe", "WindowsSandboxClient.exe"];
+const SANDBOX_VM: &str = "vmmemWindowsSandbox";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(240);
 
 pub struct Options {
@@ -35,10 +36,25 @@ pub fn available() -> bool {
 
 /// True if any Windows Sandbox (ours or the user's) is running.
 pub fn running() -> bool {
+    any_running(&SANDBOX_PROCESSES)
+}
+
+/// The Sandbox's virtual machine, which can outlive its windows (seen once after session_stop, 2026-11-06). It keeps
+/// the mapped tools folder open, so a new start would fail on copying the helper with "file in use".
+fn vm_left_over() -> bool {
+    any_running(&[SANDBOX_VM])
+}
+
+fn any_running(names: &[&str]) -> bool {
     let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output();
     let Ok(out) = out else { return false };
-    let list = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    SANDBOX_PROCESSES.iter().any(|p| list.contains(&format!("\"{}\"", p.to_ascii_lowercase())))
+    listed(&String::from_utf8_lossy(&out.stdout), names)
+}
+
+/// Whether tasklist CSV output has a row whose image name is one of `names`.
+fn listed(csv: &str, names: &[&str]) -> bool {
+    let list = csv.to_ascii_lowercase();
+    names.iter().any(|p| list.contains(&format!("\"{}\"", p.to_ascii_lowercase())))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -71,6 +87,10 @@ impl Sandbox {
         }
         if running() {
             return Err("a Windows Sandbox is already running; only one can run at a time, close it first".into());
+        }
+        if vm_left_over() {
+            return Err("an earlier Windows Sandbox is still shutting down or stuck (vmmemWindowsSandbox is running with no                         window); a new one cannot start until it exits. Wait a minute and try again; if it stays, restarting                         Windows clears it. backend \"hidden\" works meanwhile."
+                .into());
         }
         let guest = std::env::current_exe()
             .map_err(|e| e.to_string())?
@@ -112,6 +132,14 @@ pub fn stop() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_image_names_in_tasklist_csv() {
+        let csv = concat!("\"vmmemWindowsSandbox\",\"6336\",\"Services\"\r\n", "\"doppel.exe\",\"24600\"\r\n");
+        assert!(listed(csv, &[SANDBOX_VM]));
+        assert!(!listed(csv, &SANDBOX_PROCESSES));
+        assert!(!listed("\"vmmemWindowsSandboxX\",\"1\"", &[SANDBOX_VM]));
+    }
+
     use super::*;
 
     #[test]

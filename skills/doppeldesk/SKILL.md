@@ -108,6 +108,7 @@ them to sign in, or when they want to see what you did.
 | `ui_tree` shows only a frame for a browser or Electron window | It is still building its tree; call `ui_tree` again or use `find`. |
 | `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
 | `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |
+| `an earlier Windows Sandbox is still shutting down or stuck` | Wait a minute and retry once; if it stays, tell the user (a restart clears it) and offer `backend: "hidden"`. |
 
 ## Finishing
 
