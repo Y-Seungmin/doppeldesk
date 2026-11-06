@@ -1,0 +1,9 @@
+[package]
+name = "doppel-proto"
+description = "Mailbox protocol shared by the doppeldesk host and the in-guest helper"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

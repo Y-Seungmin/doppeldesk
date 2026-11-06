@@ -1,0 +1,245 @@
+//! Mailbox protocol between the host (`doppel`) and the helper inside Windows Sandbox (`doppel-guest`).
+//!
+//! Files the host creates or renames in a mapped folder reach the guest about 20 s late, while in-place
+//! writes to an existing file are seen at once. So the host overwrites one fixed file, `inbox.json`,
+//! padded to [`INBOX_LEN`] bytes, and the guest treats a request as new when its `seq` is higher than the
+//! last one it handled. Replies go the other way as `res-<seq>.json` (guest -> host is not delayed).
+//! `inbox.json` must exist before the sandbox boots; one request is in flight at a time.
+
+use serde::{Deserialize, Serialize};
+
+pub const INBOX_NAME: &str = "inbox.json";
+pub const READY_NAME: &str = "ready.json";
+pub const INBOX_LEN: usize = 4096;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Ping,
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        double: bool,
+    },
+    /// Unicode text into the focused control. The host splits long text over several requests.
+    TypeText { text: String },
+    /// One key chord, parsed by [`parse_chord`].
+    Key { keys: String },
+    /// Wheel notches at (x, y); positive `dy` scrolls down.
+    Scroll { x: i32, y: i32, dy: i32 },
+    Launch {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    ListWindows,
+    /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6.
+    UiTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Request {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Response {
+    pub seq: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Action-specific fields (file name of a screenshot, timings, ...).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The empty inbox written before boot.
+pub fn empty_inbox() -> Vec<u8> {
+    pad(br#"{"seq":0}"#.to_vec())
+}
+
+/// Bytes the host writes over `inbox.json` (always exactly [`INBOX_LEN`] long).
+pub fn encode_inbox(req: &Request) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    if body.len() > INBOX_LEN {
+        return Err(format!("request is {} bytes, inbox holds {}", body.len(), INBOX_LEN));
+    }
+    Ok(pad(body))
+}
+
+pub enum Inbox {
+    /// Nothing new: seq not above `done`, or the file is mid-write / unreadable.
+    Idle,
+    New(Request),
+    /// seq is new but the action is unknown or malformed; reply with an error so the host does not hang.
+    Bad { seq: u64, error: String },
+}
+
+/// What the guest makes of the inbox text, given the last seq it handled.
+pub fn decode_inbox(raw: &[u8], done: u64) -> Inbox {
+    let text = String::from_utf8_lossy(raw);
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return Inbox::Idle };
+    let Some(seq) = value.get("seq").and_then(|s| s.as_u64()) else { return Inbox::Idle };
+    if seq <= done {
+        return Inbox::Idle;
+    }
+    match serde_json::from_value::<Request>(value) {
+        Ok(req) => Inbox::New(req),
+        Err(e) => Inbox::Bad { seq, error: e.to_string() },
+    }
+}
+
+/// A virtual key and whether it needs `KEYEVENTF_EXTENDEDKEY`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Key {
+    pub vk: u16,
+    pub extended: bool,
+}
+
+const MODIFIERS: [&str; 4] = ["ctrl", "shift", "alt", "win"];
+
+fn key_by_name(name: &str) -> Option<Key> {
+    let plain = |vk| Some(Key { vk, extended: false });
+    let ext = |vk| Some(Key { vk, extended: true });
+    let b = name.as_bytes();
+    if b.len() == 1 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
+        return plain(b[0].to_ascii_uppercase() as u16);
+    }
+    if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=24).contains(n)) {
+        return plain(0x6F + n);
+    }
+    match name {
+        "ctrl" | "control" => plain(0x11),
+        "shift" => plain(0x10),
+        "alt" => plain(0x12),
+        "win" | "super" | "meta" | "cmd" => ext(0x5B),
+        "enter" | "return" => plain(0x0D),
+        "esc" | "escape" => plain(0x1B),
+        "tab" => plain(0x09),
+        "space" => plain(0x20),
+        "backspace" => plain(0x08),
+        "delete" | "del" => ext(0x2E),
+        "insert" | "ins" => ext(0x2D),
+        "home" => ext(0x24),
+        "end" => ext(0x23),
+        "pageup" | "pgup" => ext(0x21),
+        "pagedown" | "pgdn" => ext(0x22),
+        "left" => ext(0x25),
+        "up" => ext(0x26),
+        "right" => ext(0x27),
+        "down" => ext(0x28),
+        "capslock" => plain(0x14),
+        "printscreen" | "prtsc" => ext(0x2C),
+        "menu" | "apps" => ext(0x5D),
+        "pause" => plain(0x13),
+        ";" => plain(0xBA),
+        "=" | "plus" => plain(0xBB),
+        "," => plain(0xBC),
+        "-" | "minus" => plain(0xBD),
+        "." => plain(0xBE),
+        "/" => plain(0xBF),
+        "`" => plain(0xC0),
+        "[" => plain(0xDB),
+        "\\" => plain(0xDC),
+        "]" => plain(0xDD),
+        "'" => plain(0xDE),
+        _ => None,
+    }
+}
+
+/// "ctrl+shift+s" -> keys in press order. Modifiers first, then at most one other key; release is the reverse.
+pub fn parse_chord(chord: &str) -> Result<Vec<Key>, String> {
+    let parts: Vec<String> = chord.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
+    let mut keys = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let key = key_by_name(p).ok_or_else(|| format!("unknown key {p:?} in {chord:?}"))?;
+        let is_mod = MODIFIERS.iter().any(|m| key_by_name(m) == Some(key));
+        if !is_mod && i + 1 != parts.len() {
+            return Err(format!("{chord:?}: only modifiers (ctrl, shift, alt, win) may come before the last key"));
+        }
+        if keys.contains(&key) {
+            return Err(format!("{chord:?}: {p:?} appears twice"));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+pub fn response_name(seq: u64) -> String {
+    format!("res-{seq:06}.json")
+}
+
+fn pad(mut body: Vec<u8>) -> Vec<u8> {
+    body.resize(INBOX_LEN, b' ');
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_seq_gate() {
+        let req = Request { seq: 7, action: Action::Click { x: 350, y: 250, button: Button::Right, double: true } };
+        let raw = encode_inbox(&req).unwrap();
+        assert_eq!(raw.len(), INBOX_LEN);
+        assert!(matches!(decode_inbox(&raw, 6), Inbox::New(r) if r == req));
+        assert!(matches!(decode_inbox(&raw, 7), Inbox::Idle));
+    }
+
+    #[test]
+    fn empty_and_torn_inbox_are_idle() {
+        assert!(matches!(decode_inbox(&empty_inbox(), 0), Inbox::Idle));
+        assert!(matches!(decode_inbox(br#"{"seq":9,"act"#, 0), Inbox::Idle));
+    }
+
+    #[test]
+    fn click_defaults_to_single_left() {
+        let Inbox::New(r) = decode_inbox(br#"{"seq":1,"action":"click","x":1,"y":2}"#, 0) else { panic!() };
+        assert_eq!(r.action, Action::Click { x: 1, y: 2, button: Button::Left, double: false });
+    }
+
+    #[test]
+    fn chords_parse_in_press_order() {
+        let k = parse_chord("Ctrl+Shift+S").unwrap();
+        assert_eq!(k.iter().map(|k| k.vk).collect::<Vec<_>>(), [0x11, 0x10, 0x53]);
+        assert_eq!(parse_chord("alt+f4").unwrap()[1].vk, 0x73);
+        assert!(parse_chord("down").unwrap()[0].extended);
+        assert_eq!(parse_chord("win").unwrap().len(), 1);
+        assert!(parse_chord("s+ctrl").is_err());
+        assert!(parse_chord("ctrl+").is_err());
+        assert!(parse_chord("ctrl+ctrl").is_err());
+        assert!(parse_chord("ctrl+banana").is_err());
+    }
+
+    #[test]
+    fn unknown_action_is_reported_not_skipped() {
+        assert!(matches!(decode_inbox(br#"{"seq":3,"action":"dance"}"#, 2), Inbox::Bad { seq: 3, .. }));
+    }
+}

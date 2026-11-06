@@ -1,0 +1,75 @@
+"""End-to-end through MCP with the Windows Sandbox backend (opens a Sandbox window twice, ~1-2 minutes).
+1. session_start -> screenshot -> right-click the desktop -> screenshot (context menu should be open) -> session_stop
+2. session_start, then close the client without session_stop: the server must close the sandbox itself.
+Screenshots are saved to %LOCALAPPDATA%/doppeldesk-test/mcp-*.jpg for a look.
+Run after `cargo build --release`: python scripts/mcp_sandbox.py"""
+import base64, json, os, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DOPPEL = os.path.join(ROOT, "target", "release", "doppel.exe")
+OUT = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk-test"); os.makedirs(OUT, exist_ok=True)
+PROCS = ("windowssandbox.exe", "windowssandboxserver.exe", "windowssandboxremotesession.exe", "windowssandboxclient.exe")
+
+
+def sandbox_running():
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout.lower()
+    return any('"%s"' % p in out for p in PROCS)
+
+
+class Client:
+    def __init__(self):
+        self.p = subprocess.Popen([DOPPEL, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.id = 0
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + "\n"); self.p.stdin.flush()
+
+    def rpc(self, method, params=None):
+        self.id += 1
+        self.send({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params or {}})
+        return json.loads(self.p.stdout.readline())
+
+    def call(self, name, **args):
+        t0 = time.time()
+        r = self.rpc("tools/call", {"name": name, "arguments": args})["result"]
+        texts = [c["text"] for c in r["content"] if c["type"] == "text"]
+        images = [base64.b64decode(c["data"]) for c in r["content"] if c["type"] == "image"]
+        print("%-14s %6d ms  error=%s  %s" % (name, (time.time() - t0) * 1000, r.get("isError", False), " | ".join(texts)), flush=True)
+        return r, images
+
+
+def main():
+    assert not sandbox_running(), "close the running Windows Sandbox first"
+    ok = True
+    c = Client()
+    r, _ = c.call("screenshot"); ok &= r.get("isError") is True  # no session yet
+    r, _ = c.call("session_start", network=False); ok &= not r.get("isError")
+    r, _ = c.call("session_start"); ok &= "already running" in r["content"][0]["text"]
+    time.sleep(5)  # let the desktop finish drawing
+    r, img = c.call("screenshot"); ok &= len(img) == 1 and img[0][:3] == b"\xff\xd8\xff"
+    open(os.path.join(OUT, "mcp-1-desktop.jpg"), "wb").write(img[0])
+    _, before = c.call("screenshot", scale=0.5, quality=70)
+    r, _ = c.call("click", x=900, y=500, button="right"); ok &= not r.get("isError")
+    # The Windows 11 desktop menu takes ~1-2 s to draw the first time, so poll until the screen changes.
+    changed, t0 = False, time.time()
+    while not changed and time.time() - t0 < 5:
+        time.sleep(0.5)
+        _, img = c.call("screenshot", scale=0.5, quality=70)
+        changed = abs(len(img[0]) - len(before[0])) > len(before[0]) * 0.01
+    ok &= changed; print("context menu changed the screen:", changed)
+    open(os.path.join(OUT, "mcp-2-context-menu.jpg"), "wb").write(img[0])
+    r, _ = c.call("session_stop"); ok &= not r.get("isError")
+    time.sleep(3); ok &= not sandbox_running(); print("after session_stop, sandbox running:", sandbox_running())
+    c.p.stdin.close(); c.p.wait(10)
+
+    c = Client()
+    r, _ = c.call("session_start", network=False); ok &= not r.get("isError")
+    c.p.stdin.close(); c.p.wait(30)  # client goes away without session_stop
+    time.sleep(3); left = sandbox_running(); ok &= not left; print("after client exit, sandbox running:", left)
+    print("mcp sandbox ok" if ok else "mcp sandbox FAILED"); sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

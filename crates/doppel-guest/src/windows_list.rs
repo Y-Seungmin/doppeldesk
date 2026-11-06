@@ -1,0 +1,79 @@
+//! Top-level windows the agent can see: visible, titled, not cloaked (hidden UWP frames and other virtual
+//! desktops are cloaked).
+
+use serde_json::{Value, json};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+};
+use windows::core::{BOOL, PWSTR};
+
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        ok.then(|| path.rsplit('\\').next().unwrap_or(&path).to_string())
+    }
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    out.push(hwnd);
+    true.into()
+}
+
+/// Front-most window whose title contains `title` (case-insensitive).
+pub fn find(title: &str) -> Result<HWND, String> {
+    let want = title.to_lowercase();
+    list()?
+        .iter()
+        .find(|w| w["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want)))
+        .and_then(|w| w["hwnd"].as_u64())
+        .map(|h| HWND(h as usize as *mut _))
+        .ok_or_else(|| format!("no window title contains {title:?} (see list_windows)"))
+}
+
+/// Front-to-back (EnumWindows gives Z order).
+pub fn list() -> Result<Vec<Value>, String> {
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) }.map_err(|e| e.to_string())?;
+    let fg = unsafe { GetForegroundWindow() };
+    let mut out = Vec::new();
+    for hwnd in all {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+            if cloaked != 0 {
+                continue;
+            }
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n <= 0 {
+                continue;
+            }
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            out.push(json!({
+                "hwnd": hwnd.0 as usize,
+                "title": String::from_utf16_lossy(&buf[..n as usize]),
+                "pid": pid,
+                "process": process_name(pid),
+                "x": r.left, "y": r.top, "w": r.right - r.left, "h": r.bottom - r.top,
+                "minimized": IsIconic(hwnd).as_bool(),
+                "foreground": hwnd == fg,
+            }));
+        }
+    }
+    Ok(out)
+}

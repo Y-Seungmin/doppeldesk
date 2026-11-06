@@ -1,0 +1,109 @@
+//! Runs inside Windows Sandbox (started by the .wsb logon command). Reads `inbox.json` in place,
+//! writes `res-<seq>.json` through a temp file + rename. See `doppel-proto` for why.
+//!
+//! Usage: doppel-guest [mailbox dir]   (default C:\agent\mailbox)
+
+// No console window: it would sit on the agent's desktop and cover the apps it works with.
+#![windows_subsystem = "windows"]
+
+mod capture;
+mod input;
+mod launch;
+mod ui_tree;
+mod windows_list;
+
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use doppel_proto::{Action, Inbox, Response, decode_inbox, response_name, INBOX_NAME, READY_NAME};
+
+const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+
+fn main() {
+    // Physical pixels for capture and clicks, and COM for WIC.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let dir = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\agent\mailbox"));
+    let ready = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "user": std::env::var("USERNAME").ok() });
+    put(&dir, READY_NAME, &ready);
+    let inbox = dir.join(INBOX_NAME);
+    let mut done = 0u64;
+    loop {
+        if let Some(raw) = read_shared(&inbox) {
+            let reply = match decode_inbox(&raw, done) {
+                Inbox::Idle => None,
+                Inbox::New(req) => Some(handle(&dir, req.seq, req.action)),
+                Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
+            };
+            if let Some(res) = reply {
+                done = res.seq;
+                put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn handle(dir: &Path, seq: u64, action: Action) -> Response {
+    let mut res = Response { seq, ok: true, ..Default::default() };
+    let outcome: Result<(), String> = match action {
+        Action::Ping => Ok(()),
+        Action::Screenshot { scale, quality } => {
+            let name = format!("shot-{seq:06}.jpg");
+            let tmp = dir.join(format!(".tmp-{name}"));
+            capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80))
+                .map_err(|e| e.to_string())
+                .and_then(|shot| {
+                    fs::rename(&tmp, dir.join(&name)).map_err(|e| e.to_string())?;
+                    let d = &mut res.data;
+                    d.insert("file".into(), name.into());
+                    d.insert("width".into(), shot.width.into());
+                    d.insert("height".into(), shot.height.into());
+                    d.insert("bytes".into(), shot.bytes.into());
+                    d.insert("t_capture_ms".into(), (shot.t_capture_ms as u64).into());
+                    d.insert("t_encode_ms".into(), (shot.t_encode_ms as u64).into());
+                    Ok(())
+                })
+        }
+        Action::Click { x, y, button, double } => input::click(x, y, button, double).map_err(|e| e.to_string()),
+        Action::TypeText { text } => input::type_text(&text),
+        Action::Key { keys } => input::key(&keys),
+        Action::Scroll { x, y, dy } => input::scroll(x, y, dy).map_err(|e| e.to_string()),
+        Action::Launch { command, args } => launch::launch(&command, &args).map(|pid| {
+            res.data.insert("pid".into(), pid.into());
+        }),
+        Action::ListWindows => windows_list::list().map(|w| {
+            res.data.insert("windows".into(), w.into());
+        }),
+        Action::UiTree { window, depth } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30)).map(|t| {
+            res.data.insert("tree".into(), t.text.into());
+            res.data.insert("nodes".into(), t.nodes.into());
+            res.data.insert("truncated".into(), t.truncated.into());
+        }),
+    };
+    if let Err(e) = outcome {
+        res.ok = false;
+        res.error = Some(e);
+    }
+    res
+}
+
+/// The host keeps the file open for writing, so open with full sharing.
+fn read_shared(path: &Path) -> Option<Vec<u8>> {
+    let mut f = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn put(dir: &Path, name: &str, value: &serde_json::Value) {
+    let tmp = dir.join(format!(".tmp-{name}"));
+    if fs::write(&tmp, value.to_string()).is_ok() {
+        let _ = fs::rename(&tmp, dir.join(name));
+    }
+}
