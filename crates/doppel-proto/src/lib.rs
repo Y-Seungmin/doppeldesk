@@ -25,7 +25,7 @@ pub const LIVE_META_NAME: &str = "live.json";
 pub const CTL_NAME: &str = "ctl.json";
 pub const CTL_ACK_NAME: &str = "ctl-ack.json";
 
-/// A batch of input from the person at the viewer. Only click, type_text, key and scroll are run.
+/// A batch of input from the person at the viewer. Only click, drag, type_text, key and scroll are run.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Control {
     pub seq: u64,

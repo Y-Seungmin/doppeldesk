@@ -124,6 +124,16 @@ def main():
     pty.send("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (col, row, col, row))
     check("a click on the picture presses the form's button", mcp_tools.wait(lambda: mcp_tools.form(c, "done clicked"), 5))
 
+    # Drag 300 desktop pixels along the strip at the top of the form: press on one cell, release on another.
+    m = re.search(r'"drag strip".*\[(\d+),(\d+),(\d+),(\d+)\]', c.call("ui_tree", window="done clicked", find="drag strip")[0]["content"][0]["text"])
+    sx, sy, sw, sh = map(int, m.groups())
+    (c0, r0), (c1, r1) = cell_of(sx + 50, sy + sh // 2), cell_of(sx + 350, sy + sh // 2)
+    pty.send("\x1b[<0;%d;%dM\x1b[<32;%d;%dM\x1b[<0;%d;%dm" % (c0, r0, (c0 + c1) // 2, r0, c1, r1))
+    title = mcp_tools.wait(lambda: next((x["title"] for x in mcp_tools.windows(c) if x["title"].startswith("dragged")), None), 5)
+    share = float(title.split()[1]) if title else 0
+    # Cells are 10 px of a scaled-down picture, so the ends land within a cell of the asked points.
+    check("a drag on the picture drags on the agent desktop", abs(share * sw - 300) < 30, "%s, %.0f of 300 px" % (title, share * sw))
+
     pty.send("\x1d")
     check("ctrl+] again goes back to watching", mcp_tools.wait(lambda: pty.text().rfind("take control") > pty.text().rfind("CONTROL"), 3))
     pty.send("q")

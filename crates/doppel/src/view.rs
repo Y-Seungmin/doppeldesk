@@ -1,7 +1,7 @@
 //! `doppel view`: watch the agent desktop live inside the terminal, as Sixel pictures (Windows Terminal 1.22+ or any
 //! Sixel terminal). It finds the running session through the mailbox folders, beats in their `view.json` and prints
 //! each new `live.six` the guest writes (see doppel-proto). It starts watching only; Ctrl+] hands the person's
-//! clicks, wheel and keys to the agent desktop through `ctl.json` until Ctrl+] again. The agent keeps working
+//! clicks, drags, wheel and keys to the agent desktop through `ctl.json` until Ctrl+] again. The agent keeps working
 //! through MCP either way.
 
 use std::io::Write;
@@ -165,6 +165,7 @@ pub fn run() -> Result<(), String> {
     let mut outstanding: Option<(u64, Instant)> = None;
     let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     let mut dropped = false;
+    let mut pressed = None;
     loop {
         let (events, rest) = view_input::parse(&(std::mem::take(&mut carry) + &con.read_chars()));
         carry = rest;
@@ -187,7 +188,7 @@ pub fn run() -> Result<(), String> {
             && l.screen_width > 0
         {
             let g = Geometry { cell, picture: (l.width, l.height), screen: (l.screen_width, l.screen_height) };
-            pending.extend(view_input::to_actions(forward, &g));
+            pending.extend(view_input::to_actions(forward, &g, &mut pressed));
         }
         if let Some((dir, _)) = &shown_live {
             send_control(dir, &mut pending, &mut outstanding, &mut ctl_seq, &mut dropped);

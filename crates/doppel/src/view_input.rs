@@ -12,7 +12,10 @@ pub enum Event {
     Text(char),
     /// A chord in `doppel_proto::parse_chord` form.
     Key(String),
-    Click { button: Button, col: u32, row: u32 },
+    /// A button went down / up at a cell. A press and release on the same cell make a click, on different cells
+    /// a drag (the release position comes with the report, so no motion reports are needed).
+    Press { button: Button, col: u32, row: u32 },
+    Release { col: u32, row: u32 },
     /// Wheel notches, positive = down (as the scroll tool).
     Wheel { dy: i32, col: u32, row: u32 },
     Toggle,
@@ -107,16 +110,19 @@ fn with_mods(name: &str, m: Option<u32>) -> String {
 
 fn csi(params: &str, last: char) -> Option<Event> {
     if let Some(p) = params.strip_prefix('<') {
-        // SGR mouse: b;col;row, M = press, m = release (ignored: a press is a whole click for the click tool).
+        // SGR mouse: b;col;row, M = press, m = release.
         let n: Vec<u32> = p.split(';').filter_map(|x| x.parse().ok()).collect();
         let [b, col, row] = n[..] else { return None };
-        if last != 'M' || b & 32 != 0 {
-            return None; // release or motion
+        if b & 32 != 0 {
+            return None; // motion
+        }
+        if last == 'm' {
+            return Some(Event::Release { col, row });
         }
         return match b & !(4 | 8 | 16) {
-            0 => Some(Event::Click { button: Button::Left, col, row }),
-            1 => Some(Event::Click { button: Button::Middle, col, row }),
-            2 => Some(Event::Click { button: Button::Right, col, row }),
+            0 => Some(Event::Press { button: Button::Left, col, row }),
+            1 => Some(Event::Press { button: Button::Middle, col, row }),
+            2 => Some(Event::Press { button: Button::Right, col, row }),
             64 => Some(Event::Wheel { dy: -1, col, row }),
             65 => Some(Event::Wheel { dy: 1, col, row }),
             _ => None,
@@ -176,8 +182,9 @@ impl Geometry {
     }
 }
 
-/// Events (toggles already taken out) to actions; runs of typed characters become one type_text.
-pub fn to_actions(events: Vec<Event>, g: &Geometry) -> Vec<Action> {
+/// Events (toggles already taken out) to actions; runs of typed characters become one type_text. `pressed` carries
+/// a button press until its release, which may come in a later read.
+pub fn to_actions(events: Vec<Event>, g: &Geometry, pressed: &mut Option<(Button, u32, u32)>) -> Vec<Action> {
     let mut out = Vec::new();
     for e in events {
         match e {
@@ -193,10 +200,15 @@ pub fn to_actions(events: Vec<Event>, g: &Geometry) -> Vec<Action> {
                     out.push(Action::Key { keys });
                 }
             }
-            Event::Click { button, col, row } => {
-                if let Some((x, y)) = g.desktop_point(col, row) {
-                    out.push(Action::Click { x, y, button, double: false });
-                }
+            Event::Press { button, col, row } => *pressed = Some((button, col, row)),
+            Event::Release { col, row } => {
+                let Some((button, c0, r0)) = pressed.take() else { continue };
+                let (Some((x0, y0)), Some((x1, y1))) = (g.desktop_point(c0, r0), g.desktop_point(col, row)) else { continue };
+                out.push(if (c0, r0) == (col, row) {
+                    Action::Click { x: x0, y: y0, button, double: false }
+                } else {
+                    Action::Drag { from_x: x0, from_y: y0, to_x: x1, to_y: y1, button }
+                });
             }
             Event::Wheel { dy, col, row } => {
                 if let Some((x, y)) = g.desktop_point(col, row) {
@@ -242,8 +254,8 @@ mod tests {
 
     #[test]
     fn mouse_reports() {
-        assert_eq!(keys("\x1b[<0;10;5M\x1b[<0;10;5m"), [Event::Click { button: Button::Left, col: 10, row: 5 }]);
-        assert_eq!(keys("\x1b[<2;1;1M"), [Event::Click { button: Button::Right, col: 1, row: 1 }]);
+        assert_eq!(keys("\x1b[<0;10;5M\x1b[<0;12;5m"), [Event::Press { button: Button::Left, col: 10, row: 5 }, Event::Release { col: 12, row: 5 }]);
+        assert_eq!(keys("\x1b[<2;1;1M"), [Event::Press { button: Button::Right, col: 1, row: 1 }]);
         assert_eq!(keys("\x1b[<64;3;4M\x1b[<65;3;4M"), [Event::Wheel { dy: -1, col: 3, row: 4 }, Event::Wheel { dy: 1, col: 3, row: 4 }]);
         assert_eq!(keys("\x1b[<32;3;4M"), []); // motion
     }
@@ -253,7 +265,7 @@ mod tests {
         let (ev, rest) = parse("a\x1b[<0;10");
         assert_eq!((ev, rest.as_str()), (vec![Event::Text('a')], "\x1b[<0;10"));
         let (ev, rest) = parse(&(rest + ";5M"));
-        assert_eq!((ev, rest.as_str()), (vec![Event::Click { button: Button::Left, col: 10, row: 5 }], ""));
+        assert_eq!((ev, rest.as_str()), (vec![Event::Press { button: Button::Left, col: 10, row: 5 }], ""));
     }
 
     #[test]
@@ -263,12 +275,29 @@ mod tests {
         assert_eq!(g.desktop_point(1, 1), Some((10, 20)));
         assert_eq!(g.desktop_point(48, 15), Some((950, 580)));
         assert_eq!(g.desktop_point(97, 1), None); // right of the picture
-        let acts = to_actions(keys("ab\x1b[<0;1;1M\rc"), &g);
+        let mut pressed = None;
+        let acts = to_actions(keys("ab\x1b[<0;1;1M\x1b[<0;1;1m\rc"), &g, &mut pressed);
         assert_eq!(acts, [
             Action::TypeText { text: "ab".into() },
             Action::Click { x: 10, y: 20, button: Button::Left, double: false },
             Action::Key { keys: "enter".into() },
             Action::TypeText { text: "c".into() },
         ]);
+    }
+
+    #[test]
+    fn press_and_release_on_different_cells_drag_even_across_reads() {
+        let g = Geometry { cell: (10, 20), picture: (960, 600), screen: (1920, 1200) };
+        let mut pressed = None;
+        assert_eq!(to_actions(keys("\x1b[<0;1;1M"), &g, &mut pressed), []);
+        assert_eq!(to_actions(keys("\x1b[<32;3;1M\x1b[<0;6;2m"), &g, &mut pressed), [Action::Drag {
+            from_x: 10,
+            from_y: 20,
+            to_x: 110,
+            to_y: 60,
+            button: Button::Left
+        }]);
+        assert_eq!(pressed, None);
+        assert_eq!(to_actions(keys("\x1b[<0;6;2m"), &g, &mut pressed), []); // a release without a press
     }
 }

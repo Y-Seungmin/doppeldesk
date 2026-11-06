@@ -19,8 +19,8 @@ doppel view
 
 Run it in Windows Terminal 1.22 or newer (or any Sixel terminal) while an agent has a session open: the agent's
 desktop appears in the terminal and follows along, a new picture only when something changed (at most four a
-second). `q` quits. It starts watching only. **Ctrl+]** takes control: your clicks (left, right, middle), the
-wheel and your keys go to the agent desktop, until Ctrl+] again; the status line says which mode is on. The agent
+second). `q` quits. It starts watching only. **Ctrl+]** takes control: your clicks (left, right, middle), drags,
+the wheel and your keys go to the agent desktop (a click or drag is sent when you let go of the button), until Ctrl+] again; the status line says which mode is on. The agent
 keeps working through MCP meanwhile, so agree who is driving. Colours are reduced to 216, so
 it is for following along, not for reading fine print; the agent's own screenshots are full-quality JPEG.
 

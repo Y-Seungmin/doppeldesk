@@ -61,7 +61,7 @@ fn main() {
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
         if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, ctl_done)) {
             for a in c.actions {
-                if matches!(a, Action::Click { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
+                if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
                     let _ = handle(&dir, 0, a, hidden);
                 }
             }
