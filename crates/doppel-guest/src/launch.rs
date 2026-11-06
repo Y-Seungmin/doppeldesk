@@ -6,19 +6,38 @@
 use std::io::ErrorKind;
 
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, GetProcessId, PROCESS_INFORMATION, STARTUPINFOW};
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// Process id, or None when the shell handed the request to an already running process.
 /// The child inherits this process's desktop, so on the hidden desktop it opens there.
+/// allow_shell is the Sandbox (not the hidden desktop); there console programs also get a console of their own.
 pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Option<u32>, String> {
-    match std::process::Command::new(command).args(args).spawn() {
-        Ok(child) => Ok(Some(child.id())),
+    let started = if allow_shell { new_console(command, args) } else { std::process::Command::new(command).args(args).spawn().map(|c| c.id()) };
+    match started {
+        Ok(pid) => Ok(Some(pid)),
         Err(e) if e.kind() == ErrorKind::NotFound && allow_shell => shell_execute(command, args).map_err(|se| format!("{command}: {e}; shell: {se}")),
         Err(e) => Err(format!("{command}: {e}")),
     }
+}
+
+/// CreateProcess with CREATE_NEW_CONSOLE and without STARTF_USESTDHANDLES. std::process::Command always hands the
+/// child this GUI process's standard handles, which are not a console: powershell and cmd then read end-of-input
+/// and exit at once, even with -NoExit or /k. GUI programs ignore the flag. Same PATH search and .exe default.
+fn new_console(command: &str, args: &[String]) -> std::io::Result<u32> {
+    let line = std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ");
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(PCWSTR::null(), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NEW_CONSOLE, None, PCWSTR::null(), &si, &mut pi)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
 }
 
 fn shell_execute(command: &str, args: &[String]) -> windows::core::Result<Option<u32>> {

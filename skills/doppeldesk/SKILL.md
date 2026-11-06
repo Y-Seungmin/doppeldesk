@@ -45,17 +45,12 @@ Use `launch` (a path, or a name on the PATH) rather than the Start menu, which t
 Windows 11 Sandbox images have no Notepad; Edge is there
 (`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`).
 
-Console programs need care, because `launch` does not give them a window of their own:
-
-- `launch` of `powershell` or `cmd` alone shows nothing or closes at once, even with `-NoExit`. To do one job, pass
-  it as arguments and check the result afterwards: `command: "powershell.exe", args: ["-NoProfile", "-Command",
-  "Set-Content -Encoding UTF8 -Path ... -Value @('line 1','line 2')"]`. For a console you can keep typing into,
-  launch `cmd.exe` with `["/c", "start", "powershell.exe", "-NoExit"]`.
-- In a PowerShell window `type_text` is lost (its line editor drops the characters; only Enter arrives). `key`
-  works, and `cmd` accepts `type_text`. Put a long command in as `launch` arguments, or in the Sandbox with
-  `clipboard_set` then `key` `ctrl+v`.
-- With no text editor, write a text file this way, then open it in Edge (`launch` msedge with the file path) and
-  read it back with `ui_tree` before saying it is saved.
+Console programs (Sandbox): `launch` gives `cmd` and `powershell` a console window of their own, and `type_text`
+works in `cmd`. In a PowerShell window typed characters are lost, so give PowerShell its job as arguments:
+`command: "powershell.exe", args: ["-NoProfile", "-Command", "Set-Content -Encoding UTF8 -Path ... -Value
+@('line 1','line 2')"]`. With no text editor, write a text file this way, then open it in Edge (`launch` msedge
+with the file path) and read it back with `ui_tree` before saying it is saved. Console text is not in `ui_tree`;
+read it from a `screenshot`.
 
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
 would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
