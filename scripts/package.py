@@ -1,12 +1,13 @@
 """Build the release zip: cargo build --release, regenerate THIRD-PARTY-NOTICES.txt, run the smoke test on the built
-binaries, then pack doppel.exe, doppel-guest.exe, README.md, LICENSE and THIRD-PARTY-NOTICES.txt into
+binaries, then pack doppel.exe, doppel-guest.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.txt and the agent skill into
 dist/doppeldesk-<version>-windows-x64.zip with a .sha256 file next to it. Nothing is uploaded.
 Run: python scripts/package.py"""
 import hashlib, json, os, subprocess, sys, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = [("target/release/doppel.exe", "doppel.exe"), ("target/release/doppel-guest.exe", "doppel-guest.exe"),
-         ("README.md", "README.md"), ("LICENSE", "LICENSE"), ("THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-NOTICES.txt")]
+         ("README.md", "README.md"), ("LICENSE", "LICENSE"), ("THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-NOTICES.txt"),
+         ("skills/doppeldesk/SKILL.md", "skills/doppeldesk/SKILL.md")]
 
 
 def run(*cmd):

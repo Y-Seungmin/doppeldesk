@@ -72,7 +72,16 @@ cargo test
 python scripts/smoke.py release
 ```
 
-Use with an MCP client: command `doppel.exe`, argument `mcp`.
+Use with an MCP client: command `doppel.exe`, argument `mcp`. For Claude Code, with the agent skill that teaches
+the look-act-check loop and each backend's limits:
+
+```
+claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+doppel skill install
+```
+
+`doppel skill install --dir <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
+The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
 

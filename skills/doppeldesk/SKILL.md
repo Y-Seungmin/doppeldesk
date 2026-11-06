@@ -1,0 +1,107 @@
+---
+name: doppeldesk
+description: Operate a separate Windows desktop of your own through the doppeldesk MCP tools (session_start, screenshot, ui_tree, click, type_text, key, launch...), without touching the user's mouse, keyboard or screen. Use it whenever a task needs a real Windows GUI - testing a desktop or web app, filling a form in a browser, using a program that has no API, checking how something looks - or whenever the user wants computer use kept off their own desktop, even if they do not say "doppeldesk".
+---
+
+# doppeldesk
+
+doppeldesk gives you a Windows desktop of your own. Everything you click and type happens there; the user keeps
+working on theirs undisturbed. It has two backends, picked by `session_start` automatically:
+
+| | Windows Sandbox (Pro, Enterprise, Education) | Hidden desktop (Home, or `backend: "hidden"`) |
+|---|---|---|
+| What it is | A throwaway virtual machine | A second desktop in the user's own session |
+| Start | ~10 s | ~0.1 s |
+| Input | Real mouse and keyboard inside the VM | Window messages; never the real mouse |
+| Isolation | Separate machine, wiped at `session_stop` | None: programs run as the user, with their files |
+| Clipboard | Its own | The user's own, so the clipboard tools are off |
+| Desktop | Start menu, taskbar, Explorer, Edge | Only the windows you launch; no taskbar, no Start menu |
+
+Tell the user which backend you got (the `session_start` reply says), because it changes what is safe to do.
+
+## The loop: look, act, check
+
+1. **Start once**: `session_start` (Sandbox: `network: false` when the task needs no internet). Calling it again
+   just reports the running session.
+2. **Find what to act on, by name first.** `ui_tree` lists a window's controls with their rectangles in the same
+   pixels `click` takes. Use `ui_tree` with `find: "Save"` to search a whole window, which is the quickest way
+   into deep or huge trees (web pages, editors). Click the middle of the rectangle it gives. Guessing a point
+   from a screenshot is the fallback, for things UI Automation cannot see (canvases, games, custom drawing).
+3. **Act** with `click` (`button`, `double`), `type_text` (any language; a newline presses Enter), `key` (one chord
+   such as `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
+4. **Check that it worked** before the next step: the title in `list_windows`, a control's `value=` in `ui_tree`,
+   or a `screenshot`. Apps take a moment to react; if nothing changed, look again once before acting again.
+
+Keyboard shortcuts beat hunting for small targets: `ctrl+l` then a URL in a browser, `ctrl+s` to save, `tab` to
+move between fields, `alt+f4` to close.
+
+**Screenshot pixels**: `screenshot` with `scale: 0.5` returns a half-size image, but `click` and every rectangle
+stay in full-size pixels, so double what you read off a half-size image. A smaller `scale` saves tokens when you
+only need to see the layout.
+
+## Starting programs
+
+Use `launch` (a path, or a name on the PATH) rather than the Start menu, which the hidden desktop does not have.
+Windows 11 Sandbox images have no Notepad; Edge is there
+(`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`).
+
+On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
+would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
+
+- Edge / Chrome: `args: ["--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", "<url>"]`
+- VS Code / Cursor: `args: ["--user-data-dir=C:\\Temp\\dd-code", "--extensions-dir=C:\\Temp\\dd-code-ext", "<file>"]`
+
+A fresh profile is signed out of everything. Explorer and Office cannot be separated this way; on the hidden
+desktop, do not open them, and ask for the Sandbox backend if the task needs them.
+
+## Hidden-desktop limits
+
+- Clicks reach browsers, Electron apps and standard Windows controls. Apps that read the real cursor (games, some
+  custom-drawn programs) may ignore them: use the keyboard there, or say the task needs the Sandbox.
+- `drag` works inside a window (sliders, selections, resizing); dragging between windows or apps does not.
+- The clipboard is the user's own: `ctrl+c` replaces what they copied, `ctrl+v` pastes it into your app. Avoid
+  both unless the user asked, and type text with `type_text` instead. `clipboard_get` and `clipboard_set` refuse to
+  work unless the user turned them on (`DOPPEL_SHARED_CLIPBOARD=1`); do not ask them to just to save typing.
+- It is not a sandbox. Anything a program does there (delete files, send mail, install software) really happens.
+
+## Stop and ask the user
+
+- A sign-in, password, two-factor code, or payment. Never type the user's credentials; they can take over in the
+  viewer (below) and type them themselves.
+- A permission or administrator prompt, an installer, or anything that changes the system.
+- Sending, posting, buying, deleting: anything that cannot be undone or that others will see, unless the user asked
+  for exactly that.
+- `session_start` says a Windows Sandbox is already running (only one can run per PC): ask the user to close it,
+  or offer the hidden desktop if its limits are fine for the task.
+
+## Letting the user watch or take over
+
+The user can watch your desktop live in Windows Terminal (1.22 or newer):
+
+```
+doppel view
+```
+
+`Ctrl+]` there hands their clicks and keys to your desktop and back. Mention it when a task is long, when you need
+them to sign in, or when they want to see what you did.
+
+## Never
+
+- Never fall back to tools that act on the user's real desktop (computer use, screen capture of their screen,
+  their browser extension) because doppeldesk is slow or a step failed. Report the problem instead.
+- Never move the user's secrets or files into the agent desktop unless they asked.
+
+## When things go wrong
+
+| Reply | Meaning |
+|---|---|
+| `no session: call session_start first` | Start a session. |
+| `no window title contains "..."` | `list_windows` shows the real titles. |
+| `ui_tree` shows only a frame for a browser or Electron window | It is still building its tree; call `ui_tree` again or use `find`. |
+| `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
+| `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |
+
+## Finishing
+
+Call `session_stop` when the task is done, unless the user wants to keep looking at the result. In the Sandbox
+this throws everything away, so get anything the user needs (text, a summary of what you saw) first.
