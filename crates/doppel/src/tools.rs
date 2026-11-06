@@ -2,7 +2,7 @@
 //! the bodies are filled in backend by backend.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use doppel_proto::{Action, Button};
@@ -77,6 +77,121 @@ impl Doppel {
         };
         Ok((r, file))
     }
+
+    async fn do_click(&self, a: ClickArgs) -> Result<String, String> {
+        let button = a.button.into();
+        self.ask(Action::Click { x: a.x, y: a.y, button, double: a.double }, Duration::from_secs(10)).await?;
+        Ok(format!("clicked {},{}", a.x, a.y))
+    }
+
+    async fn do_type_text(&self, a: TypeTextArgs) -> Result<String, String> {
+        // The inbox holds 4096 bytes; 500 chars stay under it even when every char is escaped.
+        let chars: Vec<char> = a.text.chars().collect();
+        for chunk in chars.chunks(500) {
+            self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
+        }
+        Ok(format!("typed {} chars", chars.len()))
+    }
+
+    async fn do_key(&self, a: KeyArgs) -> Result<String, String> {
+        doppel_proto::parse_chord(&a.keys)?;
+        self.ask(Action::Key { keys: a.keys.clone() }, Duration::from_secs(10)).await?;
+        Ok(format!("pressed {}", a.keys))
+    }
+
+    async fn do_drag(&self, a: DragArgs) -> Result<String, String> {
+        let action = Action::Drag { from_x: a.from_x, from_y: a.from_y, to_x: a.to_x, to_y: a.to_y, button: a.button.into() };
+        self.ask(action, Duration::from_secs(10)).await?;
+        Ok(format!("dragged {},{} -> {},{}", a.from_x, a.from_y, a.to_x, a.to_y))
+    }
+
+    async fn do_scroll(&self, a: ScrollArgs) -> Result<String, String> {
+        self.ask(Action::Scroll { x: a.x, y: a.y, dy: a.dy }, Duration::from_secs(10)).await?;
+        Ok(format!("scrolled {} at {},{}", a.dy, a.x, a.y))
+    }
+
+    async fn do_launch(&self, a: LaunchArgs) -> Result<String, String> {
+        let (r, _) = self.ask(Action::Launch { command: a.command.clone(), args: a.args }, Duration::from_secs(30)).await?;
+        Ok(format!("launched {} (pid {})", a.command, r.data.get("pid").cloned().unwrap_or_default()))
+    }
+
+    async fn windows(&self) -> Result<serde_json::Value, String> {
+        let (r, _) = self.ask(Action::ListWindows, Duration::from_secs(10)).await?;
+        Ok(r.data.get("windows").cloned().unwrap_or_default())
+    }
+
+    /// Poll every 250 ms until the condition holds. Polling here saves the agent a round trip per look.
+    async fn do_wait_for(&self, a: WaitForArgs) -> Result<String, String> {
+        let wait = match (a.title, a.title_gone, a.control) {
+            (Some(t), None, None) => Wait::Title(t),
+            (None, Some(t), None) => Wait::TitleGone(t),
+            (None, None, Some(c)) => Wait::Control(c),
+            _ => return Err("wait_for takes exactly one of title, title_gone, control".into()),
+        };
+        let limit = Duration::from_millis(a.timeout_ms.unwrap_or(10_000).clamp(100, 60_000));
+        let t0 = Instant::now();
+        loop {
+            let (met, seen) = match &wait {
+                Wait::Title(t) | Wait::TitleGone(t) => {
+                    let ws = self.windows().await?;
+                    let hit = title_match(&ws, t);
+                    let met = matches!(wait, Wait::Title(_)) == hit.is_some();
+                    (met.then(|| hit.unwrap_or_default()), titles(&ws))
+                }
+                Wait::Control(c) => {
+                    let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()) };
+                    match self.ask(action, Duration::from_secs(60)).await {
+                        Ok((r, _)) => {
+                            let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                            (Some(tree).filter(|t| !t.is_empty()), "no match yet".to_string())
+                        }
+                        // The window may not be open yet; keep waiting for it.
+                        Err(e) if e.starts_with("no window title contains") => (None, e),
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            let secs = t0.elapsed().as_secs_f64();
+            if let Some(found) = met {
+                return Ok(match &wait {
+                    Wait::Title(_) => format!("window {found:?} after {secs:.1} s"),
+                    Wait::TitleGone(t) => format!("no window title contains {t:?} after {secs:.1} s"),
+                    Wait::Control(_) => format!("after {secs:.1} s:\n{}", found.trim_end()),
+                });
+            }
+            if t0.elapsed() >= limit {
+                return Err(format!("timed out after {secs:.1} s waiting for {}; last seen: {seen}", wait.describe()));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+enum Wait {
+    Title(String),
+    TitleGone(String),
+    Control(String),
+}
+
+impl Wait {
+    fn describe(&self) -> String {
+        match self {
+            Wait::Title(t) => format!("a window titled {t:?}"),
+            Wait::TitleGone(t) => format!("no window titled {t:?}"),
+            Wait::Control(c) => format!("a control {c:?}"),
+        }
+    }
+}
+
+/// The first window title containing `needle`, case-insensitive.
+fn title_match(windows: &serde_json::Value, needle: &str) -> Option<String> {
+    let needle = needle.to_lowercase();
+    windows.as_array()?.iter().filter_map(|w| w.get("title")?.as_str()).find(|t| t.to_lowercase().contains(&needle)).map(str::to_string)
+}
+
+fn titles(windows: &serde_json::Value) -> String {
+    let all: Vec<String> = windows.as_array().into_iter().flatten().filter_map(|w| w.get("title")?.as_str()).map(|t| format!("{t:?}")).collect();
+    if all.is_empty() { "no windows".into() } else { all.join(", ") }
 }
 
 const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in as window messages, so browsers, \
@@ -122,6 +237,16 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+}
+
+impl From<MouseButton> for Button {
+    fn from(b: MouseButton) -> Self {
+        match b {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -194,6 +319,39 @@ pub struct UiTreeArgs {
     pub find: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+pub struct WaitForArgs {
+    /// Wait until some window's title contains this (case-insensitive).
+    pub title: Option<String>,
+    /// Wait until no window's title contains this any more (a dialog closed, a page left).
+    pub title_gone: Option<String>,
+    /// Wait until ui_tree find matches this name or automation id; the answer lists the matches with their rectangles.
+    pub control: Option<String>,
+    /// With control: the window to search (title substring). Default: the foreground window.
+    pub window: Option<String>,
+    /// Give up after this long, default 10000, at most 60000.
+    pub timeout_ms: Option<u64>,
+}
+
+/// One step of batch: the same arguments as the tool it names.
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum Step {
+    Click(ClickArgs),
+    TypeText(TypeTextArgs),
+    Key(KeyArgs),
+    Scroll(ScrollArgs),
+    Drag(DragArgs),
+    Launch(LaunchArgs),
+    WaitFor(WaitForArgs),
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BatchArgs {
+    /// Run in order; the first failure stops the rest. At most 50.
+    pub steps: Vec<Step>,
+}
+
 fn fail(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg)])
 }
@@ -263,37 +421,24 @@ impl Doppel {
 
     #[tool(description = "Click at a point on the agent desktop.")]
     async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> CallToolResult {
-        let button = match a.button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-        };
-        match self.ask(Action::Click { x: a.x, y: a.y, button, double: a.double }, Duration::from_secs(10)).await {
-            Ok(_) => done(format!("clicked {},{}", a.x, a.y)),
+        match self.do_click(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
 
     #[tool(description = "Type text into the focused control on the agent desktop. Any language; a newline presses Enter.")]
     async fn type_text(&self, Parameters(a): Parameters<TypeTextArgs>) -> CallToolResult {
-        // The inbox holds 4096 bytes; 500 chars stay under it even when every char is escaped.
-        let chars: Vec<char> = a.text.chars().collect();
-        for chunk in chars.chunks(500) {
-            let text: String = chunk.iter().collect();
-            if let Err(e) = self.ask(Action::TypeText { text }, Duration::from_secs(30)).await {
-                return fail(e);
-            }
+        match self.do_type_text(a).await {
+            Ok(m) => done(m),
+            Err(e) => fail(e),
         }
-        done(format!("typed {} chars", chars.len()))
     }
 
     #[tool(description = "Press one key or key chord on the agent desktop, e.g. \"enter\", \"ctrl+s\", \"alt+f4\", \"win+r\".")]
     async fn key(&self, Parameters(a): Parameters<KeyArgs>) -> CallToolResult {
-        if let Err(e) = doppel_proto::parse_chord(&a.keys) {
-            return fail(e);
-        }
-        match self.ask(Action::Key { keys: a.keys.clone() }, Duration::from_secs(10)).await {
-            Ok(_) => done(format!("pressed {}", a.keys)),
+        match self.do_key(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
@@ -303,22 +448,16 @@ impl Doppel {
 this works for drags inside a window (sliders, canvases, text selection, resizing panes) but not for drag and drop between windows or apps."
     )]
     async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> CallToolResult {
-        let button = match a.button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-        };
-        let action = Action::Drag { from_x: a.from_x, from_y: a.from_y, to_x: a.to_x, to_y: a.to_y, button };
-        match self.ask(action, Duration::from_secs(10)).await {
-            Ok(_) => done(format!("dragged {},{} -> {},{}", a.from_x, a.from_y, a.to_x, a.to_y)),
+        match self.do_drag(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
 
     #[tool(description = "Scroll the mouse wheel at a point on the agent desktop.")]
     async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> CallToolResult {
-        match self.ask(Action::Scroll { x: a.x, y: a.y, dy: a.dy }, Duration::from_secs(10)).await {
-            Ok(_) => done(format!("scrolled {} at {},{}", a.dy, a.x, a.y)),
+        match self.do_scroll(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
@@ -372,17 +511,16 @@ screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack.
 Office cannot be separated this way; use the Sandbox backend for them. Not needed in Windows Sandbox."
     )]
     async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {
-        let action = Action::Launch { command: a.command.clone(), args: a.args };
-        match self.ask(action, Duration::from_secs(30)).await {
-            Ok((r, _)) => done(format!("launched {} (pid {})", a.command, r.data.get("pid").cloned().unwrap_or_default())),
+        match self.do_launch(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
 
     #[tool(description = "List top-level windows on the agent desktop, front to back (title, process, pid, rectangle, minimized, foreground) as JSON.")]
     async fn list_windows(&self) -> CallToolResult {
-        match self.ask(Action::ListWindows, Duration::from_secs(10)).await {
-            Ok((r, _)) => done(r.data.get("windows").cloned().unwrap_or_default().to_string()),
+        match self.windows().await {
+            Ok(w) => done(w.to_string()),
             Err(e) => fail(e),
         }
     }
@@ -408,6 +546,55 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
             Err(e) => fail(e),
         }
     }
+
+    #[tool(
+        description = "Wait on the agent desktop until a window title appears (title), goes away (title_gone), or a control \
+shows up in ui_tree find (control, which answers with its rectangle). Use it after launch, a click that opens a page or \
+dialog, or a key that saves, instead of looking again and again."
+    )]
+    async fn wait_for(&self, Parameters(a): Parameters<WaitForArgs>) -> CallToolResult {
+        match self.do_wait_for(a).await {
+            Ok(m) => done(m),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Run several steps in one call, in order: click, type_text, key, scroll, drag, launch, wait_for, each \
+written as {\"tool\": \"key\", \"keys\": \"ctrl+l\"} with that tool's arguments. Stops at the first failure. Use it for \
+steps whose result you can predict (focus a field, type, press enter, wait for the page), then look once."
+    )]
+    async fn batch(&self, Parameters(a): Parameters<BatchArgs>) -> CallToolResult {
+        let n = a.steps.len();
+        if n == 0 || n > 50 {
+            return fail(format!("batch takes 1 to 50 steps, got {n}"));
+        }
+        let mut lines = Vec::new();
+        for (i, step) in a.steps.into_iter().enumerate() {
+            let r = match step {
+                Step::Click(x) => self.do_click(x).await,
+                Step::TypeText(x) => self.do_type_text(x).await,
+                Step::Key(x) => self.do_key(x).await,
+                Step::Scroll(x) => self.do_scroll(x).await,
+                Step::Drag(x) => self.do_drag(x).await,
+                Step::Launch(x) => self.do_launch(x).await,
+                Step::WaitFor(x) => self.do_wait_for(x).await,
+            };
+            match r {
+                Ok(m) => lines.push(format!("{}. {m}", i + 1)),
+                Err(e) => {
+                    lines.push(format!("{}. FAILED: {e}", i + 1));
+                    match n - (i + 1) {
+                        0 => {}
+                        1 => lines.push(format!("step {n} not run")),
+                        _ => lines.push(format!("steps {}-{n} not run", i + 2)),
+                    }
+                    return fail(lines.join("\n"));
+                }
+            }
+        }
+        done(lines.join("\n"))
+    }
 }
 
 #[tool_handler]
@@ -418,5 +605,33 @@ impl ServerHandler for Doppel {
             .with_instructions(
                 "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch.",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_titles_case_insensitively() {
+        let ws = serde_json::json!([{"title": "Program Manager"}, {"title": "Wikipedia - Microsoft Edge"}]);
+        assert_eq!(title_match(&ws, "wikipedia").as_deref(), Some("Wikipedia - Microsoft Edge"));
+        assert_eq!(title_match(&ws, "Notepad"), None);
+        assert_eq!(titles(&serde_json::json!([])), "no windows");
+    }
+
+    #[test]
+    fn reads_batch_steps() {
+        let a: BatchArgs = serde_json::from_value(serde_json::json!({"steps": [
+            {"tool": "key", "keys": "ctrl+l"},
+            {"tool": "type_text", "text": "https://example.com\n"},
+            {"tool": "wait_for", "title": "Example"},
+            {"tool": "click", "x": 1, "y": 2, "double": true},
+        ]}))
+        .unwrap();
+        assert!(matches!(&a.steps[0], Step::Key(k) if k.keys == "ctrl+l"));
+        assert!(matches!(&a.steps[2], Step::WaitFor(w) if w.title.as_deref() == Some("Example")));
+        assert!(matches!(&a.steps[3], Step::Click(c) if c.double && c.y == 2));
+        assert!(serde_json::from_value::<BatchArgs>(serde_json::json!({"steps": [{"tool": "screenshot"}]})).is_err());
     }
 }

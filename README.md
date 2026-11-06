@@ -48,7 +48,7 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
 
 ## v1 tools
 
-`session_start`, `session_stop`, `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `ui_tree`, `clipboard_get`, `clipboard_set`
+`session_start`, `session_stop`, `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`
 
 ## Layout
 

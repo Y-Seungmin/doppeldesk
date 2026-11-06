@@ -30,7 +30,14 @@ Tell the user which backend you got (the `session_start` reply says), because it
 3. **Act** with `click` (`button`, `double`), `type_text` (any language; a newline presses Enter), `key` (one chord
    such as `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
 4. **Check that it worked** before the next step: the title in `list_windows`, a control's `value=` in `ui_tree`,
-   or a `screenshot`. Apps take a moment to react; if nothing changed, look again once before acting again.
+   or a `screenshot`. Apps take a moment to react: rather than looking again and again, `wait_for` a window
+   `title` (or `title_gone`, or a `control`, which also answers with its rectangle) with a `timeout_ms`.
+
+**Fewer round trips.** Each tool call costs you a turn, and turns, not the desktop, make a task slow. When you can
+predict the next few steps, send them as one `batch`: `steps: [{"tool": "key", "keys": "ctrl+l"}, {"tool":
+"type_text", "text": "https://example.com\n"}, {"tool": "wait_for", "title": "Example Domain"}]`. It stops at the
+first failure and says which step failed. End a batch with a `wait_for` so it returns once the result is there, then
+look once. Keep steps that depend on what you will see (where to click on a new page) for after that look.
 
 Keyboard shortcuts beat hunting for small targets: `ctrl+l` then a URL in a browser, `ctrl+s` to save, `tab` to
 move between fields, `alt+f4` to close.
