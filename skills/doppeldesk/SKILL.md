@@ -45,6 +45,18 @@ Use `launch` (a path, or a name on the PATH) rather than the Start menu, which t
 Windows 11 Sandbox images have no Notepad; Edge is there
 (`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`).
 
+Console programs need care, because `launch` does not give them a window of their own:
+
+- `launch` of `powershell` or `cmd` alone shows nothing or closes at once, even with `-NoExit`. To do one job, pass
+  it as arguments and check the result afterwards: `command: "powershell.exe", args: ["-NoProfile", "-Command",
+  "Set-Content -Encoding UTF8 -Path ... -Value @('line 1','line 2')"]`. For a console you can keep typing into,
+  launch `cmd.exe` with `["/c", "start", "powershell.exe", "-NoExit"]`.
+- In a PowerShell window `type_text` is lost (its line editor drops the characters; only Enter arrives). `key`
+  works, and `cmd` accepts `type_text`. Put a long command in as `launch` arguments, or in the Sandbox with
+  `clipboard_set` then `key` `ctrl+v`.
+- With no text editor, write a text file this way, then open it in Edge (`launch` msedge with the file path) and
+  read it back with `ui_tree` before saying it is saved.
+
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
 would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
 
@@ -105,3 +117,10 @@ them to sign in, or when they want to see what you did.
 
 Call `session_stop` when the task is done, unless the user wants to keep looking at the result. In the Sandbox
 this throws everything away, so get anything the user needs (text, a summary of what you saw) first.
+
+When the result is a file, where it lives matters to the user:
+
+- **Sandbox**: the file disappears at `session_stop`, and doppeldesk cannot copy files out. Say so plainly, give the
+  path inside the Sandbox and the file's full content (read back from the agent desktop, e.g. `clipboard_get` after
+  copying it there), and offer to redo it on the hidden desktop (`backend: "hidden"`) if they need to keep the file.
+- **Hidden desktop**: programs run as the user, so the file is really on their disk. Give the full path.
