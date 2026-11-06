@@ -67,7 +67,8 @@ impl Doppel {
 const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in as window messages, so browsers, \
 Electron and standard controls work, but apps that read the real cursor (games, some custom-drawn UIs) may ignore \
 clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
-(a browser with the same profile) may open its window there instead.";
+(a browser with the same profile) may open its window there instead: launch browsers and Electron apps with their \
+own --user-data-dir (see launch).";
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +141,9 @@ pub struct ScrollArgs {
 pub struct LaunchArgs {
     /// Program path or name on the agent desktop.
     pub command: String,
+    /// Command-line arguments. On the hidden desktop give browsers and Electron apps their own profile here,
+    /// e.g. Edge/Chrome ["--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", url],
+    /// VS Code ["--user-data-dir=C:\\Temp\\dd-code", "--extensions-dir=C:\\Temp\\dd-code-ext", file].
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -267,7 +271,13 @@ impl Doppel {
         }
     }
 
-    #[tool(description = "Start a program on the agent desktop (path, or a name found on its PATH such as notepad).")]
+    #[tool(
+        description = "Start a program on the agent desktop (path, or a name found on its PATH such as notepad). Hidden desktop only: \
+a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
+screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
+--user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance. Explorer and \
+Office cannot be separated this way; use the Sandbox backend for them. Not needed in Windows Sandbox."
+    )]
     async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {
         let action = Action::Launch { command: a.command.clone(), args: a.args };
         match self.ask(action, Duration::from_secs(30)).await {
