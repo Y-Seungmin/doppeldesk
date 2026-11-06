@@ -19,7 +19,9 @@ doppel view
 
 Run it in Windows Terminal 1.22 or newer (or any Sixel terminal) while an agent has a session open: the agent's
 desktop appears in the terminal and follows along, a new picture only when something changed (at most four a
-second). `q` quits. It only watches; the agent keeps working through MCP meanwhile. Colours are reduced to 216, so
+second). `q` quits. It starts watching only. **Ctrl+]** takes control: your clicks (left, right, middle), the
+wheel and your keys go to the agent desktop, until Ctrl+] again; the status line says which mode is on. The agent
+keeps working through MCP meanwhile, so agree who is driving. Colours are reduced to 216, so
 it is for following along, not for reading fine print; the agent's own screenshots are full-quality JPEG.
 
 ## Launching apps on the hidden desktop
@@ -55,6 +57,7 @@ crates/doppel-proto   mailbox protocol shared by both
 scripts/smoke.py      end-to-end check of the built binaries (no sandbox needed)
 scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_apps.py; Pillow needed)
 scripts/view_frames.py   the viewer's frames, without a terminal
+scripts/view_control.py  control from doppel view, run inside a pseudo console (ConPTY)
 ```
 
 ## Build

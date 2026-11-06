@@ -51,7 +51,7 @@ impl Viewer {
         }
         self.last_hash = hash;
         self.frame += 1;
-        let meta = Live { frame: self.frame, width: w, height: h };
+        let meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh };
         crate::put(dir, LIVE_META_NAME, &serde_json::to_value(meta).unwrap_or_default());
     }
 }

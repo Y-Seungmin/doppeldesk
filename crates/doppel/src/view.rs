@@ -1,12 +1,17 @@
 //! `doppel view`: watch the agent desktop live inside the terminal, as Sixel pictures (Windows Terminal 1.22+ or any
-//! Sixel terminal). View only; the agent keeps working through MCP meanwhile. It finds the running session through
-//! the mailbox folders, beats in their `view.json` and prints each new `live.six` the guest writes (see doppel-proto).
+//! Sixel terminal). It finds the running session through the mailbox folders, beats in their `view.json` and prints
+//! each new `live.six` the guest writes (see doppel-proto). It starts watching only; Ctrl+] hands the person's
+//! clicks, wheel and keys to the agent desktop through `ctl.json` until Ctrl+] again. The agent keeps working
+//! through MCP either way.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LIVE_META_NAME, LIVE_NAME, Live, VIEW_NAME, View, encode_view};
+use doppel_proto::{
+    Action, CTL_ACK_NAME, CTL_NAME, Control, ControlAck, LIVE_META_NAME, LIVE_NAME, Live, VIEW_NAME, View, encode_control,
+    encode_view,
+};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
@@ -16,9 +21,15 @@ use windows::Win32::System::Console::{
 };
 
 use crate::mailbox::write_in_place;
+use crate::view_input::{self, Event, Geometry};
 
 /// Used when the terminal does not answer the cell-size query.
 const FALLBACK_CELL: (u32, u32) = (10, 20);
+/// SGR mouse reports for presses and the wheel, only while control is on.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1006l";
+/// A control batch the guest has not answered by then is dropped (the session went away).
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Console {
     input: HANDLE,
@@ -104,6 +115,7 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
+        self.write(MOUSE_OFF);
         self.write("\x1b[?25h\x1b[?1049l");
         unsafe {
             let _ = SetConsoleMode(self.input, self.saved.0);
@@ -145,10 +157,40 @@ pub fn run() -> Result<(), String> {
     let mut last_beat = Instant::now() - Duration::from_secs(10);
     let mut cells = (0, 0);
     let mut shown: Option<(&'static str, u64)> = None;
+    let mut shown_live: Option<(PathBuf, Live)> = None;
     let mut last_status = String::new();
+    let mut control = false;
+    let mut carry = String::new();
+    let mut pending: Vec<Action> = Vec::new();
+    let mut outstanding: Option<(u64, Instant)> = None;
+    let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
+    let mut dropped = false;
     loop {
-        if con.read_chars().chars().any(|c| matches!(c, 'q' | 'Q' | '\x03')) {
-            return Ok(());
+        let (events, rest) = view_input::parse(&(std::mem::take(&mut carry) + &con.read_chars()));
+        carry = rest;
+        let mut forward = Vec::new();
+        for e in events {
+            match e {
+                Event::Toggle => {
+                    control = !control;
+                    con.write(if control { MOUSE_ON } else { MOUSE_OFF });
+                    pending.clear();
+                    last_status.clear();
+                }
+                Event::Text('q' | 'Q') if !control => return Ok(()),
+                Event::Key(k) if !control && k == "ctrl+c" => return Ok(()),
+                e if control => forward.push(e),
+                _ => {}
+            }
+        }
+        if let Some((_, l)) = &shown_live
+            && l.screen_width > 0
+        {
+            let g = Geometry { cell, picture: (l.width, l.height), screen: (l.screen_width, l.screen_height) };
+            pending.extend(view_input::to_actions(forward, &g));
+        }
+        if let Some((dir, _)) = &shown_live {
+            send_control(dir, &mut pending, &mut outstanding, &mut ctl_seq, &mut dropped);
         }
         let size = con.size();
         if size != cells {
@@ -184,13 +226,19 @@ pub fn run() -> Result<(), String> {
             }
             con.write(&format!("\x1b[H{six}"));
             shown = Some((name, l.frame));
+            shown_live = Some((dir.clone(), l));
             last_status.clear(); // a taller picture may have run over the status line
         }
         let status = match shown {
             Some((name, frame)) => {
                 let quiet = sources.iter().filter_map(|s| s.seen).max().map_or(0, |t| t.elapsed().as_secs());
                 let still = if quiet >= 5 { format!(", no change for {quiet} s") } else { String::new() };
-                format!("doppeldesk view: {name}, frame {frame}{still}.  q: quit")
+                let lost = if dropped { " (some input got no answer)" } else { "" };
+                if control {
+                    format!("doppeldesk view: CONTROL of the {name}: your clicks and keys go to it{lost}.  ctrl+]: back to watching")
+                } else {
+                    format!("doppeldesk view: {name}, frame {frame}{still}.  q: quit  ctrl+]: take control")
+                }
             }
             None => "doppeldesk view: waiting for a session (the agent starts one with session_start).  q: quit".into(),
         };
@@ -200,6 +248,42 @@ pub fn run() -> Result<(), String> {
             last_status = line;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One batch in flight: send the next only after the guest answered the last (it would overwrite it otherwise).
+fn send_control(dir: &std::path::Path, pending: &mut Vec<Action>, outstanding: &mut Option<(u64, Instant)>, seq: &mut u64, dropped: &mut bool) {
+    if let Some((s, t)) = *outstanding {
+        let ack: Option<ControlAck> = std::fs::read_to_string(dir.join(CTL_ACK_NAME)).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if ack.is_some_and(|a| a.seq == s) {
+            *outstanding = None;
+        } else if t.elapsed() > CONTROL_TIMEOUT {
+            *outstanding = None;
+            *dropped = true;
+        } else {
+            return;
+        }
+    }
+    // As much as fits in the file; a single action too big for it (a huge paste) is dropped.
+    let mut n = pending.len();
+    while n > 0 {
+        let batch = Control { seq: *seq + 1, actions: pending[..n].to_vec() };
+        match encode_control(&batch) {
+            Ok(raw) => {
+                if write_in_place(&dir.join(CTL_NAME), &raw).is_ok() {
+                    *seq += 1;
+                    *outstanding = Some((*seq, Instant::now()));
+                    pending.drain(..n);
+                }
+                return;
+            }
+            Err(_) if n == 1 => {
+                pending.remove(0);
+                *dropped = true;
+                n = pending.len();
+            }
+            Err(_) => n /= 2,
+        }
     }
 }
 

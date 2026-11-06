@@ -9,6 +9,9 @@
 //! A viewer (`doppel view`) works beside the agent without touching the inbox: it overwrites `view.json` in place
 //! (also created before boot) with a heartbeat and the picture size it wants, and while the heartbeat keeps
 //! changing the guest writes the screen as Sixel to `live.six` whenever it changes, announced by `live.json`.
+//! When the person at the viewer takes control, their clicks and keys go through `ctl.json` (also created before
+//! boot, overwritten in place, padded to [`INBOX_LEN`]) as a batch of actions with the viewer's own seq; the guest
+//! runs them and answers `ctl-ack.json`, and only then may the viewer write the next batch.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +22,38 @@ pub const VIEW_NAME: &str = "view.json";
 pub const VIEW_LEN: usize = 256;
 pub const LIVE_NAME: &str = "live.six";
 pub const LIVE_META_NAME: &str = "live.json";
+pub const CTL_NAME: &str = "ctl.json";
+pub const CTL_ACK_NAME: &str = "ctl-ack.json";
+
+/// A batch of input from the person at the viewer. Only click, type_text, key and scroll are run.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Control {
+    pub seq: u64,
+    pub actions: Vec<Action>,
+}
+
+/// The guest's answer: the last control batch it ran.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct ControlAck {
+    pub seq: u64,
+}
+
+/// Bytes for `ctl.json` (always [`INBOX_LEN`] long); an error if the batch does not fit.
+pub fn encode_control(c: &Control) -> Result<Vec<u8>, String> {
+    let mut body = serde_json::to_vec(c).map_err(|e| e.to_string())?;
+    if body.len() > INBOX_LEN {
+        return Err(format!("control batch is {} bytes, the file holds {}", body.len(), INBOX_LEN));
+    }
+    body.resize(INBOX_LEN, b' ');
+    Ok(body)
+}
+
+/// A batch newer than `done`, or None (idle file, old batch, or caught mid-write).
+pub fn decode_control(raw: &[u8], done: u64) -> Option<Control> {
+    let text = String::from_utf8_lossy(raw);
+    let c: Control = serde_json::from_str(text.trim_matches(|c: char| c == '\0' || c.is_whitespace())).ok()?;
+    (c.seq > done).then_some(c)
+}
 
 /// What the viewer writes into `view.json`. `beat` goes up about once a second while it runs; the picture is fit
 /// inside `width` x `height` pixels.
@@ -35,6 +70,11 @@ pub struct Live {
     pub frame: u64,
     pub width: u32,
     pub height: u32,
+    /// The agent desktop's own size, to turn a point on the picture into desktop pixels.
+    #[serde(default)]
+    pub screen_width: u32,
+    #[serde(default)]
+    pub screen_height: u32,
 }
 
 pub fn encode_view(v: &View) -> Vec<u8> {
@@ -295,6 +335,18 @@ mod tests {
         assert_eq!(decode_view(&raw), Some(v));
         assert_eq!(decode_view(&encode_view(&View::default())), None);
         assert_eq!(decode_view(br#"{"beat":4,"wid"#), None);
+    }
+
+    #[test]
+    fn control_round_trip_and_seq_gate() {
+        let c = Control { seq: 2, actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }] };
+        let raw = encode_control(&c).unwrap();
+        assert_eq!(raw.len(), INBOX_LEN);
+        assert_eq!(decode_control(&raw, 1), Some(c.clone()));
+        assert_eq!(decode_control(&raw, 2), None);
+        assert_eq!(decode_control(&encode_control(&Control::default()).unwrap(), 0), None);
+        let big = Control { seq: 3, actions: vec![Action::TypeText { text: "x".repeat(INBOX_LEN) }] };
+        assert!(encode_control(&big).is_err());
     }
 
     #[test]

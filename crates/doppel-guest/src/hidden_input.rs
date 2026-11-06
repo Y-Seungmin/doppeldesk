@@ -30,6 +30,10 @@ const BM_CLICK: u32 = 0xF5;
 const VK_CONTROL: u16 = 0x11;
 const VK_MENU: u16 = 0x12; // alt
 
+/// Posted mouse messages wait in the app's queue, while typed text is sent and handled at once; without a pause a
+/// character typed right after a click can arrive in the middle of it and get lost (seen in the viewer test).
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// The control the last click went to, so typing right after a click lands there.
 static LAST_CLICK: Mutex<usize> = Mutex::new(0);
 
@@ -107,6 +111,7 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
         for _ in 0..if double { 2 } else { 1 } {
             post(target, BM_CLICK, 0, 0)?;
         }
+        std::thread::sleep(SETTLE);
         return Ok(());
     }
     let (down, mk) = match button {
@@ -122,6 +127,7 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
         post(target, down + 2, mk, l)?; // a real double click's second press arrives as *BUTTONDBLCLK
         post(target, down + 1, 0, l)?;
     }
+    std::thread::sleep(SETTLE);
     Ok(())
 }
 
@@ -145,7 +151,9 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
         let (x, y) = (from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
         post(target, WM_MOUSEMOVE, mk, make_lparam(x - ox, y - oy))?;
     }
-    post(target, down + 1, 0, make_lparam(to.0 - ox, to.1 - oy))
+    post(target, down + 1, 0, make_lparam(to.0 - ox, to.1 - oy))?;
+    std::thread::sleep(SETTLE);
+    Ok(())
 }
 
 pub fn scroll(x: i32, y: i32, dy: i32) -> Result<(), String> {

@@ -1,0 +1,137 @@
+"""Control from `doppel view`, end to end without touching the real keyboard or mouse: doppel view runs inside a
+pseudo console (ConPTY, what Windows Terminal itself uses), and this script types into it the bytes a terminal sends
+for keys and mouse clicks. A hidden session shows the test form; the checks read the form back through MCP.
+Run after `cargo build --release`: python scripts/view_control.py"""
+import ctypes, json, os, re, sys, threading, time
+from ctypes import wintypes as w
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_sandbox import Client  # noqa: E402
+import mcp_tools  # noqa: E402
+
+DOPPEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "doppel.exe")
+MB = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", "mailbox")
+COLS, ROWS, CELL = 140, 42, (10, 20)
+k32 = ctypes.windll.kernel32
+ok = True
+
+
+def check(name, cond, detail=""):
+    global ok
+    ok &= bool(cond)
+    print("%-4s %s %s" % ("ok" if cond else "FAIL", name, detail), flush=True)
+
+
+class COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class STARTUPINFOEX(ctypes.Structure):
+    _fields_ = [("StartupInfo", ctypes.c_byte * 104), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", w.HANDLE), ("hThread", w.HANDLE), ("dwProcessId", w.DWORD), ("dwThreadId", w.DWORD)]
+
+
+class Pty:
+    """doppel view in a ConPTY; answers its cell-size query as a terminal with 10x20 cells would."""
+
+    def __init__(self, cmd):
+        k32.CreatePseudoConsole.argtypes = [COORD, w.HANDLE, w.HANDLE, w.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        in_r, in_w, out_r, out_w = w.HANDLE(), w.HANDLE(), w.HANDLE(), w.HANDLE()
+        k32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0)
+        k32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0)
+        self.hpc = ctypes.c_void_p()
+        assert k32.CreatePseudoConsole(COORD(COLS, ROWS), in_r, out_w, 0, ctypes.byref(self.hpc)) == 0
+        size = ctypes.c_size_t()
+        k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        attrs = ctypes.create_string_buffer(size.value)
+        k32.InitializeProcThreadAttributeList(attrs, 1, 0, ctypes.byref(size))
+        k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, w.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+        k32.UpdateProcThreadAttribute(attrs, 0, 0x20016, self.hpc, ctypes.sizeof(ctypes.c_void_p), None, None)  # PSEUDOCONSOLE
+        si = STARTUPINFOEX(); ctypes.memmove(si.StartupInfo, ctypes.byref(ctypes.c_ulong(ctypes.sizeof(si))), 4)
+        # STARTF_USESTDHANDLES with no handles: the child gets the pseudo console, not this script's redirected pipes.
+        ctypes.memmove(ctypes.addressof(si.StartupInfo) + 60, ctypes.byref(ctypes.c_ulong(0x100)), 4)
+        si.lpAttributeList = ctypes.cast(attrs, ctypes.c_void_p).value
+        self.pi = PROCESS_INFORMATION()
+        cmdline = ctypes.create_unicode_buffer(cmd)
+        assert k32.CreateProcessW(None, cmdline, None, None, False, 0x00080000, None, None, ctypes.byref(si), ctypes.byref(self.pi))
+        self.in_w, self.out_r, self.out = in_w, out_r, bytearray()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        buf, n = ctypes.create_string_buffer(65536), w.DWORD()
+        while k32.ReadFile(self.out_r, buf, 65536, ctypes.byref(n), None) and n.value:
+            chunk = buf.raw[:n.value]
+            self.out += chunk
+            if b"\x1b[16t" in chunk:
+                self.send("\x1b[6;%d;%dt" % (CELL[1], CELL[0]))
+
+    def send(self, s):
+        data, n = s.encode(), w.DWORD()
+        k32.WriteFile(self.in_w, data, len(data), ctypes.byref(n), None)
+
+    def text(self):
+        return self.out.decode("utf-8", "replace")
+
+    def alive(self):
+        return k32.WaitForSingleObject(self.pi.hProcess, 0) == 0x102
+
+    def close(self):
+        k32.ClosePseudoConsole(self.hpc)
+
+
+def cell_of(x, y):
+    """Terminal cell (1-based) whose middle shows desktop pixel (x, y), from the frame the viewer last showed."""
+    live = json.load(open(os.path.join(MB, "live.json")))
+    px, py = x * live["width"] / live["screen_width"], y * live["height"] / live["screen_height"]
+    return int(px // CELL[0]) + 1, int(py // CELL[1]) + 1
+
+
+def main():
+    global ok
+    c = Client()
+    c.call("session_start", backend="hidden")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", mcp_tools.FORM])
+    time.sleep(4)
+    pty = Pty('"%s" view' % DOPPEL)
+    check("viewer shows frames in the pseudo console", mcp_tools.wait(lambda: "frame" in pty.text(), 10))
+    check("it starts watching only", "take control" in pty.text())
+
+    pty.send("typed while watching")
+    time.sleep(1)
+    tree = c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"]
+    check("watching does not pass keys on", "typed while watching" not in tree)
+
+    pty.send("\x1d")
+    check("ctrl+] switches to control", mcp_tools.wait(lambda: "CONTROL" in pty.text(), 3))
+
+    # Click into the text box through the picture, then type with Enter, Korean and an arrow key.
+    f = mcp_tools.form(c)[0]
+    col, row = cell_of(f["x"] + f["w"] // 2, f["y"] + f["h"] // 2)
+    pty.send("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (col, row, col, row))
+    pty.send("from the viewer\r한글 줄\x1b[D!")
+    want = "from the viewer\r\n한글 !줄"
+    got = mcp_tools.wait(lambda: want in c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"].replace("\\r\\n", "\r\n"), 8)
+    value = re.search(r'Edit "" id="\d+" value=("(?:[^"\\]|\\.)*")', c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"])
+    check("click + keys from the viewer reach the text box", got, "got %s" % (value and value.group(1)))
+
+    # Click the Done button through the picture.
+    m = re.search(r'Button "Done".*\[(\d+),(\d+),(\d+),(\d+)\]', c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"])
+    bx, by, bw, bh = map(int, m.groups())
+    col, row = cell_of(bx + bw // 2, by + bh // 2)
+    pty.send("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (col, row, col, row))
+    check("a click on the picture presses the form's button", mcp_tools.wait(lambda: mcp_tools.form(c, "done clicked"), 5))
+
+    pty.send("\x1d")
+    check("ctrl+] again goes back to watching", mcp_tools.wait(lambda: pty.text().rfind("take control") > pty.text().rfind("CONTROL"), 3))
+    pty.send("q")
+    check("q quits", mcp_tools.wait(lambda: not pty.alive(), 5))
+    pty.close()
+    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
+    print("view control ok" if ok else "view control FAILED"); sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

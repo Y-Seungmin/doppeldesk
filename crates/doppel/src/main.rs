@@ -8,6 +8,7 @@ mod mailbox;
 mod sandbox;
 mod tools;
 mod view;
+mod view_input;
 
 use rmcp::{ServiceExt, transport::stdio};
 

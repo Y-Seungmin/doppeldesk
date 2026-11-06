@@ -23,7 +23,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use doppel_proto::{Action, Inbox, Response, decode_inbox, response_name, INBOX_NAME, READY_NAME};
+use doppel_proto::{
+    Action, CTL_ACK_NAME, CTL_NAME, ControlAck, INBOX_NAME, Inbox, READY_NAME, Response, decode_control, decode_inbox,
+    response_name,
+};
 
 const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
 
@@ -41,6 +44,8 @@ fn main() {
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
     let mut viewer = live::Viewer::default();
+    let ctl = dir.join(CTL_NAME);
+    let mut ctl_done = 0u64;
     loop {
         if let Some(raw) = read_shared(&inbox) {
             let reply = match decode_inbox(&raw, done) {
@@ -52,6 +57,16 @@ fn main() {
                 done = res.seq;
                 put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default());
             }
+        }
+        // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
+        if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, ctl_done)) {
+            for a in c.actions {
+                if matches!(a, Action::Click { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
+                    let _ = handle(&dir, 0, a, hidden);
+                }
+            }
+            ctl_done = c.seq;
+            put(&dir, CTL_ACK_NAME, &serde_json::to_value(ControlAck { seq: c.seq }).unwrap_or_default());
         }
         viewer.tick(&dir, hidden);
         std::thread::sleep(Duration::from_millis(50));
