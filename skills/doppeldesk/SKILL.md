@@ -46,9 +46,10 @@ Windows 11 Sandbox images have no Notepad; Edge is there
 (`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`).
 
 Console programs (Sandbox): `launch` gives `cmd` and `powershell` a console window of their own, and `type_text`
-works in `cmd`. In a PowerShell window typed characters are lost, so give PowerShell its job as arguments:
-`command: "powershell.exe", args: ["-NoProfile", "-Command", "Set-Content -Encoding UTF8 -Path ... -Value
-@('line 1','line 2')"]`. With no text editor, write a text file this way, then open it in Edge (`launch` msedge
+works in both once the prompt is showing (PowerShell takes several seconds; keys sent before that are lost). In a
+PowerShell window only characters on the keyboard layout arrive, not Korean or other non-layout text; put such
+text in a `cmd` window, or give PowerShell its job as arguments: `command: "powershell.exe", args: ["-NoProfile",
+"-Command", "Set-Content -Encoding UTF8 -Path ... -Value @('line 1','line 2')"]`. With no text editor, write a text file this way, then open it in Edge (`launch` msedge
 with the file path) and read it back with `ui_tree` before saying it is saved. Console text is not in `ui_tree`;
 read it from a `screenshot`.
 
