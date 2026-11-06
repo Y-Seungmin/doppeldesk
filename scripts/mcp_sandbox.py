@@ -3,7 +3,7 @@
 2. session_start, then close the client without session_stop: the server must close the sandbox itself.
 Screenshots are saved to %LOCALAPPDATA%/doppeldesk-test/mcp-*.jpg for a look.
 Run after `cargo build --release`: python scripts/mcp_sandbox.py"""
-import base64, json, os, subprocess, sys, time
+import base64, io, json, os, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOPPEL = os.path.join(ROOT, "target", "release", "doppel.exe")
@@ -20,6 +20,14 @@ def agent_mailbox(backend):
     dirs = [os.path.join(base, "hidden", d, "mailbox") for d in os.listdir(os.path.join(base, "hidden"))]
     dirs = [d for d in dirs if os.path.exists(os.path.join(d, "ready.json"))]
     return max(dirs, key=lambda d: os.path.getmtime(os.path.join(d, "ready.json")))
+
+
+def changed_fraction(jpeg_a, jpeg_b):
+    """Share of pixels that differ by more than JPEG noise between two same-size screenshots."""
+    from PIL import Image, ImageChops
+    a, b = (Image.open(io.BytesIO(j)).convert("L") for j in (jpeg_a, jpeg_b))
+    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > 40 else 0)
+    return sum(diff.histogram()[255:]) / (a.width * a.height)
 
 
 def sandbox_running():
@@ -68,7 +76,7 @@ def main():
     while not changed and time.time() - t0 < 5:
         time.sleep(0.5)
         _, img = c.call("screenshot", scale=0.5, quality=70)
-        changed = abs(len(img[0]) - len(before[0])) > len(before[0]) * 0.01
+        changed = changed_fraction(before[0], img[0]) > 0.005  # pixels, not JPEG size: busy wallpapers hide a menu
     ok &= changed; print("context menu changed the screen:", changed)
     open(os.path.join(OUT, "mcp-2-context-menu.jpg"), "wb").write(img[0])
     r, _ = c.call("session_stop"); ok &= not r.get("isError")

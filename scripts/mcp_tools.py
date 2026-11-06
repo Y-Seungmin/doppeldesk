@@ -21,6 +21,7 @@ SAVED_ON_HOST = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "sandbox"
 TITLE = "doppel typing test"
 FORM = r"""Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form; $f.Text = '%s'; $f.Width = 900; $f.Height = 600; $f.KeyPreview = $true
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(40, 40)
 $t = New-Object Windows.Forms.TextBox; $t.Multiline = $true; $t.AcceptsReturn = $true; $t.AcceptsTab = $true
 $t.ScrollBars = 'Vertical'; $t.Dock = 'Fill'; $t.Font = New-Object Drawing.Font('Consolas', 14); $f.Controls.Add($t)
 $b = New-Object Windows.Forms.Button; $b.Text = 'Done'; $b.Name = 'doneButton'; $b.Dock = 'Bottom'; $b.Height = 40
