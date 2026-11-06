@@ -1,0 +1,70 @@
+# Every push and pull request: lint, test, build and package on Windows, keep the zip as an artifact.
+# A tag v<version> (matching Cargo.toml) also publishes a GitHub release with the zip and its .sha256.
+# The Sandbox and hidden-desktop end-to-end checks need a real desktop and stay local (scripts/mcp_*.py).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc --version
+
+      - name: Clippy (warnings fail the build)
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --release --locked
+
+      - name: Package (build, third-party notices, smoke test, zip)
+        run: python scripts/package.py
+
+      - name: Third-party notices are up to date in the repository
+        run: git diff --exit-code -- THIRD-PARTY-NOTICES.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doppeldesk-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: doppeldesk-windows-x64
+          path: dist
+
+      - name: Tag matches the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          ls dist/doppeldesk-$version-windows-x64.zip
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "doppeldesk $GITHUB_REF_NAME" --generate-notes --verify-tag
