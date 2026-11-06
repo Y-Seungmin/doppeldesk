@@ -6,10 +6,10 @@ Run after `cargo build --release`: python scripts/view_frames.py"""
 import json, os, re, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mcp_sandbox import OUT, Client  # noqa: E402
+from mcp_sandbox import OUT, Client, agent_mailbox  # noqa: E402
 import mcp_tools  # noqa: E402
 
-MB = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", "mailbox")
+MB = None  # the session's mailbox, known once it started
 ok = True
 
 
@@ -34,6 +34,7 @@ def live():
 
 c = Client()
 c.call("session_start", backend="hidden")
+MB = agent_mailbox("hidden")
 c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", mcp_tools.FORM])
 time.sleep(4)
 check("no frames before a viewer beats", live() is None)

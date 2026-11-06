@@ -8,13 +8,13 @@ import ctypes, json, os, re, sys, threading, time
 from ctypes import wintypes as w
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mcp_sandbox import Client  # noqa: E402
+from mcp_sandbox import Client, agent_mailbox  # noqa: E402
 import mcp_tools  # noqa: E402
 
 DOPPEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "doppel.exe")
 # mcp_tools reads the same argument for where its form saves; it only knows "sandbox" and anything else.
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "hidden"
-MB = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", BACKEND, "mailbox")
+MB = None  # the session's mailbox, known once it started
 COLS, ROWS, CELL = 140, 42, (10, 20)
 k32 = ctypes.windll.kernel32
 ok = True
@@ -99,6 +99,8 @@ def main():
     if BACKEND == "sandbox":
         assert not mcp_tools.sandbox_running(), "close the running Windows Sandbox first"
     r, _ = c.call("session_start", backend=BACKEND, network=False)
+    global MB
+    MB = agent_mailbox(BACKEND)
     check("session starts (%s)" % BACKEND, not r.get("isError"), r["content"][0]["text"].splitlines()[-1])
     if BACKEND == "sandbox":
         time.sleep(5)  # let the desktop finish drawing

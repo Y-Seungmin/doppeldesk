@@ -11,6 +11,17 @@ OUT = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk-test"); os.makedirs(O
 PROCS = ("windowssandbox.exe", "windowssandboxserver.exe", "windowssandboxremotesession.exe", "windowssandboxclient.exe")
 
 
+def agent_mailbox(backend):
+    """The running session's mailbox on the host: one for the Sandbox, one per server process for the hidden desktop
+    (the newest is the session this script just started)."""
+    base = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk")
+    if backend == "sandbox":
+        return os.path.join(base, "sandbox", "mailbox")
+    dirs = [os.path.join(base, "hidden", d, "mailbox") for d in os.listdir(os.path.join(base, "hidden"))]
+    dirs = [d for d in dirs if os.path.exists(os.path.join(d, "ready.json"))]
+    return max(dirs, key=lambda d: os.path.getmtime(os.path.join(d, "ready.json")))
+
+
 def sandbox_running():
     out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout.lower()
     return any('"%s"' % p in out for p in PROCS)

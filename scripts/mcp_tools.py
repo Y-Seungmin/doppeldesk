@@ -14,9 +14,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import OUT, Client, sandbox_running  # noqa: E402
 
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "sandbox"
-HOST_MAILBOX = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", BACKEND, "mailbox")
-# Where the form saves, as seen from the agent desktop: the mapped folder in the Sandbox, the host folder otherwise.
-SAVE_AS = r"C:\agent\mailbox\typed.txt" if BACKEND == "sandbox" else os.path.join(HOST_MAILBOX, "typed.txt")
+# Where the form saves, as seen from the agent desktop, and where the host finds the file: the mapped mailbox in the
+# Sandbox; on the hidden desktop the agent's programs run on the host, so any host folder.
+SAVE_AS = r"C:\agent\mailbox\typed.txt" if BACKEND == "sandbox" else os.path.join(OUT, "typed.txt")
+SAVED_ON_HOST = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "sandbox", "mailbox", "typed.txt") if BACKEND == "sandbox" else SAVE_AS
 TITLE = "doppel typing test"
 FORM = r"""Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form; $f.Text = '%s'; $f.Width = 900; $f.Height = 600; $f.KeyPreview = $true
@@ -81,6 +82,8 @@ def main():
     ok = True
     c = Client()
     r, _ = c.call("key", keys="ctrl+banana"); ok &= r.get("isError") is True  # rejected before any session is needed
+    if os.path.exists(SAVED_ON_HOST):
+        os.remove(SAVED_ON_HOST)
     r, _ = c.call("session_start", backend=BACKEND, network=False); ok &= not r.get("isError")
     if BACKEND == "sandbox":
         time.sleep(5)  # let the desktop finish drawing
@@ -94,7 +97,7 @@ def main():
         r, _ = c.call("type_text", text=TEXT); ok &= not r.get("isError")
         r, img = c.call("screenshot"); open(os.path.join(OUT, "tools-1-typed.jpg"), "wb").write(img[0])
         r, _ = c.call("key", keys="ctrl+s"); ok &= not r.get("isError")
-        saved = os.path.join(HOST_MAILBOX, "typed.txt")
+        saved = SAVED_ON_HOST
         got = wait(lambda: os.path.exists(saved) and open(saved, encoding="utf-8-sig").read(), 10)
         same = (got or "").replace("\r\n", "\n") == TEXT
         print("saved file matches typed text:", same); ok &= same

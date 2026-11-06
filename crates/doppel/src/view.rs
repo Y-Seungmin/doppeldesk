@@ -134,29 +134,50 @@ fn parse_cell_reply(s: &str) -> Option<(u32, u32)> {
 }
 
 struct Source {
-    name: &'static str,
+    name: String,
     dir: PathBuf,
     frame: u64,
     seen: Option<Instant>,
 }
 
+/// The Sandbox mailbox and one per hidden-desktop server (`hidden/<pid>/mailbox`), wherever a session made one.
+fn session_dirs(local: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let mut out = vec![("sandbox".to_string(), local.join("sandbox").join("mailbox"))];
+    if let Ok(entries) = std::fs::read_dir(local.join("hidden")) {
+        for e in entries.flatten() {
+            if let Some(pid) = e.file_name().to_str().filter(|n| n.parse::<u32>().is_ok()) {
+                out.push((format!("hidden desktop {pid}"), e.path().join("mailbox")));
+            }
+        }
+    }
+    out.retain(|(_, d)| d.join(VIEW_NAME).exists());
+    out
+}
+
+/// Add sessions that appeared and drop those that went away. A new source starts at its current frame, so a
+/// frame a stopped session left behind is never shown.
+fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
+    let found = session_dirs(local);
+    sources.retain(|s| found.iter().any(|(_, d)| *d == s.dir));
+    for (name, dir) in found {
+        if !sources.iter().any(|s| s.dir == dir) {
+            let frame = read_live(&dir).map_or(0, |l| l.frame);
+            sources.push(Source { name, dir, frame, seen: None });
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
-    let mut sources: Vec<Source> = [("sandbox", "sandbox"), ("hidden desktop", "hidden")]
-        .into_iter()
-        .map(|(name, d)| Source { name, dir: local.join(d).join("mailbox"), frame: 0, seen: None })
-        .collect();
-    // A stopped session leaves its last frame behind; only frames written from now on count.
-    for s in sources.iter_mut() {
-        s.frame = read_live(&s.dir).map_or(0, |l| l.frame);
-    }
+    let mut sources: Vec<Source> = Vec::new();
+    refresh(&mut sources, &local);
     let con = Console::open()?;
     let cell = con.cell();
     // Unique per run, so a guest that saw an earlier viewer still notices this one.
     let mut beat = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs());
     let mut last_beat = Instant::now() - Duration::from_secs(10);
     let mut cells = (0, 0);
-    let mut shown: Option<(&'static str, u64)> = None;
+    let mut shown: Option<(String, u64)> = None;
     let mut shown_live: Option<(PathBuf, Live)> = None;
     let mut last_status = String::new();
     let mut control = false;
@@ -205,18 +226,23 @@ pub fn run() -> Result<(), String> {
         if last_beat.elapsed() >= Duration::from_secs(1) {
             last_beat = Instant::now();
             beat += 1;
+            refresh(&mut sources, &local);
             let v = View { beat, width: cols * cell.0, height: (rows - 1) * cell.1 };
             for s in &sources {
                 let _ = write_in_place(&s.dir.join(VIEW_NAME), &encode_view(&v)); // only where a session made one
             }
         }
-        // Show whichever session produced the newest frame.
+        // Show the session already on screen; switch only when it has gone quiet and another one shows frames.
+        let current = shown_live.as_ref().map(|(d, _)| d.clone());
+        let current_alive = sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
         let mut fresh = None;
         for s in sources.iter_mut() {
             if let Some(l) = read_live(&s.dir).filter(|l| l.frame != s.frame) {
                 s.frame = l.frame;
                 s.seen = Some(Instant::now());
-                fresh = Some((s.name, s.dir.clone(), l));
+                if !current_alive || Some(&s.dir) == current.as_ref() {
+                    fresh = Some((s.name.clone(), s.dir.clone(), l));
+                }
             }
         }
         if let Some((name, dir, l)) = fresh
@@ -226,11 +252,11 @@ pub fn run() -> Result<(), String> {
                 con.write("\x1b[2J");
             }
             con.write(&format!("\x1b[H{six}"));
-            shown = Some((name, l.frame));
+            shown = Some((name.clone(), l.frame));
             shown_live = Some((dir.clone(), l));
             last_status.clear(); // a taller picture may have run over the status line
         }
-        let status = match shown {
+        let status = match &shown {
             Some((name, frame)) => {
                 let quiet = sources.iter().filter_map(|s| s.seen).max().map_or(0, |t| t.elapsed().as_secs());
                 let still = if quiet >= 5 { format!(", no change for {quiet} s") } else { String::new() };

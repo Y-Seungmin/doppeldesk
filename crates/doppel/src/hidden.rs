@@ -16,7 +16,8 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, HDESK};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+    CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -43,6 +44,15 @@ impl Drop for Hidden {
             // Windows destroys the desktop once its last handle is closed and no thread uses it any more.
             let _ = CloseDesktop(self.desktop);
         }
+        if let Some(session_dir) = self.mailbox.dir().parent() {
+            // The guest may still hold a file for a moment after being killed.
+            for _ in 0..10 {
+                if std::fs::remove_dir_all(session_dir).is_ok() || !session_dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -53,7 +63,10 @@ impl Hidden {
             return Err(format!("{} not found next to doppel.exe", guest.display()));
         }
         let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
-        let mailbox = Mailbox::create(std::path::PathBuf::from(local).join("doppeldesk").join("hidden").join("mailbox"))?;
+        // One folder per server process (several clients may each run one), named by its pid.
+        let all = std::path::PathBuf::from(local).join("doppeldesk").join("hidden");
+        remove_stale(&all);
+        let mailbox = Mailbox::create(all.join(std::process::id().to_string()).join("mailbox"))?;
         // Unique per server process, so two clients each get their own desktop.
         let name = format!("doppeldesk-{}", std::process::id());
 
@@ -107,6 +120,28 @@ impl Hidden {
             let _ = CloseHandle(pi.hProcess);
             assigned.map_err(|e| format!("job object: {e}"))
         }
+    }
+}
+
+/// Remove the folders of servers that are no longer running (a crash skips Drop).
+fn remove_stale(all: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(all) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !process_alive(pid) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE;
+        let _ = CloseHandle(h);
+        alive
     }
 }
 
