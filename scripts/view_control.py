@@ -1,7 +1,9 @@
 """Control from `doppel view`, end to end without touching the real keyboard or mouse: doppel view runs inside a
 pseudo console (ConPTY, what Windows Terminal itself uses), and this script types into it the bytes a terminal sends
 for keys and mouse clicks. A hidden session shows the test form; the checks read the form back through MCP.
-Run after `cargo build --release`: python scripts/view_control.py"""
+Run after `cargo build --release`:
+  python scripts/view_control.py hidden     hidden desktop (default; nothing appears)
+  python scripts/view_control.py sandbox    Windows Sandbox (opens a Sandbox window, ~1 minute)"""
 import ctypes, json, os, re, sys, threading, time
 from ctypes import wintypes as w
 
@@ -10,7 +12,9 @@ from mcp_sandbox import Client  # noqa: E402
 import mcp_tools  # noqa: E402
 
 DOPPEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "doppel.exe")
-MB = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", "mailbox")
+# mcp_tools reads the same argument for where its form saves; it only knows "sandbox" and anything else.
+BACKEND = sys.argv[1] if len(sys.argv) > 1 else "hidden"
+MB = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", BACKEND, "mailbox")
 COLS, ROWS, CELL = 140, 42, (10, 20)
 k32 = ctypes.windll.kernel32
 ok = True
@@ -92,7 +96,12 @@ def cell_of(x, y):
 def main():
     global ok
     c = Client()
-    c.call("session_start", backend="hidden")
+    if BACKEND == "sandbox":
+        assert not mcp_tools.sandbox_running(), "close the running Windows Sandbox first"
+    r, _ = c.call("session_start", backend=BACKEND, network=False)
+    check("session starts (%s)" % BACKEND, not r.get("isError"), r["content"][0]["text"].splitlines()[-1])
+    if BACKEND == "sandbox":
+        time.sleep(5)  # let the desktop finish drawing
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", mcp_tools.FORM])
     time.sleep(4)
     pty = Pty('"%s" view' % DOPPEL)
