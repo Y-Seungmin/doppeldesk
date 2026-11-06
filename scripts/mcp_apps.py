@@ -1,0 +1,161 @@
+"""Real apps on the hidden desktop: Microsoft Edge (Chromium) and VS Code (Electron), each with its own throwaway
+profile so it starts a new instance instead of handing the window to one already open on the user's desktop.
+  Edge:    scripts/apps/page.html reports every action in its title (clicks, double click, right click, typed text,
+           ctrl+k, scroll), read back through list_windows; element rectangles come from ui_tree.
+  VS Code: type into a new file, ctrl+s, compare the file on disk.
+Both: screenshots saved to %LOCALAPPDATA%/doppeldesk-test/apps-*.jpg, no test window on the user's desktop, no process
+of the throwaway profiles left after session_stop. Run after `cargo build --release`: python scripts/mcp_apps.py"""
+import json, os, re, shutil, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_sandbox import OUT, Client  # noqa: E402
+from mcp_tools import titles_on_my_desktop, wait  # noqa: E402
+
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+CODE = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Microsoft VS Code", "Code.exe")
+PAGE = "file:///" + os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps", "page.html").replace("\\", "/")
+WORK = os.path.join(OUT, "apps")
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, bool(ok), detail))
+    print("%-4s %s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+    return ok
+
+
+def windows(c):
+    r, _ = c.call("list_windows")
+    return json.loads(r["content"][0]["text"]) if not r.get("isError") else []
+
+
+def find_window(c, part):
+    return next((w for w in windows(c) if part in w["title"]), None)
+
+
+def page_state(c):
+    w = find_window(c, "dd-test {")
+    if not w:
+        return None
+    t = w["title"]
+    return json.loads(t[t.index("{"): t.rindex("}") + 1])
+
+
+def rect(tree, pattern):
+    m = re.search(pattern + r'.*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree, re.M)
+    if not m:
+        return None
+    x, y, w, h = map(int, m.groups())
+    return x + w // 2, y + h // 2
+
+
+def shot(c, name):
+    _, img = c.call("screenshot")
+    if img:
+        open(os.path.join(OUT, "apps-%s.jpg" % name), "wb").write(img[0])
+
+
+def leftovers():
+    """Processes still running from either throwaway profile."""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*%s*' } | "
+          "Select-Object -ExpandProperty ProcessId" % WORK)
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="mbcs", errors="replace").stdout
+    return [l for l in out.split() if l.isdigit()]
+
+
+def edge(c):
+    args = ["--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
+            "--disable-sync", "--window-position=80,60", "--window-size=1300,950", "--new-window", PAGE]
+    r, _ = c.call("launch", command=EDGE, args=args)
+    if not check("edge: launch", not r.get("isError")):
+        return
+    check("edge: window on the hidden desktop", wait(lambda: page_state(c) is not None, 30))
+    time.sleep(2)
+    shot(c, "edge-1-start")
+    # Chromium builds its accessibility tree on the first UI Automation query, so ask until the page shows up.
+    tree = ""
+    for _ in range(10):
+        r, _ = c.call("ui_tree", window="dd-test", depth=30)
+        tree = r["content"][0]["text"]
+        if 'Button "Press me"' in tree:
+            break
+        time.sleep(1)
+    open(os.path.join(OUT, "apps-edge-tree.txt"), "w", encoding="utf-8").write(tree)
+    press, twice, menu = rect(tree, r'Button "Press me"'), rect(tree, r'Button "Double me"'), rect(tree, r'Button "Right-click me"')
+    field = rect(tree, r'Edit "Field"')
+    if not check("edge: ui_tree shows the page's buttons and field", press and twice and menu and field):
+        return
+    c.call("click", x=press[0], y=press[1])
+    c.call("click", x=press[0], y=press[1])
+    check("edge: click x2", wait(lambda: (page_state(c) or {}).get("clicks") == 2, 5), str(page_state(c)))
+    c.call("click", x=twice[0], y=twice[1], double=True)
+    check("edge: double click", wait(lambda: (page_state(c) or {}).get("dbl", 0) >= 1, 5))
+    c.call("click", x=menu[0], y=menu[1], button="right")
+    check("edge: right click", wait(lambda: (page_state(c) or {}).get("ctx", 0) >= 1, 5))
+    c.call("click", x=field[0], y=field[1])
+    c.call("type_text", text="héllo 한글 😀")
+    check("edge: type_text into the field", wait(lambda: (page_state(c) or {}).get("text") == "héllo 한글 😀", 5),
+          repr((page_state(c) or {}).get("text")))
+    c.call("key", keys="ctrl+a")
+    c.call("type_text", text="x")
+    check("edge: ctrl+a then type replaces the text", wait(lambda: (page_state(c) or {}).get("text") == "x", 5),
+          repr((page_state(c) or {}).get("text")))
+    c.call("key", keys="ctrl+k")
+    check("edge: ctrl+k reaches the page", wait(lambda: (page_state(c) or {}).get("chord") == "ctrl+k", 5))
+    c.call("scroll", x=press[0], y=press[1] + 300, dy=10)
+    check("edge: scroll", wait(lambda: (page_state(c) or {}).get("y", 0) > 0, 5), "y=%s" % (page_state(c) or {}).get("y"))
+    shot(c, "edge-2-after")
+
+
+def vscode(c):
+    target = os.path.join(WORK, "dd-code.txt")
+    open(target, "w").close()
+    args = ["--user-data-dir=" + os.path.join(WORK, "code"), "--extensions-dir=" + os.path.join(WORK, "code-ext"),
+            "--disable-workspace-trust", "--skip-welcome", "--new-window", target]
+    r, _ = c.call("launch", command=CODE, args=args)
+    if not check("vscode: launch", not r.get("isError")):
+        return
+    w = wait(lambda: find_window(c, "dd-code.txt"), 40)
+    if not check("vscode: window on the hidden desktop", w, w and w["title"]):
+        return
+    time.sleep(4)  # let the editor finish loading
+    shot(c, "code-1-start")
+    c.call("click", x=w["x"] + w["w"] // 2, y=w["y"] + w["h"] // 2)
+    text = "hello 한글 😀\nsecond line"
+    c.call("type_text", text=text)
+    c.call("key", keys="ctrl+s")
+    got = wait(lambda: open(target, encoding="utf-8").read(), 5)
+    check("vscode: type_text + ctrl+s saved the text", (got or "").replace("\r\n", "\n") == text, repr(got))
+    # Its UI tree is far past ui_tree's node limit, so check the palette by running a command whose effect shows.
+    c.call("key", keys="ctrl+shift+p")
+    time.sleep(1)
+    shot(c, "code-2-palette")
+    c.call("type_text", text="File: New Untitled Text File")
+    time.sleep(0.5)
+    c.call("key", keys="enter")
+    w = wait(lambda: find_window(c, "Untitled-1"), 5)
+    check("vscode: ctrl+shift+p, then a command run from the palette", w, w and w["title"])
+
+
+def main():
+    shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
+    for name, fn in (("edge", edge), ("vscode", vscode)):
+        c = Client()
+        r, _ = c.call("session_start", backend="hidden")
+        try:
+            fn(c)
+        finally:
+            leaked = [t for t in titles_on_my_desktop() if "dd-test" in t or "dd-code" in t]
+            check("%s: nothing on the user's desktop" % name, not leaked, str(leaked))
+            c.call("session_stop")
+            c.p.stdin.close(); c.p.wait(10)
+            time.sleep(2)
+            left = leftovers()
+            check("%s: no process left after session_stop" % name, not left, str(left))
+    failed = [n for n, ok, _ in results if not ok]
+    print("\n%d/%d checks passed" % (len(results) - len(failed), len(results)))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

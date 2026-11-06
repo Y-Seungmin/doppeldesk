@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dd-test</title>
+<style>
+  body { font: 20px system-ui, sans-serif; margin: 24px; }
+  button, input { font: inherit; padding: 10px 18px; margin: 8px 0; }
+  #pad { height: 4000px; background: linear-gradient(#e8f0ff, #ffe8e8); }
+</style>
+<h1>doppeldesk hidden-desktop page</h1>
+<button id="press">Press me</button>
+<button id="twice">Double me</button>
+<button id="menu">Right-click me</button>
+<br><input id="field" aria-label="Field" placeholder="type here" size="40">
+<div id="pad">scroll area</div>
+<script>
+  // Every action ends up in the title, which list_windows can read from outside.
+  const s = { clicks: 0, dbl: 0, ctx: 0, chord: "", text: "", y: 0 };
+  const show = () => document.title = "dd-test " + JSON.stringify(s);
+  press.onclick = () => { s.clicks++; show(); };
+  twice.ondblclick = () => { s.dbl++; show(); };
+  menu.oncontextmenu = e => { e.preventDefault(); s.ctx++; show(); };
+  field.oninput = () => { s.text = field.value; show(); };
+  document.onkeydown = e => {
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { s.chord = "ctrl+k"; e.preventDefault(); show(); }
+  };
+  addEventListener("scroll", () => { s.y = Math.round(scrollY); show(); });
+  show();
+</script>
