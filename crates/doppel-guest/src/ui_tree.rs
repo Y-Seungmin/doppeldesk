@@ -1,19 +1,35 @@
 //! UI Automation tree of one window, as indented text lines: cheaper for an agent to read than JSON.
 //!   Button "Save" id=btnSave [x,y,w,h]
-//! Coordinates are screen pixels, the same ones click takes. Uses the control view (no pure layout nodes).
+//! Coordinates are screen pixels, the same ones click takes. Uses the control view.
+//!
+//! Empty containers (Pane, Group or Custom with no name, id or value) are folded: their children are shown in their
+//! place and they do not use up depth. Browsers nest a page ten such layers deep. `find` instead searches the whole
+//! window for controls whose name or id contains a string and prints only those, each with its named ancestors.
 
 use std::fmt::Write;
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     UIA_ValuePatternId,
 };
 
-/// Enough for a busy dialog; a browser page can have thousands, so the agent narrows with depth instead.
+/// Lines in tree mode: enough for a busy dialog; for more, the agent narrows with depth or find.
 const MAX_NODES: usize = 800;
+/// Find mode prints little, so it may look at far more of the tree.
+const FIND_NODES: usize = 5000;
+const FIND_DEPTH: u32 = 60;
+const MAX_MATCHES: usize = 50;
+/// Folded layers do not count towards depth; this bounds the real nesting.
+const HARD_DEPTH: u32 = 100;
 const MAX_VALUE: usize = 200;
+const PATH_NAME: usize = 40;
+/// Chromium and Electron windows build their accessibility tree only after the first UI Automation query, so the
+/// first walk sees just the frame. Walk again until the page (a Document) is there.
+const CHROMIUM_CLASS: &str = "Chrome_WidgetWin_1";
+const CHROMIUM_TRIES: u32 = 4;
 
 const ROLES: [&str; 41] = [
     "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu", "MenuBar",
@@ -28,16 +44,96 @@ pub struct Tree {
     pub truncated: bool,
 }
 
+#[derive(Default)]
+struct Node {
+    role: &'static str,
+    name: String,
+    id: String,
+    value: Option<String>,
+    disabled: bool,
+    offscreen: bool,
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl Node {
+    /// `full`: also the value, state and rectangle (each is another cross-process call).
+    unsafe fn read(el: &IUIAutomationElement, full: bool) -> Node {
+        unsafe {
+            let role = el.CurrentControlType().ok().and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            let mut n = Node {
+                role: role.unwrap_or("Unknown"),
+                name: el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                id: el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                ..Default::default()
+            };
+            if full {
+                if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    && let Ok(v) = p.CurrentValue()
+                    && !v.is_empty()
+                {
+                    n.value = Some(v.to_string());
+                }
+                n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
+                n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
+                n.rect = el.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
+            }
+            n
+        }
+    }
+
+    fn is_empty_container(&self) -> bool {
+        matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none()
+    }
+
+    /// `needle` is already lower case.
+    fn matches(&self, needle: &str) -> bool {
+        self.name.to_lowercase().contains(needle) || self.id.to_lowercase().contains(needle)
+    }
+
+    fn line(&self) -> String {
+        let mut o = format!("{} {}", self.role, serde_json::Value::from(self.name.as_str()));
+        if !self.id.is_empty() {
+            let _ = write!(o, " id={}", serde_json::Value::from(self.id.as_str()));
+        }
+        if let Some(v) = &self.value {
+            let cut: String = v.chars().take(MAX_VALUE).collect();
+            let more = if cut.len() < v.len() { "..." } else { "" };
+            let _ = write!(o, " value={}{more}", serde_json::Value::from(cut));
+        }
+        if self.disabled {
+            o.push_str(" disabled");
+        }
+        if self.offscreen {
+            o.push_str(" offscreen");
+        }
+        if let Some((x, y, w, h)) = self.rect {
+            let _ = write!(o, " [{x},{y},{w},{h}]");
+        }
+        o
+    }
+
+    /// How an ancestor shows in a find result's path.
+    fn label(&self) -> String {
+        let name: String = self.name.chars().take(PATH_NAME).collect();
+        let more = if name.len() < self.name.len() { "..." } else { "" };
+        format!("{} {}{more}", self.role, serde_json::Value::from(name))
+    }
+}
+
 struct Walk {
     walker: IUIAutomationTreeWalker,
     max_depth: u32,
+    find: Option<String>,
     out: String,
     nodes: usize,
+    matches: usize,
     truncated: bool,
+    path: Vec<String>,
+    saw_document: bool,
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
-pub fn tree(window: Option<&str>, depth: u32) -> Result<Tree, String> {
+pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree, String> {
     let hwnd = match window {
         Some(t) => crate::windows_list::find(t)?,
         None => crate::windows_list::foreground().ok_or("no window on the agent desktop; pass window=<title>")?,
@@ -46,66 +142,151 @@ pub fn tree(window: Option<&str>, depth: u32) -> Result<Tree, String> {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
         let root = uia.ElementFromHandle(HWND(hwnd.0)).map_err(|e| format!("window: {e}"))?;
         let walker = uia.ControlViewWalker().map_err(|e| e.to_string())?;
-        let mut w = Walk { walker, max_depth: depth, out: String::new(), nodes: 0, truncated: false };
-        w.visit(&root, 0);
-        Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated })
+        let find = find.map(str::to_lowercase).filter(|f| !f.is_empty());
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
+        let mut tries = 0;
+        loop {
+            let mut w = Walk {
+                walker: walker.clone(),
+                max_depth: depth,
+                find: find.clone(),
+                out: String::new(),
+                nodes: 0,
+                matches: 0,
+                truncated: false,
+                path: Vec::new(),
+                saw_document: false,
+            };
+            if w.find.is_some() {
+                w.search(&root, 0);
+            } else {
+                w.visit(&root, 0, 0);
+            }
+            tries += 1;
+            if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 }
 
 impl Walk {
-    unsafe fn visit(&mut self, el: &IUIAutomationElement, depth: u32) {
+    unsafe fn children(&self, el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        let mut child = unsafe { self.walker.GetFirstChildElement(el) }.ok();
+        while let Some(c) = child {
+            child = unsafe { self.walker.GetNextSiblingElement(&c) }.ok();
+            out.push(c);
+        }
+        out
+    }
+
+    /// Tree mode. `depth` is the shown depth (folded layers do not add to it), `real` the actual nesting.
+    unsafe fn visit(&mut self, el: &IUIAutomationElement, depth: u32, real: u32) {
         if self.nodes >= MAX_NODES {
             self.truncated = true;
             return;
         }
         self.nodes += 1;
-        unsafe { self.line(el, depth) };
-        if depth >= self.max_depth {
+        let n = unsafe { Node::read(el, true) };
+        self.saw_document |= n.role == "Document";
+        let fold = real > 0 && n.is_empty_container();
+        if !fold {
+            let _ = writeln!(self.out, "{}{}", "  ".repeat(depth as usize), n.line());
+        }
+        if real >= HARD_DEPTH {
+            return;
+        }
+        let child_depth = if fold { depth } else { depth + 1 };
+        if child_depth > self.max_depth {
             if unsafe { self.walker.GetFirstChildElement(el) }.is_ok() {
-                let _ = writeln!(self.out, "{}  ...", "  ".repeat(depth as usize));
+                let _ = writeln!(self.out, "{}...", "  ".repeat(child_depth as usize));
             }
             return;
         }
-        let mut child = unsafe { self.walker.GetFirstChildElement(el) }.ok();
-        while let Some(c) = child {
-            unsafe { self.visit(&c, depth + 1) };
+        for c in unsafe { self.children(el) } {
+            unsafe { self.visit(&c, child_depth, real + 1) };
             if self.truncated {
                 return;
             }
-            child = unsafe { self.walker.GetNextSiblingElement(&c) }.ok();
         }
     }
 
-    unsafe fn line(&mut self, el: &IUIAutomationElement, depth: u32) {
-        let o = &mut self.out;
-        o.push_str(&"  ".repeat(depth as usize));
-        let role = unsafe { el.CurrentControlType() }.ok().and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
-        o.push_str(role.unwrap_or("Unknown"));
-        let name = unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
-        let _ = write!(o, " {}", serde_json::Value::from(name));
-        if let Ok(id) = unsafe { el.CurrentAutomationId() }
-            && !id.is_empty()
-        {
-            let _ = write!(o, " id={}", serde_json::Value::from(id.to_string()));
+    /// Find mode: every match as one line, followed by its named ancestors nearest first.
+    unsafe fn search(&mut self, el: &IUIAutomationElement, real: u32) {
+        if self.nodes >= FIND_NODES || self.matches >= MAX_MATCHES {
+            self.truncated = true;
+            return;
         }
-        if let Ok(p) = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            && let Ok(v) = unsafe { p.CurrentValue() }
-            && !v.is_empty()
-        {
-            let v = v.to_string();
-            let cut: String = v.chars().take(MAX_VALUE).collect();
-            let more = if cut.len() < v.len() { "..." } else { "" };
-            let _ = write!(o, " value={}{more}", serde_json::Value::from(cut));
+        self.nodes += 1;
+        let n = unsafe { Node::read(el, false) };
+        self.saw_document |= n.role == "Document";
+        if self.find.as_deref().is_some_and(|f| n.matches(f)) {
+            let full = unsafe { Node::read(el, true) };
+            let _ = write!(self.out, "{}", full.line());
+            if !self.path.is_empty() {
+                let near: Vec<&str> = self.path.iter().rev().take(3).map(String::as_str).collect();
+                let _ = write!(self.out, "  in {}", near.join(" < "));
+            }
+            self.out.push('\n');
+            self.matches += 1;
         }
-        if unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| !b.as_bool()) {
-            o.push_str(" disabled");
+        if real >= FIND_DEPTH {
+            return;
         }
-        if unsafe { el.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
-            o.push_str(" offscreen");
+        let named = !n.name.is_empty();
+        if named {
+            self.path.push(n.label());
         }
-        if let Ok(r) = unsafe { el.CurrentBoundingRectangle() } {
-            let _ = write!(o, " [{},{},{},{}]", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        for c in unsafe { self.children(el) } {
+            unsafe { self.search(&c, real + 1) };
+            if self.truncated {
+                break;
+            }
         }
-        o.push('\n');
+        if named {
+            self.path.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Node;
+
+    fn node(role: &'static str, name: &str, id: &str) -> Node {
+        Node { role, name: name.into(), id: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn only_nameless_layout_nodes_fold() {
+        assert!(node("Pane", "", "").is_empty_container());
+        assert!(node("Group", "", "").is_empty_container());
+        assert!(!node("Pane", "Toolbar", "").is_empty_container());
+        assert!(!node("Pane", "", "view_25").is_empty_container());
+        assert!(!node("Button", "", "").is_empty_container());
+        let mut with_value = node("Pane", "", "");
+        with_value.value = Some("x".into());
+        assert!(!with_value.is_empty_container());
+    }
+
+    #[test]
+    fn find_matches_name_or_id_ignoring_case() {
+        let n = node("Button", "Press me", "press");
+        assert!(n.matches("press m") && n.matches("press") && !n.matches("double"));
+        assert!(node("Edit", "", "FieldBox").matches("fieldbox"));
+    }
+
+    #[test]
+    fn lines_and_labels() {
+        let mut n = node("Button", "Save \"all\"", "btn");
+        n.rect = Some((1, 2, 3, 4));
+        n.disabled = true;
+        assert_eq!(n.line(), r#"Button "Save \"all\"" id="btn" disabled [1,2,3,4]"#);
+        let long = node("Document", &"x".repeat(60), "");
+        assert_eq!(long.label(), format!("Document \"{}\"...", "x".repeat(40)));
     }
 }

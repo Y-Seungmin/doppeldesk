@@ -148,8 +148,11 @@ pub struct LaunchArgs {
 pub struct UiTreeArgs {
     /// Window title (substring). Default: the foreground window.
     pub window: Option<String>,
-    /// Default 6.
+    /// Levels shown, default 6 (1-30). Empty layout containers are folded and do not count.
     pub depth: Option<u32>,
+    /// Only the controls whose name or automation id contains this (case-insensitive), from the whole window,
+    /// each with its named ancestors. Use it for deep or huge trees (web pages, editors).
+    pub find: Option<String>,
 }
 
 fn fail(msg: impl Into<String>) -> CallToolResult {
@@ -282,15 +285,20 @@ impl Doppel {
     }
 
     #[tool(
-        description = "UI Automation tree of a window on the agent desktop, one control per indented line: role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Prefer it over guessing coordinates from a screenshot."
+        description = "UI Automation tree of a window on the agent desktop, one control per indented line: role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot."
     )]
     async fn ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> CallToolResult {
-        match self.ask(Action::UiTree { window: a.window, depth: a.depth }, Duration::from_secs(60)).await {
+        let find = a.find.clone();
+        match self.ask(Action::UiTree { window: a.window, depth: a.depth, find: a.find }, Duration::from_secs(60)).await {
             Ok((r, _)) => {
                 let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default();
                 let mut text = tree.to_string();
+                if let Some(f) = find.filter(|_| tree.is_empty()) {
+                    let n = r.data.get("nodes").cloned().unwrap_or_default();
+                    text = format!("no control whose name or id contains {f:?} ({n} controls searched)\n");
+                }
                 if r.data.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
-                    text.push_str("(stopped at the node limit; ask for a smaller depth or a more specific window)\n");
+                    text.push_str("(stopped at the node limit; ask for a smaller depth, a more specific window, or use find)\n");
                 }
                 done(text)
             }

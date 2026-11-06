@@ -72,18 +72,23 @@ def edge(c):
     check("edge: window on the hidden desktop", wait(lambda: page_state(c) is not None, 30))
     time.sleep(2)
     shot(c, "edge-1-start")
-    # Chromium builds its accessibility tree on the first UI Automation query, so ask until the page shows up.
-    tree = ""
-    for _ in range(10):
-        r, _ = c.call("ui_tree", window="dd-test", depth=30)
-        tree = r["content"][0]["text"]
-        if 'Button "Press me"' in tree:
-            break
-        time.sleep(1)
+    # One call, default depth: ui_tree waits for Chromium to build its accessibility tree, and the page's ~10
+    # layers of empty panes are folded away.
+    r, _ = c.call("ui_tree", window="dd-test")
+    tree = r["content"][0]["text"]
     open(os.path.join(OUT, "apps-edge-tree.txt"), "w", encoding="utf-8").write(tree)
     press, twice, menu = rect(tree, r'Button "Press me"'), rect(tree, r'Button "Double me"'), rect(tree, r'Button "Right-click me"')
-    field = rect(tree, r'Edit "Field"')
-    if not check("edge: ui_tree shows the page's buttons and field", press and twice and menu and field):
+    if not check("edge: ui_tree at the default depth reaches the page's buttons", press and twice and menu,
+                 "%d lines" % tree.count("\n")):
+        return
+    r, _ = c.call("ui_tree", window="dd-test", find="field")
+    found = r["content"][0]["text"]
+    field = rect(found, r'Edit "Field"')
+    check("edge: ui_tree find returns just the field, with its ancestors", field and found.count("\n") == 1 and " in Document " in found,
+          found.strip()[:120])
+    r, _ = c.call("ui_tree", window="dd-test", find="zzz-nothing")
+    check("edge: ui_tree find with no match says so", r["content"][0]["text"].startswith("no control"), r["content"][0]["text"].strip())
+    if not field:
         return
     c.call("click", x=press[0], y=press[1])
     c.call("click", x=press[0], y=press[1])
@@ -126,10 +131,15 @@ def vscode(c):
     c.call("key", keys="ctrl+s")
     got = wait(lambda: open(target, encoding="utf-8").read(), 5)
     check("vscode: type_text + ctrl+s saved the text", (got or "").replace("\r\n", "\n") == text, repr(got))
-    # Its UI tree is far past ui_tree's node limit, so check the palette by running a command whose effect shows.
+    # Its UI tree is far past the tree mode's node limit; find reaches the palette's list all the same.
     c.call("key", keys="ctrl+shift+p")
     time.sleep(1)
     shot(c, "code-2-palette")
+    t0 = time.time()
+    r, _ = c.call("ui_tree", window="Visual Studio Code", find="Manage Accounts")
+    found = r["content"][0]["text"]
+    check("vscode: ui_tree find reaches a command palette item", rect(found, r'"Accounts: Manage Accounts"'),
+          "%.1f s: %s" % (time.time() - t0, found.strip()[:160]))
     c.call("type_text", text="File: New Untitled Text File")
     time.sleep(0.5)
     c.call("key", keys="enter")

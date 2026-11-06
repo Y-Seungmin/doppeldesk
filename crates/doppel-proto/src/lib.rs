@@ -42,12 +42,15 @@ pub enum Action {
         args: Vec<String>,
     },
     ListWindows,
-    /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6.
+    /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6;
+    /// `find`: only the controls whose name or id contains this, searched through the whole window.
     UiTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         depth: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        find: Option<String>,
     },
 }
 

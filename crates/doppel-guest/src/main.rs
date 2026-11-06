@@ -89,7 +89,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::ListWindows => windows_list::list().map(|w| {
             res.data.insert("windows".into(), w.into());
         }),
-        Action::UiTree { window, depth } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30)).map(|t| {
+        Action::UiTree { window, depth, find } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref()).map(|t| {
             res.data.insert("tree".into(), t.text.into());
             res.data.insert("nodes".into(), t.nodes.into());
             res.data.insert("truncated".into(), t.truncated.into());
