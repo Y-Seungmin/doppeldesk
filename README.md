@@ -11,6 +11,17 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (`doppel-guest`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games). Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
+## Watching the agent
+
+```
+doppel view
+```
+
+Run it in Windows Terminal 1.22 or newer (or any Sixel terminal) while an agent has a session open: the agent's
+desktop appears in the terminal and follows along, a new picture only when something changed (at most four a
+second). `q` quits. It only watches; the agent keeps working through MCP meanwhile. Colours are reduced to 216, so
+it is for following along, not for reading fine print; the agent's own screenshots are full-quality JPEG.
+
 ## Launching apps on the hidden desktop
 
 The hidden desktop shares your session, so a program that is already running on your desktop takes over new
@@ -23,7 +34,11 @@ browsers and Electron apps their own empty profile folder, which makes them a se
 | VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
 | Other Electron apps (Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (signed out: the new profile has none of your logins) |
 
-Explorer and Office cannot be separated this way; use the Sandbox backend for them. A fresh profile may go online
+Explorer and Office cannot be separated this way; use the Sandbox backend for them.
+
+The hidden desktop also shares your clipboard (it is in your window station): when the agent copies, what you had
+copied is replaced, and when it pastes, your clipboard goes into its app. Windows Sandbox has its own clipboard
+(doppeldesk turns clipboard sharing off). A fresh profile may go online
 on first start (VS Code installs its chat extension). None of this applies to Windows Sandbox, which is a separate
 machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing reaches your desktop.
 
@@ -38,7 +53,8 @@ crates/doppel         MCP server (stdio) + CLI       -> doppel.exe
 crates/doppel-guest   helper inside Windows Sandbox  -> doppel-guest.exe
 crates/doppel-proto   mailbox protocol shared by both
 scripts/smoke.py      end-to-end check of the built binaries (no sandbox needed)
-scripts/mcp_*.py      end-to-end checks through MCP in a real Windows Sandbox (mcp_tools.py needs Pillow)
+scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_apps.py; Pillow needed)
+scripts/view_frames.py   the viewer's frames, without a terminal
 ```
 
 ## Build

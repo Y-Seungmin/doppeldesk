@@ -12,6 +12,8 @@ mod capture;
 mod hidden_input;
 mod input;
 mod launch;
+mod live;
+mod sixel;
 mod ui_tree;
 mod windows_list;
 
@@ -38,6 +40,7 @@ fn main() {
     put(&dir, READY_NAME, &ready);
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
+    let mut viewer = live::Viewer::default();
     loop {
         if let Some(raw) = read_shared(&inbox) {
             let reply = match decode_inbox(&raw, done) {
@@ -50,6 +53,7 @@ fn main() {
                 put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default());
             }
         }
+        viewer.tick(&dir, hidden);
         std::thread::sleep(Duration::from_millis(50));
     }
 }

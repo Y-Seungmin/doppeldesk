@@ -137,10 +137,15 @@ unsafe fn read_bitmap(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> windows::core::R
 }
 
 /// Capture, optionally downscale, and write a JPEG to `path`. COM must be initialised on this thread.
+/// The whole agent desktop as top-down BGRA. `hidden`: composed from PrintWindow instead of copied from the screen.
+pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+    if hidden { grab_windows() } else { grab() }
+}
+
 /// `hidden`: compose from PrintWindow (hidden desktop) instead of copying the screen (Windows Sandbox).
 pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool) -> windows::core::Result<Shot> {
     let t0 = Instant::now();
-    let (w, h, buf) = if hidden { grab_windows()? } else { grab()? };
+    let (w, h, buf) = grab_screen(hidden)?;
     let t_capture_ms = t0.elapsed().as_millis();
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;

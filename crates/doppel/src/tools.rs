@@ -68,7 +68,8 @@ const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in 
 Electron and standard controls work, but apps that read the real cursor (games, some custom-drawn UIs) may ignore \
 clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
 (a browser with the same profile) may open its window there instead: launch browsers and Electron apps with their \
-own --user-data-dir (see launch).";
+own --user-data-dir (see launch). The clipboard is the user's own: copying (ctrl+c, ctrl+x) replaces what the user \
+had copied, and pasting inserts it, so avoid both unless the user asked for it.";
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]

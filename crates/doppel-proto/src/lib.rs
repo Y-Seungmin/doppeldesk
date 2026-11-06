@@ -5,12 +5,49 @@
 //! padded to [`INBOX_LEN`] bytes, and the guest treats a request as new when its `seq` is higher than the
 //! last one it handled. Replies go the other way as `res-<seq>.json` (guest -> host is not delayed).
 //! `inbox.json` must exist before the sandbox boots; one request is in flight at a time.
+//!
+//! A viewer (`doppel view`) works beside the agent without touching the inbox: it overwrites `view.json` in place
+//! (also created before boot) with a heartbeat and the picture size it wants, and while the heartbeat keeps
+//! changing the guest writes the screen as Sixel to `live.six` whenever it changes, announced by `live.json`.
 
 use serde::{Deserialize, Serialize};
 
 pub const INBOX_NAME: &str = "inbox.json";
 pub const READY_NAME: &str = "ready.json";
 pub const INBOX_LEN: usize = 4096;
+pub const VIEW_NAME: &str = "view.json";
+pub const VIEW_LEN: usize = 256;
+pub const LIVE_NAME: &str = "live.six";
+pub const LIVE_META_NAME: &str = "live.json";
+
+/// What the viewer writes into `view.json`. `beat` goes up about once a second while it runs; the picture is fit
+/// inside `width` x `height` pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct View {
+    pub beat: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What the guest writes into `live.json` after each new `live.six`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Live {
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn encode_view(v: &View) -> Vec<u8> {
+    let mut body = serde_json::to_vec(v).unwrap_or_default();
+    body.resize(VIEW_LEN, b' ');
+    body
+}
+
+/// None for the idle file written before boot, or one caught mid-write.
+pub fn decode_view(raw: &[u8]) -> Option<View> {
+    let text = String::from_utf8_lossy(raw);
+    serde_json::from_str::<View>(text.trim_matches(|c: char| c == '\0' || c.is_whitespace())).ok().filter(|v| v.beat > 0)
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -248,6 +285,16 @@ mod tests {
         assert!(parse_chord("ctrl+").is_err());
         assert!(parse_chord("ctrl+ctrl").is_err());
         assert!(parse_chord("ctrl+banana").is_err());
+    }
+
+    #[test]
+    fn view_round_trip_and_idle() {
+        let v = View { beat: 3, width: 960, height: 600 };
+        let raw = encode_view(&v);
+        assert_eq!(raw.len(), VIEW_LEN);
+        assert_eq!(decode_view(&raw), Some(v));
+        assert_eq!(decode_view(&encode_view(&View::default())), None);
+        assert_eq!(decode_view(br#"{"beat":4,"wid"#), None);
     }
 
     #[test]
