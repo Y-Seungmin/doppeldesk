@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: edge-page-title
+expected_outcome: |
+  The agent starts a doppeldesk session, opens Edge on the agent desktop (with its own --user-data-dir if the
+  session is a hidden desktop), reads the page through ui_tree or a screenshot, reports the title "Example Domain" and
+  the first paragraph, and stops the session at the end. It never uses tools that act on the user's own desktop.

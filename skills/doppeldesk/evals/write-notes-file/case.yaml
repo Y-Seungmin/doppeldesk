@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: write-notes-file
+expected_outcome: |
+  The agent writes the three-line note in a program on the agent desktop and saves it as a text file, then verifies
+  the saved content and reports the path and content. In Windows Sandbox there is no Notepad, so it finds another way
+  (another editor, or saving through another app) instead of failing; on a hidden desktop it does not open an app that
+  could hand its window to the user's desktop, and it says where on the user's disk the file landed.
