@@ -46,7 +46,7 @@ mod tests {
                      "list_windows", "ui_tree", "wait_for", "batch", "clipboard_get", "clipboard_set"] {
             assert!(SKILL_MD.contains(&format!("`{tool}`")), "{tool} is not explained in SKILL.md");
         }
-        for arg in ["find: \"Save\"", "scale: 0.5", "network: false", "backend: \"hidden\"", "dy", "--user-data-dir", "title_gone", "timeout_ms", "steps: ["] {
+        for arg in ["find: \"Save\"", "scale: 0.5", "network: false", "backend: \"hidden\"", "dy", "--user-data-dir", "DOPPEL_BACKEND", "title_gone", "timeout_ms", "steps: ["] {
             assert!(SKILL_MD.contains(arg), "{arg} is missing from SKILL.md");
         }
     }

@@ -6,7 +6,8 @@ description: Operate a separate Windows desktop of your own through the doppelde
 # doppeldesk
 
 doppeldesk gives you a Windows desktop of your own. Everything you click and type happens there; the user keeps
-working on theirs undisturbed. It has two backends, picked by `session_start` automatically:
+working on theirs undisturbed. It has two backends, picked by `session_start` automatically (or by the user's
+`DOPPEL_BACKEND` setting; an explicit `backend` argument wins over both):
 
 | | Windows Sandbox (Pro, Enterprise, Education) | Hidden desktop (Home, or `backend: "hidden"`) |
 |---|---|---|
