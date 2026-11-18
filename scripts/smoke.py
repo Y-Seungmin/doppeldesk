@@ -6,7 +6,7 @@ import json, os, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", sys.argv[1] if len(sys.argv) > 1 else "debug")
-V1 = {"session_start", "session_stop", "screenshot", "click", "type_text", "key", "scroll", "drag", "launch", "list_windows", "ui_tree", "wait_for", "batch", "clipboard_get", "clipboard_set"}
+V1 = {"session_start", "session_stop", "screenshot", "click", "type_text", "key", "scroll", "drag", "launch", "list_windows", "ui_tree", "set_value", "wait_for", "batch", "clipboard_get", "clipboard_set"}
 
 
 def mcp():

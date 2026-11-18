@@ -13,6 +13,7 @@ mod clipboard;
 mod hidden_input;
 mod input;
 mod launch;
+mod refs;
 mod live;
 mod sixel;
 mod ui_tree;
@@ -119,6 +120,12 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
             res.data.insert("text".into(), text.into());
         }),
         Action::ClipboardSet { text, append } => clipboard::set(&text, append),
+        Action::ClickRef { target, button, double } => refs::click(&target, button, double, hidden).map(|how| {
+            res.data.insert("how".into(), how.into());
+        }),
+        Action::SetValue { target, value } => refs::set_value(&target, &value).map(|how| {
+            res.data.insert("how".into(), how.into());
+        }),
         Action::ListWindows => windows_list::list().map(|w| {
             res.data.insert("windows".into(), w.into());
         }),

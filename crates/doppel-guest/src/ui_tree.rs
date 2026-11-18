@@ -1,6 +1,7 @@
 //! UI Automation tree of one window, as indented text lines: cheaper for an agent to read than JSON.
-//!   Button "Save" id=btnSave [x,y,w,h]
-//! Coordinates are screen pixels, the same ones click takes. Uses the control view.
+//!   @4.12 Button "Save" id=btnSave [x,y,w,h]
+//! The @ref names the element for click and set_value (see refs.rs). Coordinates are screen pixels, the same ones
+//! click takes. Uses the control view.
 //!
 //! Empty containers (Pane, Group or Custom with no name, id or value) are folded: their children are shown in their
 //! place and they do not use up depth. Browsers nest a page ten such layers deep. `find` instead searches the whole
@@ -37,6 +38,12 @@ const ROLES: [&str; 41] = [
     "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid", "DataItem", "Document",
     "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom", "AppBar",
 ];
+
+thread_local! {
+    /// One UI Automation client for the life of the guest: elements kept as refs stay tied to the client that found
+    /// them, and a fresh client per call made every later action on a kept element take seconds.
+    static UIA: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+}
 
 pub struct Tree {
     pub text: String,
@@ -130,6 +137,7 @@ struct Walk {
     truncated: bool,
     path: Vec<String>,
     saw_document: bool,
+    snap: u32,
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
@@ -139,7 +147,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
         None => crate::windows_list::foreground().ok_or("no window on the agent desktop; pass window=<title>")?,
     };
     unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
         let root = uia.ElementFromHandle(HWND(hwnd.0)).map_err(|e| format!("window: {e}"))?;
         let walker = uia.ControlViewWalker().map_err(|e| e.to_string())?;
         let find = find.map(str::to_lowercase).filter(|f| !f.is_empty());
@@ -147,7 +155,9 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let mut tries = 0;
+        let snap = crate::refs::begin();
         loop {
+            crate::refs::clear(snap);
             let mut w = Walk {
                 walker: walker.clone(),
                 max_depth: depth,
@@ -158,6 +168,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
                 truncated: false,
                 path: Vec::new(),
                 saw_document: false,
+                snap,
             };
             if w.find.is_some() {
                 w.search(&root, 0);
@@ -195,7 +206,8 @@ impl Walk {
         self.saw_document |= n.role == "Document";
         let fold = real > 0 && n.is_empty_container();
         if !fold {
-            let _ = writeln!(self.out, "{}{}", "  ".repeat(depth as usize), n.line());
+            let r = crate::refs::add(self.snap, el);
+            let _ = writeln!(self.out, "{}{r} {}", "  ".repeat(depth as usize), n.line());
         }
         if real >= HARD_DEPTH {
             return;
@@ -226,7 +238,8 @@ impl Walk {
         self.saw_document |= n.role == "Document";
         if self.find.as_deref().is_some_and(|f| n.matches(f)) {
             let full = unsafe { Node::read(el, true) };
-            let _ = write!(self.out, "{}", full.line());
+            let r = crate::refs::add(self.snap, el);
+            let _ = write!(self.out, "{r} {}", full.line());
             if !self.path.is_empty() {
                 let near: Vec<&str> = self.path.iter().rev().take(3).map(String::as_str).collect();
                 let _ = write!(self.out, "  in {}", near.join(" < "));

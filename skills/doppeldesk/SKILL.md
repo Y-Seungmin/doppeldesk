@@ -23,12 +23,17 @@ Tell the user which backend you got (the `session_start` reply says), because it
 
 1. **Start once**: `session_start` (Sandbox: `network: false` when the task needs no internet). Calling it again
    just reports the running session.
-2. **Find what to act on, by name first.** `ui_tree` lists a window's controls with their rectangles in the same
-   pixels `click` takes. Use `ui_tree` with `find: "Save"` to search a whole window, which is the quickest way
-   into deep or huge trees (web pages, editors). Click the middle of the rectangle it gives. Guessing a point
-   from a screenshot is the fallback, for things UI Automation cannot see (canvases, games, custom drawing).
-3. **Act** with `click` (`button`, `double`), `type_text` (any language; a newline presses Enter), `key` (one chord
-   such as `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
+2. **Find what to act on, by name first.** `ui_tree` lists a window's controls, each line starting with a ref such
+   as `@4.12`, then its rectangle in the same pixels `click` takes. Use `ui_tree` with `find: "Save"` to search a
+   whole window, which is the quickest way into deep or huge trees (web pages, editors). Guessing a point from a
+   screenshot is the fallback, for things UI Automation cannot see (canvases, games, custom drawing).
+3. **Act**, by ref when you have one: `click` with `ref: "@4.12"` invokes, toggles, selects or expands the control
+   itself (no pointer, so it also works where pointer clicks are ignored), and `set_value` with a `ref` replaces a
+   field's whole value without typing. A ref lasts for the last 4 `ui_tree` calls and is refused once the control is
+   gone; run `ui_tree` again then. Otherwise `click` at `x`, `y` (`button`, `double`), `type_text` (any language; a
+   newline presses Enter; use it when keystrokes matter, such as autocomplete), `key` (one chord such as
+   `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`. On the hidden
+   desktop a ref action takes about 2 s.
 4. **Check that it worked** before the next step: the title in `list_windows`, a control's `value=` in `ui_tree`,
    or a `screenshot`. Apps take a moment to react: rather than looking again and again, `wait_for` a window
    `title` (or `title_gone`, or a `control`, which also answers with its rectangle) with a `timeout_ms`.

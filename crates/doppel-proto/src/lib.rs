@@ -128,6 +128,21 @@ pub enum Action {
         args: Vec<String>,
     },
     ListWindows,
+    /// Click the element a ui_tree ref names (`@4.12`): its own action when it has one, else a pointer click.
+    ClickRef {
+        #[serde(rename = "ref")]
+        target: String,
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        double: bool,
+    },
+    /// Put a value into the element a ref names (Value pattern).
+    SetValue {
+        #[serde(rename = "ref")]
+        target: String,
+        value: String,
+    },
     ClipboardGet,
     /// `append`: add to the text already there (the host sends long text in pieces).
     ClipboardSet {

@@ -110,8 +110,8 @@ def main():
         shallow = r["content"][0]["text"]; ok &= "  ..." in shallow
         r, _ = c.call("ui_tree", window="saved")
         tree = r["content"][0]["text"]; print(tree)
-        ok &= bool(re.search(r'^\s*Edit .*value="doppeldesk 타자 테스트', tree, re.M))
-        m = re.search(r'^\s*Button "Done".*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree, re.M)
+        ok &= bool(re.search(r'^\s*@\d+\.\d+ Edit .*value="doppeldesk 타자 테스트', tree, re.M))
+        m = re.search(r'^\s*@\d+\.\d+ Button "Done".*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree, re.M)
         print("Done button in ui_tree:", bool(m)); ok &= bool(m)
         # Scroll from the end of the text to the top: 81 lines, 3 per notch, so 30 notches is past the top.
         _, before = c.call("screenshot")
@@ -172,6 +172,26 @@ def main():
             r, _ = c.call("clipboard_set", text="x")
             refused &= bool(r.get("isError"))
             print("clipboard tools refuse on the hidden desktop:", bool(refused)); ok &= bool(refused)
+        # Refs from ui_tree: set_value writes the text box without keys, a click by ref invokes the button, and a ref
+        # from a snapshot more than 4 ui_tree calls old is refused.
+        tree = c.call("ui_tree", window="dragged")[0]["content"][0]["text"]
+        edit_ref, done_ref = re.search(r'(@\d+\.\d+) Edit ', tree), re.search(r'(@\d+\.\d+) Button "Done"', tree)
+        if edit_ref and done_ref:
+            r, _ = c.call("set_value", ref=edit_ref.group(1), value="set by value 값")
+            ok &= not r.get("isError")
+            c.call("key", keys="ctrl+s")
+            got = wait(lambda: open(saved, encoding="utf-8").read() == "set by value 값", 5)
+            print("set_value replaced the text box (form saved it):", bool(got)); ok &= bool(got)
+            r, _ = c.call("click", ref=done_ref.group(1))
+            invoked = "invoked" in r["content"][0]["text"] and bool(wait(lambda: form(c, "done clicked"), 5))
+            print("click by ref invoked Done:", invoked, r["content"][0]["text"]); ok &= invoked
+            for _ in range(4):
+                c.call("ui_tree", window="done clicked", depth=1)
+            r, _ = c.call("click", ref=edit_ref.group(1))
+            stale = r.get("isError") and "stale ref" in r["content"][0]["text"]
+            print("an old ref is refused:", bool(stale)); ok &= bool(stale)
+        else:
+            print("refs not in ui_tree"); ok = False
         untouched = ctypes.windll.user32.GetClipboardSequenceNumber() == seq0
         print("the user's clipboard did not change:", untouched); ok &= untouched
         if BACKEND == "hidden":

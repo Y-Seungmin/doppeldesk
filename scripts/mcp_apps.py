@@ -113,6 +113,20 @@ def edge(c):
         px, py, pw, ph = map(int, pad.groups())
         c.call("drag", from_x=px + 50, from_y=py + ph // 2, to_x=px + 350, to_y=py + ph // 2)
         check("edge: drag moved 300 px", wait(lambda: (page_state(c) or {}).get("drag") == 300, 5), "drag=%s" % (page_state(c) or {}).get("drag"))
+    # Refs: a click by ref invokes the page's button, set_value fills the field, both without the pointer.
+    found = c.call("ui_tree", window="dd-test", find="press me")[0]["content"][0]["text"]
+    ref = re.search(r'(@\d+\.\d+) Button "Press me"', found)
+    before = (page_state(c) or {}).get("clicks", 0)
+    t0 = time.time()
+    r, _ = c.call("click", ref=ref.group(1)) if ref else ({"content": [{"text": "no ref"}]}, None)
+    check("edge: click by ref", ref and wait(lambda: (page_state(c) or {}).get("clicks") == before + 1, 5),
+          "%s, %.0f ms" % (r["content"][0]["text"], (time.time() - t0) * 1000))
+    found = c.call("ui_tree", window="dd-test", find="field")[0]["content"][0]["text"]
+    ref = re.search(r'(@\d+\.\d+) Edit "Field"', found)
+    t0 = time.time()
+    r, _ = c.call("set_value", ref=ref.group(1), value="값 by ref") if ref else ({"content": [{"text": "no ref"}]}, None)
+    check("edge: set_value reaches the page (input event)", ref and wait(lambda: (page_state(c) or {}).get("text") == "값 by ref", 5),
+          "%s, %.0f ms, page text=%r" % (r["content"][0]["text"], (time.time() - t0) * 1000, (page_state(c) or {}).get("text")))
     c.call("scroll", x=press[0], y=press[1] + 300, dy=10)
     check("edge: scroll", wait(lambda: (page_state(c) or {}).get("y", 0) > 0, 5), "y=%s" % (page_state(c) or {}).get("y"))
     shot(c, "edge-2-after")

@@ -43,10 +43,10 @@ mod tests {
     fn skill_matches_the_tools() {
         assert!(SKILL_MD.starts_with("---\nname: doppeldesk\ndescription: ") || SKILL_MD.starts_with("---\r\nname: doppeldesk\r\ndescription: "));
         for tool in ["session_start", "session_stop", "screenshot", "click", "type_text", "key", "scroll", "drag", "launch",
-                     "list_windows", "ui_tree", "wait_for", "batch", "clipboard_get", "clipboard_set"] {
+                     "list_windows", "ui_tree", "set_value", "wait_for", "batch", "clipboard_get", "clipboard_set"] {
             assert!(SKILL_MD.contains(&format!("`{tool}`")), "{tool} is not explained in SKILL.md");
         }
-        for arg in ["find: \"Save\"", "scale: 0.5", "network: false", "backend: \"hidden\"", "dy", "--user-data-dir", "title_gone", "timeout_ms", "steps: ["] {
+        for arg in ["find: \"Save\"", "scale: 0.5", "network: false", "backend: \"hidden\"", "dy", "--user-data-dir", "ref: \"@4.12\"", "title_gone", "timeout_ms", "steps: ["] {
             assert!(SKILL_MD.contains(arg), "{arg} is missing from SKILL.md");
         }
     }

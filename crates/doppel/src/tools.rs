@@ -80,8 +80,22 @@ impl Doppel {
 
     async fn do_click(&self, a: ClickArgs) -> Result<String, String> {
         let button = a.button.into();
-        self.ask(Action::Click { x: a.x, y: a.y, button, double: a.double }, Duration::from_secs(10)).await?;
-        Ok(format!("clicked {},{}", a.x, a.y))
+        match (a.target, a.x, a.y) {
+            (Some(target), None, None) => {
+                let (r, _) = self.ask(Action::ClickRef { target: target.clone(), button, double: a.double }, Duration::from_secs(10)).await?;
+                Ok(format!("{target}: {}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("clicked")))
+            }
+            (None, Some(x), Some(y)) => {
+                self.ask(Action::Click { x, y, button, double: a.double }, Duration::from_secs(10)).await?;
+                Ok(format!("clicked {x},{y}"))
+            }
+            _ => Err("click takes either ref (from ui_tree) or both x and y".into()),
+        }
+    }
+
+    async fn do_set_value(&self, a: SetValueArgs) -> Result<String, String> {
+        let (r, _) = self.ask(Action::SetValue { target: a.target.clone(), value: a.value }, Duration::from_secs(10)).await?;
+        Ok(format!("{}: {}", a.target, r.data.get("how").and_then(|h| h.as_str()).unwrap_or("value set")))
     }
 
     async fn do_type_text(&self, a: TypeTextArgs) -> Result<String, String> {
@@ -251,13 +265,26 @@ impl From<MouseButton> for Button {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ClickArgs {
+    /// A ref from ui_tree, such as "@4.12": the control is invoked, toggled, selected or expanded through UI
+    /// Automation (no pointer needed), or clicked in its middle if it has no such action. Give ref or x and y.
+    #[serde(rename = "ref")]
+    pub target: Option<String>,
     /// Screen x in the agent desktop's pixels (as in a screenshot at scale 1).
-    pub x: i32,
-    pub y: i32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
     #[serde(default)]
     pub button: MouseButton,
     #[serde(default)]
     pub double: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetValueArgs {
+    /// A ref from ui_tree, such as "@4.12", of a text field, combo box or other control that takes a value.
+    #[serde(rename = "ref")]
+    pub target: String,
+    /// Replaces the whole value.
+    pub value: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -338,6 +365,7 @@ pub struct WaitForArgs {
 #[serde(tag = "tool", rename_all = "snake_case")]
 pub enum Step {
     Click(ClickArgs),
+    SetValue(SetValueArgs),
     TypeText(TypeTextArgs),
     Key(KeyArgs),
     Scroll(ScrollArgs),
@@ -419,9 +447,23 @@ impl Doppel {
         }
     }
 
-    #[tool(description = "Click at a point on the agent desktop.")]
+    #[tool(
+        description = "Click a control on the agent desktop: by ref from ui_tree (preferred: acts on the control itself, \
+no pointer, works where pointer clicks are ignored; about 2 s on the hidden desktop) or at a point x, y."
+    )]
     async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> CallToolResult {
         match self.do_click(a).await {
+            Ok(m) => done(m),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Set the whole value of a text field or other value control by ref from ui_tree, without typing \
+or focus. Use type_text when keystrokes matter (autocomplete, key handlers, a terminal)."
+    )]
+    async fn set_value(&self, Parameters(a): Parameters<SetValueArgs>) -> CallToolResult {
+        match self.do_set_value(a).await {
             Ok(m) => done(m),
             Err(e) => fail(e),
         }
@@ -526,7 +568,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     }
 
     #[tool(
-        description = "UI Automation tree of a window on the agent desktop, one control per indented line: role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot."
+        description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot."
     )]
     async fn ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> CallToolResult {
         let find = a.find.clone();
@@ -560,7 +602,7 @@ dialog, or a key that saves, instead of looking again and again."
     }
 
     #[tool(
-        description = "Run several steps in one call, in order: click, type_text, key, scroll, drag, launch, wait_for, each \
+        description = "Run several steps in one call, in order: click, set_value, type_text, key, scroll, drag, launch, wait_for, each \
 written as {\"tool\": \"key\", \"keys\": \"ctrl+l\"} with that tool's arguments. Stops at the first failure. Use it for \
 steps whose result you can predict (focus a field, type, press enter, wait for the page), then look once."
     )]
@@ -573,6 +615,7 @@ steps whose result you can predict (focus a field, type, press enter, wait for t
         for (i, step) in a.steps.into_iter().enumerate() {
             let r = match step {
                 Step::Click(x) => self.do_click(x).await,
+                Step::SetValue(x) => self.do_set_value(x).await,
                 Step::TypeText(x) => self.do_type_text(x).await,
                 Step::Key(x) => self.do_key(x).await,
                 Step::Scroll(x) => self.do_scroll(x).await,
@@ -627,11 +670,15 @@ mod tests {
             {"tool": "type_text", "text": "https://example.com\n"},
             {"tool": "wait_for", "title": "Example"},
             {"tool": "click", "x": 1, "y": 2, "double": true},
+            {"tool": "click", "ref": "@3.7"},
+            {"tool": "set_value", "ref": "@3.8", "value": "hi"},
         ]}))
         .unwrap();
+        assert!(matches!(&a.steps[4], Step::Click(c) if c.target.as_deref() == Some("@3.7") && c.x.is_none()));
+        assert!(matches!(&a.steps[5], Step::SetValue(s) if s.target == "@3.8" && s.value == "hi"));
         assert!(matches!(&a.steps[0], Step::Key(k) if k.keys == "ctrl+l"));
         assert!(matches!(&a.steps[2], Step::WaitFor(w) if w.title.as_deref() == Some("Example")));
-        assert!(matches!(&a.steps[3], Step::Click(c) if c.double && c.y == 2));
+        assert!(matches!(&a.steps[3], Step::Click(c) if c.double && c.y == Some(2)));
         assert!(serde_json::from_value::<BatchArgs>(serde_json::json!({"steps": [{"tool": "screenshot"}]})).is_err());
     }
 }
