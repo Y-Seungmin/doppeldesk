@@ -296,7 +296,8 @@ copy and paste (menus, buttons) still reach the user's clipboard: avoid them unl
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendChoice {
-    /// Sandbox when Windows Sandbox is available, otherwise the hidden desktop.
+    /// The user's choice in DOPPEL_BACKEND if set; otherwise Sandbox when Windows Sandbox is available, else the
+    /// hidden desktop.
     #[default]
     Auto,
     Sandbox,
@@ -398,6 +399,19 @@ pub struct ClipboardSetArgs {
     pub text: String,
 }
 
+/// Set by the user in the MCP server's environment to pick what backend "auto" means: hidden, sandbox or auto.
+const BACKEND_ENV: &str = "DOPPEL_BACKEND";
+
+/// DOPPEL_BACKEND as Some(use the Sandbox), or None when unset, empty or "auto".
+fn default_backend(value: Option<&str>) -> Result<Option<bool>, String> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("auto") => Ok(None),
+        Some("sandbox") => Ok(Some(true)),
+        Some("hidden") => Ok(Some(false)),
+        Some(other) => Err(format!("{BACKEND_ENV}={other:?} in the MCP server's environment: use hidden, sandbox or auto")),
+    }
+}
+
 /// Set by the user in the MCP server's environment to let the hidden desktop's clipboard tools work.
 const SHARED_CLIPBOARD_ENV: &str = "DOPPEL_SHARED_CLIPBOARD";
 
@@ -484,7 +498,11 @@ impl Doppel {
         let use_sandbox = match a.backend {
             BackendChoice::Sandbox => true,
             BackendChoice::Hidden => false,
-            BackendChoice::Auto => sandbox::available(),
+            BackendChoice::Auto => match default_backend(std::env::var(BACKEND_ENV).ok().as_deref()) {
+                Ok(Some(sandbox)) => sandbox,
+                Ok(None) => sandbox::available(),
+                Err(e) => return fail(e),
+            },
         };
         if !use_sandbox {
             return match Hidden::start().await {
@@ -747,6 +765,15 @@ impl ServerHandler for Doppel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_default_backend() {
+        assert_eq!(default_backend(None), Ok(None));
+        assert_eq!(default_backend(Some("auto")), Ok(None));
+        assert_eq!(default_backend(Some(" Hidden ")), Ok(Some(false)));
+        assert_eq!(default_backend(Some("sandbox")), Ok(Some(true)));
+        assert!(default_backend(Some("vm")).is_err());
+    }
 
     #[test]
     fn matches_titles_case_insensitively() {

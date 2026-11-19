@@ -51,6 +51,12 @@ browsers and Electron apps their own empty profile folder, which makes them a se
 
 Explorer and Office cannot be separated this way; use the Sandbox backend for them.
 
+To make the hidden desktop the default where Windows Sandbox is available too (so the agent can use your installed
+programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`). `sandbox` and `auto` (the default) also work;
+an explicit `backend` in `session_start` wins. The hidden desktop is not a security boundary: what the agent does there
+happens to your real files.
+
 The hidden desktop also shares your clipboard (it is in your window station): when the agent copies, what you had
 copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get`,
 `clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
