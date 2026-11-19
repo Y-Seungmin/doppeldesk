@@ -136,7 +136,8 @@ fn parse_cell_reply(s: &str) -> Option<(u32, u32)> {
 pub(crate) struct Source {
     pub(crate) name: String,
     pub(crate) dir: PathBuf,
-    pub(crate) frame: u64,
+    /// `Live::key` of the last frame taken from this session.
+    pub(crate) frame: (u64, u64),
     pub(crate) seen: Option<Instant>,
 }
 
@@ -161,7 +162,7 @@ pub(crate) fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
     sources.retain(|s| found.iter().any(|(_, d)| *d == s.dir));
     for (name, dir) in found {
         if !sources.iter().any(|s| s.dir == dir) {
-            let frame = read_live(&dir).map_or(0, |l| l.frame);
+            let frame = read_live(&dir).map_or((0, 0), |l| l.key());
             sources.push(Source { name, dir, frame, seen: None });
         }
     }
@@ -183,9 +184,12 @@ pub fn run() -> Result<(), String> {
     let mut control = false;
     let mut carry = String::new();
     let mut pending: Vec<Action> = Vec::new();
+    // The folder and session the pending input was typed at; it is never sent anywhere else.
+    let mut pending_for: Option<(PathBuf, u64)> = None;
     let mut outstanding: Option<(u64, Instant)> = None;
     let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
-    let mut dropped = false;
+    let mut problem: Option<String> = None;
+    let viewer_id = doppel_proto::fresh_id();
     let mut pressed = None;
     loop {
         let (events, rest) = view_input::parse(&(std::mem::take(&mut carry) + &con.read_chars()));
@@ -194,9 +198,20 @@ pub fn run() -> Result<(), String> {
         for e in events {
             match e {
                 Event::Toggle => {
+                    // Take control only of a session on screen that names itself (an older guest does not check
+                    // which session input was meant for).
+                    if !control && !shown_live.as_ref().is_some_and(|(_, l)| l.session != 0) {
+                        problem = Some("nothing to control yet (or the agent desktop runs an older helper)".into());
+                        last_status.clear();
+                        continue;
+                    }
                     control = !control;
                     con.write(if control { MOUSE_ON } else { MOUSE_OFF });
+                    // Whatever was typed before ctrl+] in this same read, and anything not sent yet, is dropped.
+                    forward.clear();
                     pending.clear();
+                    pressed = None;
+                    problem = None;
                     last_status.clear();
                 }
                 Event::Text('q' | 'Q') if !control => return Ok(()),
@@ -205,14 +220,33 @@ pub fn run() -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Some((_, l)) = &shown_live
+        if control
+            && let Some((dir, l)) = &shown_live
             && l.screen_width > 0
         {
+            let here = (dir.clone(), l.session);
+            if pending_for.as_ref() != Some(&here) {
+                pending.clear(); // typed at another session
+                pending_for = Some(here);
+            }
             let g = Geometry { cell, picture: (l.width, l.height), screen: (l.screen_width, l.screen_height) };
             pending.extend(view_input::to_actions(forward, &g, &mut pressed));
         }
-        if let Some((dir, _)) = &shown_live {
-            send_control(dir, &mut pending, &mut outstanding, &mut ctl_seq, &mut dropped);
+        if let Some((dir, session)) = pending_for.clone()
+            && shown_live.as_ref().is_some_and(|(d, l)| *d == dir && l.session == session)
+        {
+            send_control(&dir, session, &mut pending, &mut outstanding, &mut ctl_seq, &mut problem);
+        } else {
+            pending.clear();
+        }
+        // An input failed or got no answer: what was typed after it would land somewhere unexpected. Stop and let the
+        // person look and take control again.
+        if control && problem.is_some() {
+            control = false;
+            con.write(MOUSE_OFF);
+            pending.clear();
+            pressed = None;
+            last_status.clear();
         }
         let size = con.size();
         if size != cells {
@@ -227,29 +261,61 @@ pub fn run() -> Result<(), String> {
             last_beat = Instant::now();
             beat += 1;
             refresh(&mut sources, &local);
-            let v = View { beat, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
+            let v = View { beat, viewer: viewer_id, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
             for s in &sources {
                 let _ = write_in_place(&s.dir.join(VIEW_NAME), &encode_view(&v)); // only where a session made one
             }
         }
-        // Show the session already on screen; switch only when it has gone quiet and another one shows frames.
+        // Show the session already on screen; switch only when it has gone quiet and another one shows frames. While
+        // the person has control, never switch: their clicks and keys must not land on another desktop.
         let current = shown_live.as_ref().map(|(d, _)| d.clone());
-        let current_alive = sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+        if control && current.as_ref().is_some_and(|d| !sources.iter().any(|s| s.dir == *d)) {
+            // The controlled session went away: drop what was still to be sent to it and go back to watching, so the
+            // next key cannot reach whatever session shows up next.
+            control = false;
+            con.write(MOUSE_OFF);
+            problem = Some("the session you controlled went away; back to watching".into());
+            pending.clear();
+            pressed = None;
+            outstanding = None;
+            shown_live = None;
+            shown = None;
+        }
+        let current = shown_live.as_ref().map(|(d, _)| d.clone());
+        let current_alive = current.is_some()
+            && (control || sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5))));
         let mut fresh = None;
         for s in sources.iter_mut() {
-            if let Some(l) = read_live(&s.dir).filter(|l| l.frame != s.frame) {
-                s.frame = l.frame;
+            if let Some(l) = read_live(&s.dir).filter(|l| l.key() != s.frame && !l.jpeg) {
                 s.seen = Some(Instant::now());
                 if !current_alive || Some(&s.dir) == current.as_ref() {
                     fresh = Some((s.name.clone(), s.dir.clone(), l));
+                } else {
+                    s.frame = l.key(); // not shown: nothing to read
                 }
             }
         }
+        // The frame counts as seen only once its picture was read (it may be mid-replace; retry next round).
         if let Some((name, dir, l)) = fresh
             && let Ok(six) = std::fs::read_to_string(dir.join(LIVE_NAME))
         {
+            if let Some(s) = sources.iter_mut().find(|s| s.dir == dir) {
+                s.frame = l.key();
+            }
+            // Same folder, new session (stopped and started again): what the person was controlling is gone.
+            if control && shown_live.as_ref().is_some_and(|(d, old)| *d == dir && old.session != l.session) {
+                control = false;
+                con.write(MOUSE_OFF);
+                problem = Some("the session you controlled was restarted; back to watching".into());
+                pending.clear();
+                pressed = None;
+                outstanding = None;
+            }
             if shown.is_some_and(|(n, _)| n != name) {
                 con.write("\x1b[2J");
+            }
+            if current.as_ref() != Some(&dir) {
+                outstanding = None; // its seq belongs to the other session's ctl.json
             }
             con.write(&format!("\x1b[H{six}"));
             shown = Some((name.clone(), l.frame));
@@ -260,14 +326,17 @@ pub fn run() -> Result<(), String> {
             Some((name, frame)) => {
                 let quiet = sources.iter().filter_map(|s| s.seen).max().map_or(0, |t| t.elapsed().as_secs());
                 let still = if quiet >= 5 { format!(", no change for {quiet} s") } else { String::new() };
-                let lost = if dropped { " (some input got no answer)" } else { "" };
+                let lost = problem.as_ref().map_or(String::new(), |p| format!(" ({p})"));
                 if control {
                     format!("doppeldesk view: CONTROL of the {name}: your clicks and keys go to it{lost}.  ctrl+]: back to watching")
                 } else {
-                    format!("doppeldesk view: {name}, frame {frame}{still}.  q: quit  ctrl+]: take control")
+                    format!("doppeldesk view: {name}, frame {frame}{still}{lost}.  q: quit  ctrl+]: take control")
                 }
             }
-            None => "doppeldesk view: waiting for a session (the agent starts one with session_start).  q: quit".into(),
+            None => {
+                let why = problem.as_ref().map_or(String::new(), |p| format!(" ({p})"));
+                format!("doppeldesk view: waiting for a session (the agent starts one with session_start){why}.  q: quit")
+            }
         };
         let line: String = status.chars().take(cols as usize - 1).collect();
         if line != last_status {
@@ -279,14 +348,28 @@ pub fn run() -> Result<(), String> {
 }
 
 /// One batch in flight: send the next only after the guest answered the last (it would overwrite it otherwise).
-fn send_control(dir: &std::path::Path, pending: &mut Vec<Action>, outstanding: &mut Option<(u64, Instant)>, seq: &mut u64, dropped: &mut bool) {
+fn send_control(
+    dir: &std::path::Path,
+    session: u64,
+    pending: &mut Vec<Action>,
+    outstanding: &mut Option<(u64, Instant)>,
+    seq: &mut u64,
+    problem: &mut Option<String>,
+) {
     if let Some((s, t)) = *outstanding {
         let ack: Option<ControlAck> = std::fs::read_to_string(dir.join(CTL_ACK_NAME)).ok().and_then(|t| serde_json::from_str(&t).ok());
-        if ack.is_some_and(|a| a.seq == s) {
+        if let Some(a) = ack.filter(|a| a.seq == s) {
             *outstanding = None;
+            if a.error.is_some() {
+                *problem = a.error;
+                pending.clear(); // typed while that one failed: it would land somewhere unexpected
+                return;
+            }
         } else if t.elapsed() > CONTROL_TIMEOUT {
             *outstanding = None;
-            *dropped = true;
+            *problem = Some("some input got no answer".into());
+            pending.clear();
+            return;
         } else {
             return;
         }
@@ -294,7 +377,8 @@ fn send_control(dir: &std::path::Path, pending: &mut Vec<Action>, outstanding: &
     // As much as fits in the file; a single action too big for it (a huge paste) is dropped.
     let mut n = pending.len();
     while n > 0 {
-        let batch = Control { seq: *seq + 1, actions: pending[..n].to_vec() };
+        let expires_ms = doppel_proto::now_ms() + CONTROL_TIMEOUT.as_millis() as u64;
+        let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec() };
         match encode_control(&batch) {
             Ok(raw) => {
                 if write_in_place(&dir.join(CTL_NAME), &raw).is_ok() {
@@ -305,9 +389,9 @@ fn send_control(dir: &std::path::Path, pending: &mut Vec<Action>, outstanding: &
                 return;
             }
             Err(_) if n == 1 => {
-                pending.remove(0);
-                *dropped = true;
-                n = pending.len();
+                pending.clear(); // the rest came after it
+                *problem = Some("an input too big to send was dropped".into());
+                return;
             }
             Err(_) => n /= 2,
         }

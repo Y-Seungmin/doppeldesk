@@ -4,11 +4,10 @@
 //! `live.jpg`, then `live.json` to announce it). `live.json` also carries the last action, for the pointer a viewer
 //! draws, and is rewritten when only that changed.
 
-use std::cell::RefCell;
-
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use doppel_proto::{LIVE_JPEG_NAME, LIVE_META_NAME, LIVE_NAME, LastAction, Live, VIEW_NAME, decode_view};
@@ -21,20 +20,46 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 const JPEG_INTERVAL: Duration = Duration::from_millis(100);
 const JPEG_QUALITY: u8 = 82;
 
-thread_local! {
-    static LAST: RefCell<LastAction> = RefCell::new(LastAction::default());
+/// Written by the request thread, read by the viewer thread (`run`).
+static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new() });
+
+fn last() -> std::sync::MutexGuard<'static, LastAction> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The viewer loop, on its own thread so capturing and encoding frames never delays the agent's requests.
+pub fn run(dir: std::path::PathBuf, hidden: bool) {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // WIC
+    }
+    let mut viewer = Viewer::default();
+    loop {
+        viewer.tick(&dir, hidden);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Remember an action for the viewers. Called by every input path, the agent's and the person's at the viewer.
 pub fn note(kind: &str, at: Option<(i32, i32)>, text: &str) {
-    LAST.with_borrow_mut(|a| {
-        *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), text: text.chars().take(120).collect() };
-    });
+    set(kind, at, None, text);
+}
+
+/// `note` for an action on a control: its rectangle (left, top, right, bottom); the point is its centre.
+pub fn note_rect(kind: &str, rect: [i32; 4], text: &str) {
+    let mid = |a: i32, b: i32| ((a as i64 + b as i64) / 2) as i32;
+    set(kind, Some((mid(rect[0], rect[2]), mid(rect[1], rect[3]))), Some(rect), text);
+}
+
+/// One whole action under one lock, so the viewer thread never reads half of it.
+fn set(kind: &str, at: Option<(i32, i32)>, rect: Option<[i32; 4]>, text: &str) {
+    let mut a = last();
+    *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), rect, text: text.chars().take(120).collect() };
 }
 
 #[derive(Default)]
-pub struct Viewer {
+struct Viewer {
     beat: u64,
+    viewer: u64,
     alive_until: Option<Instant>,
     last_capture: Option<Instant>,
     last_hash: u64,
@@ -43,9 +68,15 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn tick(&mut self, dir: &Path, hidden: bool) {
+    fn tick(&mut self, dir: &Path, hidden: bool) {
         let Some(v) = crate::read_shared(&dir.join(VIEW_NAME)).and_then(|raw| decode_view(&raw)) else { return };
         let now = Instant::now();
+        // A viewer that (re)connected, or one back after a pause, gets a picture even if the screen has not changed.
+        if v.viewer != self.viewer || (v.beat != self.beat && self.alive_until.is_none_or(|t| now > t)) {
+            self.last_hash = 0;
+            self.viewer = v.viewer;
+            self.alive_until = Some(now + VIEWER_TIMEOUT);
+        }
         if v.beat != self.beat {
             self.beat = v.beat;
             self.alive_until = Some(now + VIEWER_TIMEOUT);
@@ -53,10 +84,12 @@ impl Viewer {
         if self.alive_until.is_none_or(|t| now > t) {
             return;
         }
-        let action = LAST.with_borrow(|a| (a.n > 0).then(|| a.clone()));
+        let action = { let a = last(); (a.n > 0).then(|| a.clone()) };
         if action != self.meta.action && self.frame > 0 {
             self.meta.action = action.clone();
-            self.write_meta(dir); // the pointer moves before the next picture is ready
+            if !self.write_meta(dir) {
+                self.meta.action = None; // try again next tick
+            }
         }
         let interval = if v.jpeg { JPEG_INTERVAL } else { FRAME_INTERVAL };
         if self.last_capture.is_some_and(|t| now - t < interval) {
@@ -93,13 +126,15 @@ impl Viewer {
             let _ = name;
             return; // the viewer may be reading the old one; try again on the next tick
         }
-        self.last_hash = hash;
         self.frame += 1;
-        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action };
-        self.write_meta(dir);
+        let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
+        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session };
+        // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
+        // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
+        self.last_hash = if self.write_meta(dir) { hash } else { 0 };
     }
 
-    fn write_meta(&self, dir: &Path) {
-        crate::put(dir, LIVE_META_NAME, &serde_json::to_value(&self.meta).unwrap_or_default());
+    fn write_meta(&self, dir: &Path) -> bool {
+        crate::put(dir, LIVE_META_NAME, &serde_json::to_value(&self.meta).unwrap_or_default())
     }
 }

@@ -45,9 +45,11 @@ fn post(h: HWND, msg: u32, w: usize, l: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(w), LPARAM(l)) }.map_err(|e| format!("PostMessage: {e}"))
 }
 
-/// Synchronous, so text arrives in order and the call returns once the app has handled it.
-fn send(h: HWND, msg: u32, w: usize, l: isize) {
-    unsafe { SendMessageTimeoutW(h, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, None) };
+/// Synchronous, so text arrives in order and the call returns once the app has handled it. Err when the app is
+/// hung or did not take it within 2 s.
+fn send(h: HWND, msg: u32, w: usize, l: isize) -> Result<(), String> {
+    let r = unsafe { SendMessageTimeoutW(h, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, None) };
+    if r.0 == 0 { Err(format!("the app did not take the input ({})", windows::core::Error::from_thread())) } else { Ok(()) }
 }
 
 fn make_lparam(x: i32, y: i32) -> isize {
@@ -90,8 +92,12 @@ fn class_name(h: HWND) -> String {
 fn focus_target() -> Result<HWND, String> {
     let top = crate::windows_list::foreground().ok_or("no window on the agent desktop to type into")?;
     let tid = unsafe { GetWindowThreadProcessId(top, None) };
+    // 0: the window closed after it was picked. GetGUIThreadInfo(0) would describe the user's foreground thread.
+    if tid == 0 {
+        return Err("the window to type into closed; look again".into());
+    }
     let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.is_invalid() {
+    if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.is_invalid() && on_this_desktop(gti.hwndFocus) {
         return Ok(gti.hwndFocus);
     }
     let last = hwnd(*LAST_CLICK.lock().unwrap());
@@ -99,6 +105,12 @@ fn focus_target() -> Result<HWND, String> {
         return Ok(last);
     }
     Ok(top)
+}
+
+/// Whether `h` belongs to a top-level window of this (the hidden) desktop, never one of the user's.
+fn on_this_desktop(h: HWND) -> bool {
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    crate::windows_list::visible(false).contains(&root)
 }
 
 pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String> {
@@ -188,14 +200,14 @@ pub fn type_text(text: &str) -> Result<(), String> {
             '\r' => {}
             '\n' | '\t' => {
                 let k = Key { vk: if c == '\n' { 0x0D } else { 0x09 }, extended: false };
-                send(target, WM_KEYDOWN, k.vk as usize, key_lparam(k, false, false));
-                send(target, WM_CHAR, if c == '\n' { 0x0D } else { 0x09 }, key_lparam(k, false, false));
-                send(target, WM_KEYUP, k.vk as usize, key_lparam(k, true, false));
+                send(target, WM_KEYDOWN, k.vk as usize, key_lparam(k, false, false))?;
+                send(target, WM_CHAR, if c == '\n' { 0x0D } else { 0x09 }, key_lparam(k, false, false))?;
+                send(target, WM_KEYUP, k.vk as usize, key_lparam(k, true, false))?;
             }
             _ => {
                 let mut units = [0u16; 2];
                 for &u in c.encode_utf16(&mut units).iter() {
-                    send(target, WM_CHAR, u as usize, 1);
+                    send(target, WM_CHAR, u as usize, 1)?;
                 }
             }
         }
@@ -213,6 +225,9 @@ pub fn key(chord: &str) -> Result<(), String> {
     let (down, up) = if sys { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
     unsafe {
         let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(target, None));
+        if them == 0 {
+            return Err("the window to send keys to closed; look again".into());
+        }
         let attached = me != them && AttachThreadInput(me, them, true).as_bool();
         let mut saved = [0u8; 256];
         let _ = GetKeyboardState(&mut saved);

@@ -32,8 +32,7 @@ Tell the user which backend you got (the `session_start` reply says), because it
    field's whole value without typing. A ref lasts for the last 4 `ui_tree` calls and is refused once the control is
    gone; run `ui_tree` again then. Otherwise `click` at `x`, `y` (`button`, `double`), `type_text` (any language; a
    newline presses Enter; use it when keystrokes matter, such as autocomplete), `key` (one chord such as
-   `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`. On the hidden
-   desktop a ref action takes about 2 s.
+   `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
 4. **Check that it worked** before the next step: the title in `list_windows`, a control's `value=` in `ui_tree`,
    or a `screenshot`. Apps take a moment to react: rather than looking again and again, `wait_for` a window
    `title` (or `title_gone`, or a `control`, which also answers with its rectangle) with a `timeout_ms`.

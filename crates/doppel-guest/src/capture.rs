@@ -16,7 +16,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
     IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
 };
@@ -128,7 +128,9 @@ unsafe fn read_bitmap(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> windows::core::R
         },
         ..Default::default()
     };
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let size = (w > 0 && h > 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(4)).flatten();
+    let Some(size) = size else { return Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("bad bitmap size {w}x{h}"))) };
+    let mut buf = vec![0u8; size];
     let rows = unsafe { GetDIBits(dc, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS) };
     if rows != h {
         return Err(windows::core::Error::from_thread());
@@ -156,7 +158,9 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool) -> wi
 pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), quality: u8) -> windows::core::Result<u64> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let mut source: IWICBitmapSource = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, buf)?.cast()?;
+        // 32bppBGR, not BGRA: the alpha byte of a capture is 0 in many places (GDI-drawn windows, the background), and
+        // a scaler that honours alpha turned those parts black.
+        let mut source: IWICBitmapSource = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, buf)?.cast()?;
         let (ow, oh) = out;
         if (ow, oh) != (w, h) {
             let scaler = wic.CreateBitmapScaler()?;

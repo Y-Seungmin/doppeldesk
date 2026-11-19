@@ -8,7 +8,7 @@ use base64::Engine;
 use doppel_proto::{Action, Button};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::{Peer, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -31,31 +31,23 @@ impl Session {
     }
 
     /// Dropping a Hidden session kills its job; a Sandbox has to be closed by hand.
-    fn stop(self) {
-        if let Session::Sandbox(_) = self {
-            sandbox::stop();
-        }
-    }
-}
-
-/// One agent desktop per server. The lock also keeps one mailbox request in flight at a time.
-#[derive(Clone, Default)]
-pub struct Doppel {
-    session: Arc<Mutex<Option<Session>>>,
-}
-
-impl Doppel {
-    /// Called when the MCP client goes away, so no agent desktop is left running.
-    pub async fn shutdown(&self) {
-        if let Some(s) = self.session.lock().await.take() {
-            s.stop();
+    fn stop(&mut self) -> Result<(), String> {
+        match self {
+            Session::Sandbox(s) => {
+                if !s.killed {
+                    sandbox::kill();
+                    s.killed = true;
+                }
+                sandbox::wait_gone()
+            }
+            Session::Hidden(_) => Ok(()),
         }
     }
 
     /// The hidden desktop's clipboard is the user's own: reading it could hand the agent whatever the user copied
     /// (a password), writing it replaces that. Only the user can allow it, in the server's environment.
-    async fn clipboard_allowed(&self) -> Result<(), String> {
-        if let Some(Session::Hidden(_)) = self.session.lock().await.as_ref()
+    fn clipboard_allowed(&self) -> Result<(), String> {
+        if let Session::Hidden(_) = self
             && std::env::var(SHARED_CLIPBOARD_ENV).as_deref() != Ok("1")
         {
             return Err(format!(
@@ -66,16 +58,69 @@ impl Doppel {
         }
         Ok(())
     }
+}
+
+/// One agent desktop per server. The lock also keeps one mailbox request in flight at a time.
+#[derive(Clone, Default)]
+pub struct Doppel {
+    session: Arc<Mutex<Option<Session>>>,
+    /// Goes up with every session_start and session_stop (changed under the session lock), so a call made of several
+    /// requests (long type_text, batch) can tell that the session it started on is gone.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+tokio::task_local! {
+    /// The session generation a multi-request call is pinned to (see `Doppel::pinned`).
+    static PINNED: u64;
+}
+
+impl Doppel {
+    /// Called when the MCP client goes away, so no agent desktop is left running.
+    pub async fn shutdown(&self) {
+        if let Some(mut s) = self.session.lock().await.take() {
+            let _ = s.stop();
+        }
+    }
 
     async fn ask(&self, action: Action, timeout: Duration) -> Result<(doppel_proto::Response, Vec<u8>), String> {
-        let mut guard = self.session.lock().await;
-        let mb = guard.as_mut().ok_or("no session: call session_start first")?.mailbox();
-        let r = mb.request(action, timeout).await?;
-        let file = match r.data.get("file").and_then(|f| f.as_str()) {
-            Some(name) => mb.take_file(name)?,
-            None => Vec::new(),
-        };
-        Ok((r, file))
+        self.ask_until(action, Instant::now() + timeout).await
+    }
+
+    async fn ask_until(&self, action: Action, deadline: Instant) -> Result<(doppel_proto::Response, Vec<u8>), String> {
+        let mut all = self.ask_all(vec![action], deadline, false).await?;
+        Ok(all.remove(0))
+    }
+
+    /// Run requests one after another on the same session, holding the lock throughout, so a session_stop/start in
+    /// between cannot send the later ones (or the clipboard check's verdict) to another desktop. Stops at the first error.
+    /// `deadline` covers waiting for the session lock too.
+    async fn ask_all(&self, actions: Vec<Action>, deadline: Instant, clipboard: bool) -> Result<Vec<(doppel_proto::Response, Vec<u8>)>, String> {
+        let mut guard = tokio::time::timeout_at(deadline.into(), self.session.lock())
+            .await
+            .map_err(|_| "no reply from the agent desktop in time: another call was still using it".to_string())?;
+        if let Ok(pinned) = PINNED.try_with(|g| *g)
+            && pinned != self.generation.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("the session was stopped or restarted during this call; the rest was not run".into());
+        }
+        let session = guard.as_mut().ok_or("no session: call session_start first")?;
+        if clipboard {
+            session.clipboard_allowed()?;
+        }
+        let mb = session.mailbox();
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions {
+            let shot = matches!(action, Action::Screenshot { .. });
+            let r = mb.request(action, deadline).await?;
+            // Only a screenshot brings a file, and only under the name the host expects for that request.
+            let file = match (shot, r.data.get("file").and_then(|f| f.as_str())) {
+                (true, Some(name)) if name == doppel_proto::shot_name(r.seq) => mb.take_file(name)?,
+                (true, other) => return Err(format!("the screenshot reply names an unexpected file: {other:?}")),
+                (false, _) => Vec::new(),
+            };
+            out.push((r, file));
+        }
+        Ok(out)
     }
 
     async fn do_click(&self, a: ClickArgs) -> Result<String, String> {
@@ -101,10 +146,22 @@ impl Doppel {
     async fn do_type_text(&self, a: TypeTextArgs) -> Result<String, String> {
         // The inbox holds 4096 bytes; 500 chars stay under it even when every char is escaped.
         let chars: Vec<char> = a.text.chars().collect();
-        for chunk in chars.chunks(500) {
-            self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
+        self.pinned(async {
+            for chunk in chars.chunks(500) {
+                self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
+            }
+            Ok(format!("typed {} chars", chars.len()))
+        })
+        .await
+    }
+
+    /// Run `f` pinned to the current session: a request it makes after a session_stop or session_start fails instead
+    /// of acting on the new desktop. Calls already pinned (a type_text inside a batch) keep the outer pin.
+    async fn pinned<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        if PINNED.try_with(|_| ()).is_ok() {
+            return f.await;
         }
-        Ok(format!("typed {} chars", chars.len()))
+        PINNED.scope(self.generation.load(std::sync::atomic::Ordering::SeqCst), f).await
     }
 
     async fn do_key(&self, a: KeyArgs) -> Result<String, String> {
@@ -130,7 +187,11 @@ impl Doppel {
     }
 
     async fn windows(&self) -> Result<serde_json::Value, String> {
-        let (r, _) = self.ask(Action::ListWindows, Duration::from_secs(10)).await?;
+        self.windows_until(Instant::now() + Duration::from_secs(10)).await
+    }
+
+    async fn windows_until(&self, deadline: Instant) -> Result<serde_json::Value, String> {
+        let (r, _) = self.ask_until(Action::ListWindows, deadline).await?;
         Ok(r.data.get("windows").cloned().unwrap_or_default())
     }
 
@@ -143,29 +204,40 @@ impl Doppel {
             _ => return Err("wait_for takes exactly one of title, title_gone, control".into()),
         };
         let limit = Duration::from_millis(a.timeout_ms.unwrap_or(10_000).clamp(100, 60_000));
+        // One deadline for every look and the pauses between them: no look starts after it, and none outlives it.
         let t0 = Instant::now();
+        let deadline = t0 + limit;
         loop {
             let (met, seen) = match &wait {
                 Wait::Title(t) | Wait::TitleGone(t) => {
-                    let ws = self.windows().await?;
+                    let ws = match self.windows_until(deadline).await {
+                        Ok(ws) => ws,
+                        Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => {
+                            return Err(format!("timed out waiting for {}", wait.describe()));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let hit = title_match(&ws, t);
                     let met = matches!(wait, Wait::Title(_)) == hit.is_some();
                     (met.then(|| hit.unwrap_or_default()), titles(&ws))
                 }
                 Wait::Control(c) => {
                     let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()) };
-                    match self.ask(action, Duration::from_secs(60)).await {
+                    match self.ask_until(action, deadline).await {
                         Ok((r, _)) => {
                             let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default().to_string();
                             (Some(tree).filter(|t| !t.is_empty()), "no match yet".to_string())
                         }
                         // The window may not be open yet; keep waiting for it.
                         Err(e) if e.starts_with("no window title contains") => (None, e),
+                        Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => (None, "no answer before the deadline".into()),
                         Err(e) => return Err(e),
                     }
                 }
             };
             let secs = t0.elapsed().as_secs_f64();
+            // Found, but only after the time was up: the caller was promised a timeout by then.
+            let met = met.filter(|_| Instant::now() <= deadline);
             if let Some(found) = met {
                 return Ok(match &wait {
                     Wait::Title(_) => format!("window {found:?} after {secs:.1} s"),
@@ -173,8 +245,10 @@ impl Doppel {
                     Wait::Control(_) => format!("after {secs:.1} s:\n{}", found.trim_end()),
                 });
             }
-            if t0.elapsed() >= limit {
-                return Err(format!("timed out after {secs:.1} s waiting for {}; last seen: {seen}", wait.describe()));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < Duration::from_millis(250) {
+                tokio::time::sleep(left).await; // too little time for another look: give up at the deadline, not before
+                return Err(format!("timed out after {:.1} s waiting for {}; last seen: {seen}", t0.elapsed().as_secs_f64(), wait.describe()));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -392,7 +466,12 @@ fn done(msg: impl Into<String>) -> CallToolResult {
 #[tool_router]
 impl Doppel {
     #[tool(description = "Start the agent's own desktop. Nothing appears on the user's screen. Takes 10-60 s the first time.")]
-    async fn session_start(&self, Parameters(a): Parameters<SessionStartArgs>) -> CallToolResult {
+    async fn session_start(&self, peer: Peer<RoleServer>, Parameters(a): Parameters<SessionStartArgs>) -> CallToolResult {
+        // Which agent is driving (`clientInfo.name`), for doppel watch's colour and name tag.
+        let agent = peer.peer_info().map(|i| i.client_info.name.clone()).unwrap_or_default();
+        let tell = |dir: &std::path::Path| {
+            let _ = std::fs::write(dir.join(doppel_proto::AGENT_NAME), &agent);
+        };
         let mut guard = self.session.lock().await;
         match guard.as_ref() {
             Some(Session::Sandbox(s)) => return done(format!("already running (sandbox, booted in {:.1} s)", s.boot.as_secs_f64())),
@@ -407,8 +486,10 @@ impl Doppel {
         if !use_sandbox {
             return match Hidden::start().await {
                 Ok(h) => {
+                    tell(h.mailbox.dir());
                     let msg = format!("{HIDDEN_LIMITS}\nready in {:.1} s", h.boot.as_secs_f64());
                     *guard = Some(Session::Hidden(h));
+                    self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     done(msg)
                 }
                 Err(e) => fail(e),
@@ -417,8 +498,10 @@ impl Doppel {
         let opts = sandbox::Options { network: a.network.unwrap_or(true), memory_mb: a.memory_mb.unwrap_or(4096) };
         match Sandbox::start(opts).await {
             Ok(sb) => {
+                tell(sb.mailbox.dir());
                 let msg = format!("sandbox ready in {:.1} s", sb.boot.as_secs_f64());
                 *guard = Some(Session::Sandbox(sb));
+                self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 done(msg)
             }
             Err(e) => fail(e),
@@ -427,12 +510,16 @@ impl Doppel {
 
     #[tool(description = "Stop the agent desktop and throw it away.")]
     async fn session_stop(&self) -> CallToolResult {
-        match self.session.lock().await.take() {
-            Some(s) => {
-                s.stop();
+        let mut guard = self.session.lock().await;
+        let Some(s) = guard.as_mut() else { return done("no session was running") };
+        // Keep the session while it is not really gone, so session_stop can be called again.
+        match s.stop() {
+            Ok(()) => {
+                guard.take();
+                self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 done("stopped")
             }
-            None => done("no session was running"),
+            Err(e) => fail(e),
         }
     }
 
@@ -450,7 +537,7 @@ impl Doppel {
 
     #[tool(
         description = "Click a control on the agent desktop: by ref from ui_tree (preferred: acts on the control itself, \
-no pointer, works where pointer clicks are ignored; about 2 s on the hidden desktop) or at a point x, y."
+no pointer, works where pointer clicks are ignored) or at a point x, y."
     )]
     async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> CallToolResult {
         match self.do_click(a).await {
@@ -510,10 +597,7 @@ this works for drags inside a window (sliders, canvases, text selection, resizin
 Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own."
     )]
     async fn clipboard_get(&self) -> CallToolResult {
-        if let Err(e) = self.clipboard_allowed().await {
-            return fail(e);
-        }
-        match self.ask(Action::ClipboardGet, Duration::from_secs(10)).await {
+        match self.ask_all(vec![Action::ClipboardGet], Instant::now() + Duration::from_secs(10), true).await.map(|mut v| v.remove(0)) {
             Ok((r, _)) => match r.data.get("text").and_then(|t| t.as_str()) {
                 Some(t) => {
                     let n = r.data.get("chars").and_then(|n| n.as_u64()).unwrap_or(0);
@@ -532,16 +616,13 @@ Off on the hidden desktop unless the user allowed it, because that clipboard is 
 Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own."
     )]
     async fn clipboard_set(&self, Parameters(a): Parameters<ClipboardSetArgs>) -> CallToolResult {
-        if let Err(e) = self.clipboard_allowed().await {
-            return fail(e);
-        }
         // The inbox holds 4096 bytes: long text goes in pieces, each after the first appended to the clipboard.
         let chars: Vec<char> = a.text.chars().collect();
         let pieces: Vec<String> = if chars.is_empty() { vec![String::new()] } else { chars.chunks(500).map(|c| c.iter().collect()).collect() };
-        for (i, text) in pieces.into_iter().enumerate() {
-            if let Err(e) = self.ask(Action::ClipboardSet { text, append: i > 0 }, Duration::from_secs(10)).await {
-                return fail(e);
-            }
+        let deadline = Instant::now() + Duration::from_secs(10) * pieces.len() as u32;
+        let actions = pieces.into_iter().enumerate().map(|(i, text)| Action::ClipboardSet { text, append: i > 0 }).collect();
+        if let Err(e) = self.ask_all(actions, deadline, true).await {
+            return fail(e);
         }
         done(format!("clipboard set ({} characters)", chars.len()))
     }
@@ -597,7 +678,7 @@ shows up in ui_tree find (control, which answers with its rectangle). Use it aft
 dialog, or a key that saves, instead of looking again and again."
     )]
     async fn wait_for(&self, Parameters(a): Parameters<WaitForArgs>) -> CallToolResult {
-        match self.do_wait_for(a).await {
+        match self.pinned(self.do_wait_for(a)).await {
             Ok(m) => done(m),
             Err(e) => fail(e),
         }
@@ -613,8 +694,15 @@ steps whose result you can predict (focus a field, type, press enter, wait for t
         if n == 0 || n > 50 {
             return fail(format!("batch takes 1 to 50 steps, got {n}"));
         }
+        self.pinned(self.run_batch(a.steps)).await
+    }
+}
+
+impl Doppel {
+    async fn run_batch(&self, steps: Vec<Step>) -> CallToolResult {
+        let n = steps.len();
         let mut lines = Vec::new();
-        for (i, step) in a.steps.into_iter().enumerate() {
+        for (i, step) in steps.into_iter().enumerate() {
             let r = match step {
                 Step::Click(x) => self.do_click(x).await,
                 Step::SetValue(x) => self.do_set_value(x).await,

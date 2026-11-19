@@ -24,6 +24,9 @@ pub const LIVE_NAME: &str = "live.six";
 pub const LIVE_META_NAME: &str = "live.json";
 /// The frame for a window viewer (`doppel watch`): full colour instead of Sixel.
 pub const LIVE_JPEG_NAME: &str = "live.jpg";
+/// The MCP client's name (`clientInfo.name`, e.g. "claude-code"), written by the server at session start, so a
+/// viewer can tell which agent is driving.
+pub const AGENT_NAME: &str = "agent.txt";
 pub const CTL_NAME: &str = "ctl.json";
 pub const CTL_ACK_NAME: &str = "ctl-ack.json";
 
@@ -31,13 +34,23 @@ pub const CTL_ACK_NAME: &str = "ctl-ack.json";
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Control {
     pub seq: u64,
+    /// The session (`Live::session`) the person was looking at; the guest runs the batch only if it is its own, so
+    /// input meant for a stopped session never reaches the next one started in the same folder.
+    #[serde(default)]
+    pub session: u64,
+    /// Unix time in ms after which the viewer has given up on this batch: inputs not started by then are not run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expires_ms: u64,
     pub actions: Vec<Action>,
 }
 
 /// The guest's answer: the last control batch it ran.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct ControlAck {
     pub seq: u64,
+    /// The first input of the batch that failed, if any (the ones after it were not run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Bytes for `ctl.json` (always [`INBOX_LEN`] long); an error if the batch does not fit.
@@ -62,6 +75,9 @@ pub fn decode_control(raw: &[u8], done: u64) -> Option<Control> {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
 pub struct View {
     pub beat: u64,
+    /// Different for every viewer run (`fresh_id`): a new one gets a picture even when the screen has not changed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub viewer: u64,
     pub width: u32,
     pub height: u32,
     /// JPEG frames in `live.jpg` (a window viewer) instead of Sixel in `live.six` (the terminal viewer).
@@ -80,6 +96,9 @@ pub struct LastAction {
     pub x: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// The control acted on (left, top, right, bottom), when known (actions by ref).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[i32; 4]>,
     /// What was typed, the key chord, the program, or the control's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -100,6 +119,35 @@ pub struct Live {
     pub jpeg: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<LastAction>,
+    /// Different for every guest run (`fresh_id`): tells a restarted session in the same folder from the old one.
+    #[serde(default)]
+    pub session: u64,
+}
+
+impl Live {
+    /// What tells one frame from another: the frame number alone restarts at 1 when a session in the same folder
+    /// is started again.
+    pub fn key(&self) -> (u64, u64) {
+        (self.session, self.frame)
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Unix time in ms, for `Request::expires_ms`.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A number that differs between runs and processes (never 0), for `View::viewer` and `Live::session`.
+pub fn fresh_id() -> u64 {
+    // The clock ticks in 100 ns on Windows, so two calls can read the same time: a counter tells them apart.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    (nanos.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (std::process::id() as u64).rotate_left(40)) | 1
 }
 
 pub fn encode_view(v: &View) -> Vec<u8> {
@@ -199,6 +247,9 @@ pub enum Button {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Request {
     pub seq: u64,
+    /// Unix time in ms after which the host no longer waits: the guest does not start the request then (0: no limit).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expires_ms: u64,
     #[serde(flatten)]
     pub action: Action,
 }
@@ -331,6 +382,11 @@ pub fn response_name(seq: u64) -> String {
     format!("res-{seq:06}.json")
 }
 
+/// The JPEG a screenshot request leaves next to its response. The host takes only this name for that request.
+pub fn shot_name(seq: u64) -> String {
+    format!("shot-{seq:06}.jpg")
+}
+
 fn pad(mut body: Vec<u8>) -> Vec<u8> {
     body.resize(INBOX_LEN, b' ');
     body
@@ -341,8 +397,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_ids_are_never_zero_and_differ() {
+        let (a, b) = (fresh_id(), fresh_id());
+        assert!(a != 0 && b != 0);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn shot_names_follow_the_request() {
+        assert_eq!(shot_name(42), "shot-000042.jpg");
+        assert_ne!(shot_name(42), INBOX_NAME);
+    }
+
+    #[test]
+    fn control_ack_carries_the_first_error_and_reads_old_acks() {
+        let old: ControlAck = serde_json::from_str(r#"{"seq":7}"#).unwrap();
+        assert_eq!(old, ControlAck { seq: 7, error: None });
+        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()) };
+        assert_eq!(serde_json::from_str::<ControlAck>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
+    }
+
+    #[test]
     fn round_trip_and_seq_gate() {
-        let req = Request { seq: 7, action: Action::Click { x: 350, y: 250, button: Button::Right, double: true } };
+        let req = Request { seq: 7, expires_ms: 0, action: Action::Click { x: 350, y: 250, button: Button::Right, double: true } };
         let raw = encode_inbox(&req).unwrap();
         assert_eq!(raw.len(), INBOX_LEN);
         assert!(matches!(decode_inbox(&raw, 6), Inbox::New(r) if r == req));
@@ -376,7 +453,7 @@ mod tests {
 
     #[test]
     fn view_round_trip_and_idle() {
-        let v = View { beat: 3, width: 960, height: 600, jpeg: true };
+        let v = View { beat: 3, viewer: 77, width: 960, height: 600, jpeg: true };
         let raw = encode_view(&v);
         assert_eq!(raw.len(), VIEW_LEN);
         assert_eq!(decode_view(&raw), Some(v));
@@ -386,13 +463,13 @@ mod tests {
 
     #[test]
     fn control_round_trip_and_seq_gate() {
-        let c = Control { seq: 2, actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }] };
+        let c = Control { seq: 2, session: 9, expires_ms: 0, actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }] };
         let raw = encode_control(&c).unwrap();
         assert_eq!(raw.len(), INBOX_LEN);
         assert_eq!(decode_control(&raw, 1), Some(c.clone()));
         assert_eq!(decode_control(&raw, 2), None);
         assert_eq!(decode_control(&encode_control(&Control::default()).unwrap(), 0), None);
-        let big = Control { seq: 3, actions: vec![Action::TypeText { text: "x".repeat(INBOX_LEN) }] };
+        let big = Control { seq: 3, session: 9, expires_ms: 0, actions: vec![Action::TypeText { text: "x".repeat(INBOX_LEN) }] };
         assert!(encode_control(&big).is_err());
     }
 

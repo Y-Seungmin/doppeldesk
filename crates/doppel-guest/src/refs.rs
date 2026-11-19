@@ -169,10 +169,13 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
 /// Tell the viewers where the control is and what it is called ("Save" clicked, "Search" set to ...).
 fn note(el: &IUIAutomationElement, kind: &str, value: &str) {
     unsafe {
-        let at = el.CurrentBoundingRectangle().ok().filter(|r| r.right > r.left).map(|r| ((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        let rect = el.CurrentBoundingRectangle().ok().filter(|r| r.right > r.left).map(|r| [r.left, r.top, r.right, r.bottom]);
         let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
         let text = if value.is_empty() { name } else { format!("{name}\u{1f}{value}") };
-        crate::live::note(kind, at, &text);
+        match rect {
+            Some(r) => crate::live::note_rect(kind, r, &text),
+            None => crate::live::note(kind, None, &text),
+        }
     }
 }
 

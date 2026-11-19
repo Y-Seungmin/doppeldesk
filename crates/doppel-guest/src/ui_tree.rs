@@ -13,7 +13,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     UIA_ValuePatternId,
 };
 
@@ -42,7 +42,15 @@ const ROLES: [&str; 41] = [
 thread_local! {
     /// One UI Automation client for the life of the guest: elements kept as refs stay tied to the client that found
     /// them, and a fresh client per call made every later action on a kept element take seconds.
-    static UIA: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+    static UIA: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok().inspect(|u: &IUIAutomation| {
+        // Pattern calls (Invoke, SetValue...) move focus to the element first by default; on the hidden desktop that
+        // held the app for 2 s before it acted. Needs CUIAutomation8: the older CUIAutomation has no IUIAutomation2.
+        if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(u2) = windows::core::Interface::cast::<IUIAutomation2>(u)
+        {
+            let _ = unsafe { u2.SetAutoSetFocus(false) };
+        }
+    });
 }
 
 pub struct Tree {

@@ -29,22 +29,33 @@ impl Mailbox {
     }
 
     /// One request at a time (the caller holds the session lock).
-    pub async fn request(&mut self, action: Action, timeout: Duration) -> Result<Response, String> {
+    /// Err starting with "no reply" when `deadline` passes, also when it passed before anything was sent.
+    pub async fn request(&mut self, action: Action, deadline: Instant) -> Result<Response, String> {
+        if Instant::now() >= deadline {
+            return Err("no reply from the agent desktop: the time was up before the request was sent".into());
+        }
         self.seq += 1;
-        let raw = encode_inbox(&Request { seq: self.seq, action })?;
+        let expires_ms = doppel_proto::now_ms() + deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        let raw = encode_inbox(&Request { seq: self.seq, expires_ms, action })?;
         write_in_place(&self.dir.join(INBOX_NAME), &raw).map_err(|e| format!("inbox: {e}"))?;
         let res = self.dir.join(response_name(self.seq));
-        let t0 = Instant::now();
         loop {
             if let Ok(text) = std::fs::read_to_string(&res) {
                 let _ = std::fs::remove_file(&res);
                 let r: Response = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
+                if r.seq != self.seq {
+                    return Err(format!("reply {} does not match request {}", r.seq, self.seq));
+                }
+                if Instant::now() > deadline {
+                    let how = if r.ok { "it did run".to_string() } else { format!("it failed: {}", r.error.unwrap_or_default()) };
+                    return Err(format!("late reply: the answer came after the time limit; {how}"));
+                }
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
-            if t0.elapsed() > timeout {
-                return Err(format!("no reply from the agent desktop within {} s", timeout.as_secs()));
+            if Instant::now() > deadline {
+                return Err("no reply from the agent desktop in time".into());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now()))).await;
         }
     }
 

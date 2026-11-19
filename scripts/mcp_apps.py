@@ -157,9 +157,10 @@ def vscode(c):
     time.sleep(1)
     shot(c, "code-2-palette")
     t0 = time.time()
-    r, _ = c.call("ui_tree", window="Visual Studio Code", find="Manage Accounts")
+    # A built-in editor command near the top of the alphabetical list (VS Code dropped "Accounts: Manage Accounts" there).
+    r, _ = c.call("ui_tree", window="Visual Studio Code", find="Add Cursor Below")
     found = r["content"][0]["text"]
-    check("vscode: ui_tree find reaches a command palette item", rect(found, r'"Accounts: Manage Accounts"'),
+    check("vscode: ui_tree find reaches a command palette item", rect(found, r'"Add Cursor Below'),
           "%.1f s: %s" % (time.time() - t0, found.strip()[:160]))
     c.call("type_text", text="File: New Untitled Text File")
     time.sleep(0.5)

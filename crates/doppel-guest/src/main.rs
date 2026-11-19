@@ -32,6 +32,11 @@ use doppel_proto::{
 
 const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
 
+/// Running on the hidden desktop (`--hidden`), for code far from `main` that behaves differently there.
+pub static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This run's session id (`Live::session`); viewer input is run only when it names this one.
+pub static SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn main() {
     // Physical pixels for capture and clicks, and COM for WIC.
     unsafe {
@@ -39,39 +44,84 @@ fn main() {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
     let hidden = std::env::args().skip(1).any(|a| a == "--hidden");
+    HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
+    let session = doppel_proto::fresh_id();
+    SESSION.store(session, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
     let dir = dir.unwrap_or_else(|| PathBuf::from(r"C:\agent\mailbox"));
     let ready = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "user": std::env::var("USERNAME").ok(), "hidden": hidden });
     put(&dir, READY_NAME, &ready);
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
-    let mut viewer = live::Viewer::default();
     let ctl = dir.join(CTL_NAME);
     let mut ctl_done = 0u64;
+    {
+        let dir = dir.clone();
+        std::thread::spawn(move || live::run(dir, hidden));
+    }
+    // A reply (and a viewer ack) whose file could not be written yet. The request is done (`done` moved on), so it is
+    // not run again; only posting is retried, until it works or the host moves on to a newer request.
+    let mut unsent: Option<Response> = None;
+    let mut unsent_ack: Option<ControlAck> = None;
     loop {
+        if let Some(res) = unsent.take()
+            && !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default())
+        {
+            unsent = Some(res);
+        }
+        if let Some(ack) = unsent_ack.take()
+            && !put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())
+        {
+            unsent_ack = Some(ack);
+        }
         if let Some(raw) = read_shared(&inbox) {
             let reply = match decode_inbox(&raw, done) {
                 Inbox::Idle => None,
-                Inbox::New(req) => Some(handle(&dir, req.seq, req.action, hidden)),
+                Inbox::New(req) => {
+                    unsent = None; // the host gave up waiting for that reply and sent this request
+                    if req.expires_ms != 0 && doppel_proto::now_ms() > req.expires_ms {
+                        // The host has stopped waiting and told its caller it timed out: doing it now would surprise.
+                        let error = Some("expired before it could run (the agent desktop was busy); nothing was done".to_string());
+                        Some(Response { seq: req.seq, ok: false, error, ..Default::default() })
+                    } else {
+                        Some(handle(&dir, req.seq, req.action, hidden))
+                    }
+                }
                 Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
             };
             if let Some(res) = reply {
                 done = res.seq;
-                put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default());
+                if !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default()) {
+                    unsent = Some(res);
+                }
             }
         }
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
         if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, ctl_done)) {
-            for a in c.actions {
-                if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
-                    let _ = handle(&dir, 0, a, hidden);
+            // Stop at the first failure: later keys or clicks would land somewhere the person did not expect.
+            let total = c.actions.len();
+            let mut error = None;
+            if c.session != session {
+                error = Some("that input was meant for an earlier session; nothing was run".to_string());
+            }
+            for (i, a) in c.actions.into_iter().enumerate().filter(|_| c.session == session) {
+                let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
+                    Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
+                } else if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
+                    handle(&dir, 0, a, hidden).error
+                } else {
+                    Some("only clicks, drags, typing, keys and scrolling can come from the viewer".to_string())
+                };
+                if let Some(e) = failed {
+                    error = Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1));
+                    break;
                 }
             }
             ctl_done = c.seq;
-            put(&dir, CTL_ACK_NAME, &serde_json::to_value(ControlAck { seq: c.seq }).unwrap_or_default());
+            let ack = ControlAck { seq: c.seq, error };
+            unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
         }
-        viewer.tick(&dir, hidden);
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -96,7 +146,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     let outcome: Result<(), String> = match action {
         Action::Ping => Ok(()),
         Action::Screenshot { scale, quality } => {
-            let name = format!("shot-{seq:06}.jpg");
+            let name = doppel_proto::shot_name(seq);
             let tmp = dir.join(format!(".tmp-{name}"));
             capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80), hidden)
                 .map_err(|e| e.to_string())
@@ -166,9 +216,8 @@ fn read_shared(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn put(dir: &Path, name: &str, value: &serde_json::Value) {
+/// Write `name` through a temp file + rename. False when either step failed.
+fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
     let tmp = dir.join(format!(".tmp-{name}"));
-    if fs::write(&tmp, value.to_string()).is_ok() {
-        let _ = fs::rename(&tmp, dir.join(name));
-    }
+    fs::write(&tmp, value.to_string()).is_ok() && fs::rename(&tmp, dir.join(name)).is_ok()
 }

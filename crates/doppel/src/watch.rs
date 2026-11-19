@@ -2,13 +2,17 @@
 //! frames, up to about 10 a second), a pointer that glides to where the agent acts with a ring on each click, and a
 //! line at the bottom saying what it just did. It only watches; it finds sessions and beats in `view.json` the same
 //! way `doppel view` does, asking for JPEG frames sized to the window.
+//!
+//! The pointer is drawn in the driving agent's colour with its name beside it (from `agent.txt`, the MCP client's
+//! name): two fading afterimages follow it while it moves, and corner brackets close in on what it is about to click.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LIVE_JPEG_NAME, LastAction, Live, VIEW_NAME, View, encode_view};
+use doppel_proto::{AGENT_NAME, LIVE_JPEG_NAME, LastAction, Live, VIEW_NAME, View, encode_view};
 use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
+    AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS,
     DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
@@ -37,6 +41,41 @@ const GLIDE: Duration = Duration::from_millis(280);
 const RING: Duration = Duration::from_millis(500);
 const BACKGROUND: COLORREF = COLORREF(0x0020_1a16); // BGR
 const BAR_BG: COLORREF = COLORREF(0x0030_2a24);
+/// How far behind the pointer its two afterimages are.
+const GHOSTS: [(u64, f64); 2] = [(110, 0.22), (55, 0.42)];
+/// Corner brackets: they close in from LOCK_EARLY before the pointer arrives, stay for LOCK_HOLD, then fade.
+const LOCK_EARLY: Duration = Duration::from_millis(120);
+const LOCK_CLOSE: Duration = Duration::from_millis(220);
+const LOCK_HOLD: Duration = Duration::from_millis(1100);
+const LOCK_FADE: Duration = Duration::from_millis(250);
+
+/// Display name and colour (r, g, b) for an MCP client name (`clientInfo.name`).
+pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
+    let c = client.trim().to_lowercase();
+    if c.contains("claude-code") || c == "claude code" {
+        ("Claude Code".into(), (217, 119, 87))
+    } else if c.contains("claude") {
+        ("Claude".into(), (217, 119, 87))
+    } else if c.contains("codex") {
+        ("Codex".into(), (127, 119, 221))
+    } else if c.contains("gemini") {
+        ("Gemini".into(), (66, 133, 244))
+    } else if c.is_empty() {
+        ("에이전트".into(), (29, 158, 117))
+    } else {
+        const OTHERS: [(u8, u8, u8); 4] = [(29, 158, 117), (212, 83, 126), (186, 117, 23), (55, 138, 221)];
+        let h = c.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+        (client.trim().chars().take(24).collect(), OTHERS[h as usize % OTHERS.len()])
+    }
+}
+
+fn rgb((r, g, b): (u8, u8, u8)) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+fn darker((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    ((r as f64 * 0.45) as u8, (g as f64 * 0.45) as u8, (b as f64 * 0.45) as u8)
+}
 
 struct Frame {
     w: i32,
@@ -44,10 +83,14 @@ struct Frame {
     bgra: Vec<u8>,
 }
 
+/// A control's rectangle or none, the point, and when the pointer gets there.
+type Lock = (Option<[i32; 4]>, (f64, f64), Instant);
+
 struct State {
     local: PathBuf,
     sources: Vec<Source>,
     beat: u64,
+    viewer: u64,
     last_beat: Instant,
     shown: Option<(String, PathBuf, Live)>,
     frame: Option<Frame>,
@@ -57,6 +100,12 @@ struct State {
     to: Option<(f64, f64)>,
     glide_start: Instant,
     ring: Option<((f64, f64), Instant)>,
+    /// What the brackets close in on, in agent desktop pixels: a control's rectangle, or just the point; and when
+    /// the pointer gets there.
+    lock: Option<Lock>,
+    /// The driving agent's name and colour, and the session folder it was read from.
+    agent: (String, (u8, u8, u8)),
+    agent_dir: Option<PathBuf>,
     wic: IWICImagingFactory,
 }
 
@@ -78,6 +127,7 @@ pub fn run() -> Result<(), String> {
                 local,
                 sources,
                 beat: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()),
+                viewer: doppel_proto::fresh_id(),
                 last_beat: now - Duration::from_secs(10),
                 shown: None,
                 frame: None,
@@ -86,6 +136,9 @@ pub fn run() -> Result<(), String> {
                 to: None,
                 glide_start: now,
                 ring: None,
+                lock: None,
+                agent: agent_style(""),
+                agent_dir: None,
                 wic,
             })
         });
@@ -181,7 +234,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.beat += 1;
         refresh(&mut s.sources, &s.local);
         let r = client(hwnd);
-        let v = View { beat: s.beat, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
+        let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
         for src in &s.sources {
             let _ = write_in_place(&src.dir.join(VIEW_NAME), &encode_view(&v));
         }
@@ -192,30 +245,38 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let current_alive = s.sources.iter().any(|x| Some(&x.dir) == current.as_ref() && x.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
     for i in 0..s.sources.len() {
         let (name, dir, seen_frame) = (s.sources[i].name.clone(), s.sources[i].dir.clone(), s.sources[i].frame);
-        let Some(l) = read_live(&dir) else { continue };
+        // Only JPEG frames are this viewer's: a Sixel frame (for doppel view) has another picture and size.
+        let Some(l) = read_live(&dir).filter(|l| l.jpeg) else { continue };
         let old = s.shown.as_ref().filter(|(_, d, _)| *d == dir).map(|(_, _, l)| l.clone());
         if old.as_ref() == Some(&l) || (current_alive && Some(&dir) != current.as_ref()) {
             continue;
         }
-        if l.frame == seen_frame && old.is_none() {
+        if l.key() == seen_frame && old.is_none() {
             continue; // a frame left behind by a stopped session
         }
         s.sources[i].seen = Some(now);
-        if l.jpeg && old.as_ref().is_none_or(|o| o.frame != l.frame) {
-            if let Some(f) = decode(&s.wic, &dir.join(LIVE_JPEG_NAME)) {
-                s.frame = Some(f);
-            }
-            s.sources[i].frame = l.frame;
+        // Another session than the one on screen (or the same folder started again): its pointer, rings and last
+        // action belong to the old one.
+        let old = old.filter(|o| o.session == l.session);
+        if s.shown.as_ref().is_none_or(|(_, _, shown)| shown.session != l.session) {
+            (s.from, s.to, s.ring, s.lock, s.action) = (None, None, None, None, None);
+        }
+        if l.jpeg && old.as_ref().is_none_or(|o| o.key() != l.key()) {
+            // Count the frame as shown only once its picture was read: the file may be mid-replace; retry next tick.
+            let Some(f) = decode(&s.wic, &dir.join(LIVE_JPEG_NAME)) else { continue };
+            s.frame = Some(f);
+            s.sources[i].frame = l.key();
         }
         if let Some(a) = &l.action
             && old.as_ref().and_then(|o| o.action.as_ref()).is_none_or(|o| o.n != a.n)
         {
             if let (Some(x), Some(y)) = (a.x, a.y) {
-                s.from = Some(pointer_now(s, now));
+                s.from = s.to.map(|_| pointer_now(s, now)); // the first action: appear there, no glide from a corner
                 s.to = Some((x as f64, y as f64));
                 s.glide_start = now;
-                if a.kind.contains("click") {
+                if a.kind.contains("click") || a.kind == "set_value" {
                     s.ring = Some(((x as f64, y as f64), now + GLIDE));
+                    s.lock = Some((a.rect, (x as f64, y as f64), now + GLIDE));
                 }
             }
             s.action = Some((a.clone(), now));
@@ -223,15 +284,24 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.shown = Some((name, dir, l));
         changed = true;
     }
-    let gliding = now - s.glide_start < GLIDE + Duration::from_millis(40);
+    let dir = s.shown.as_ref().map(|(_, d, _)| d.clone());
+    if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
+        let client = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(AGENT_NAME)).ok()).unwrap_or_default();
+        let style = agent_style(&client);
+        changed |= style != s.agent;
+        s.agent = style;
+        s.agent_dir = dir;
+    }
+    let gliding = now - s.glide_start < GLIDE + Duration::from_millis(GHOSTS[0].0 + 40);
     let ringing = s.ring.is_some_and(|(_, t)| now < t + RING + Duration::from_millis(40));
-    changed || gliding || ringing || s.action.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() % 1000 < 40)
+    let locked = s.lock.is_some_and(|(_, _, t)| now < t + LOCK_HOLD + LOCK_FADE + Duration::from_millis(40));
+    changed || gliding || ringing || locked || s.action.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() % 1000 < 40)
 }
 
 fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
     let Some(to) = s.to else { return s.from.unwrap_or((0.0, 0.0)) };
     let Some(from) = s.from else { return to };
-    let t = ((now - s.glide_start).as_secs_f64() / GLIDE.as_secs_f64()).clamp(0.0, 1.0);
+    let t = (now.saturating_duration_since(s.glide_start).as_secs_f64() / GLIDE.as_secs_f64()).clamp(0.0, 1.0);
     let e = 1.0 - (1.0 - t).powi(3); // ease out
     (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
 }
@@ -289,7 +359,32 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
             // Agent desktop pixels -> window pixels.
             let (sx, sy) = ((pr.right - pr.left) as f64 / live.screen_width.max(1) as f64, (pr.bottom - pr.top) as f64 / live.screen_height.max(1) as f64);
-            let map = |p: (f64, f64)| (pr.left + (p.0 * sx) as i32, pr.top + (p.1 * sy) as i32);
+            // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
+            let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
+            let map = |p: (f64, f64)| (near(pr.left as f64 + p.0 * sx), near(pr.top as f64 + p.1 * sy));
+            let colour = s.agent.1;
+            if let Some((rect, at, t)) = s.lock {
+                let target = match rect {
+                    Some([l, tp, r, b]) => {
+                        let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
+                        RECT { left: a.0, top: a.1, right: z.0, bottom: z.1 }
+                    }
+                    None => {
+                        let (cx, cy) = map(at);
+                        RECT { left: cx - 18, top: cy - 18, right: cx + 18, bottom: cy + 18 }
+                    }
+                };
+                // A control can be far larger than the picture (or off it): only the part near the picture counts.
+                let target = RECT {
+                    left: target.left.max(pr.left - 24),
+                    top: target.top.max(pr.top - 24),
+                    right: target.right.min(pr.right + 24),
+                    bottom: target.bottom.min(pr.bottom + 24),
+                };
+                if target.right > target.left && target.bottom > target.top {
+                    draw_lock(dc, target, colour, t, s.ring.is_some_and(|(_, rt)| rt == t), now);
+                }
+            }
             if let Some(((rx, ry), t)) = s.ring
                 && now >= t
                 && now < t + RING
@@ -297,7 +392,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
                 let k = (now - t).as_secs_f64() / RING.as_secs_f64();
                 let (cx, cy) = map((rx, ry));
                 let r = (8.0 + 30.0 * k) as i32;
-                let pen = CreatePen(PS_SOLID, ((1.0 - k) * 5.0).max(1.0) as i32, COLORREF(0x0000_a5ff)); // orange
+                let pen = CreatePen(PS_SOLID, ((1.0 - k) * 5.0).max(1.0) as i32, rgb(colour));
                 let op = SelectObject(dc, pen.into());
                 let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
@@ -307,7 +402,15 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             }
             if s.to.is_some() {
                 let (px, py) = map(pointer_now(s, now));
-                draw_pointer(dc, px, py);
+                for (back, alpha) in GHOSTS {
+                    let (gx, gy) = map(pointer_now(s, now.checked_sub(Duration::from_millis(back)).unwrap_or(now)));
+                    if (gx - px).abs() + (gy - py).abs() > 4 {
+                        let around = RECT { left: gx - 4, top: gy - 4, right: gx + 26, bottom: gy + 34 };
+                        blended(dc, around, alpha, |d| draw_pointer(d, gx, gy, colour, colour));
+                    }
+                }
+                draw_pointer(dc, px, py, colour, darker(colour));
+                draw_tag(dc, px, py, &s.agent.0, colour, pr);
             }
         } else {
             let mut r = area;
@@ -321,6 +424,12 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         let _ = DeleteObject(bb.into());
         bar.left += 14;
         bar.right -= 14;
+        if s.shown.is_some() {
+            let tag = format!("● {}", s.agent.0);
+            let mut m = bar;
+            text(dc, &mut m, &tag, rgb(s.agent.1), false);
+            bar.left += bar_width(dc, &tag) + 10;
+        }
         let line = match (&s.shown, &s.action) {
             (None, _) => "연결된 에이전트 화면 없음".to_string(),
             (Some((name, ..)), None) => format!("{} · 아직 한 일 없음", place(name)),
@@ -335,13 +444,136 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
     }
 }
 
-unsafe fn draw_pointer(dc: HDC, x: i32, y: i32) {
+/// Draw with `draw` on a copy of `area`, then lay the copy back at `alpha` (0..1): see-through shapes with plain GDI.
+unsafe fn blended(dc: HDC, area: RECT, alpha: f64, draw: impl FnOnce(HDC)) {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    if alpha <= 0.0 || w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let tmp = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, w, h);
+        if tmp.is_invalid() || bmp.is_invalid() {
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(tmp);
+            return;
+        }
+        let old = SelectObject(tmp, bmp.into());
+        let _ = BitBlt(tmp, 0, 0, w, h, Some(dc), area.left, area.top, SRCCOPY);
+        let _ = SetViewportOrgEx(tmp, -area.left, -area.top, None);
+        draw(tmp);
+        let _ = SetViewportOrgEx(tmp, 0, 0, None);
+        let f = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha.min(1.0) * 255.0) as u8, AlphaFormat: 0 };
+        let _ = AlphaBlend(dc, area.left, area.top, w, h, tmp, 0, 0, w, h, f);
+        SelectObject(tmp, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(tmp);
+    }
+}
+
+/// Corner brackets closing in on `target` until the pointer arrives at `at`, a tint on the click, then a fade.
+unsafe fn draw_lock(dc: HDC, target: RECT, colour: (u8, u8, u8), at: Instant, click: bool, now: Instant) {
+    let Some(since) = now.checked_duration_since(at.checked_sub(LOCK_EARLY).unwrap_or(at)) else { return };
+    if since > LOCK_EARLY + LOCK_HOLD + LOCK_FADE {
+        return;
+    }
+    let close = (since.as_secs_f64() / LOCK_CLOSE.as_secs_f64()).min(1.0);
+    let close = 1.0 - (1.0 - close).powi(3);
+    let fade = 1.0 - (since.saturating_sub(LOCK_EARLY + LOCK_HOLD).as_secs_f64() / LOCK_FADE.as_secs_f64()).min(1.0);
+    let pad = (16.0 * (1.0 - close) + 5.0) as i32;
+    let (l, t, r, b) = (target.left - pad, target.top - pad, target.right + pad, target.bottom + pad);
+    let arm = ((r - l).min(b - t) / 3).clamp(6, 14);
+    let pressed = click && now >= at && now < at + RING;
+    let width = if pressed { 4 } else { 3 };
+    let around = RECT { left: l - 4, top: t - 4, right: r + 5, bottom: b + 5 };
+    unsafe {
+        if pressed {
+            let k = (now - at).as_secs_f64() / RING.as_secs_f64();
+            blended(dc, around, 0.30 * (1.0 - k), |d| {
+                let brush = CreateSolidBrush(rgb(colour));
+                FillRect(d, &target, brush);
+                let _ = DeleteObject(brush.into());
+            });
+        }
+        blended(dc, around, fade, |d| {
+            let pen = CreatePen(PS_SOLID, width, rgb(colour));
+            let op = SelectObject(d, pen.into());
+            for (cx, cy, dx, dy) in [(l, t, 1, 1), (r, t, -1, 1), (l, b, 1, -1), (r, b, -1, -1)] {
+                let _ = Polyline(d, &[POINT { x: cx, y: cy + dy * arm }, POINT { x: cx, y: cy }, POINT { x: cx + dx * arm, y: cy }]);
+            }
+            SelectObject(d, op);
+            let _ = DeleteObject(pen.into());
+        });
+    }
+}
+
+/// The agent's name in a small coloured tag below and right of the pointer, kept inside the picture.
+unsafe fn draw_tag(dc: HDC, x: i32, y: i32, name: &str, colour: (u8, u8, u8), inside: RECT) {
+    unsafe {
+        let font = CreateFontW(
+            15, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, &HSTRING::from("Malgun Gothic"),
+        );
+        let of = SelectObject(dc, font.into());
+        let w = measure(dc, name) + 14;
+        let h = 20;
+        let mut left = x + 14;
+        let mut top = y + 26;
+        if left + w > inside.right {
+            left = x - w - 4;
+        }
+        if top + h > inside.bottom {
+            top = y - h - 4;
+        }
+        let brush = CreateSolidBrush(rgb(colour));
+        let ob = SelectObject(dc, HGDIOBJ(brush.0));
+        let op = SelectObject(dc, GetStockObject(NULL_PEN));
+        let _ = RoundRect(dc, left, top, left + w, top + h, 10, 10);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        let _ = DeleteObject(brush.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00ff_ffff));
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let mut r = RECT { left, top, right: left + w, bottom: top + h };
+        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
+        SelectObject(dc, of);
+        let _ = DeleteObject(font.into());
+    }
+}
+
+/// Width of `s` in the font selected into `dc`.
+unsafe fn measure(dc: HDC, s: &str) -> i32 {
+    unsafe {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        let mut r = RECT::default();
+        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_CALCRECT);
+        r.right - r.left
+    }
+}
+
+/// Width of `s` in the status line's font.
+unsafe fn bar_width(dc: HDC, s: &str) -> i32 {
+    unsafe {
+        let font = CreateFontW(
+            19, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, &HSTRING::from("Malgun Gothic"),
+        );
+        let of = SelectObject(dc, font.into());
+        let w = measure(dc, s);
+        SelectObject(dc, of);
+        let _ = DeleteObject(font.into());
+        w
+    }
+}
+
+unsafe fn draw_pointer(dc: HDC, x: i32, y: i32, fill: (u8, u8, u8), outline: (u8, u8, u8)) {
     // A classic arrow, 1.4 times the usual size so it reads on a scaled-down picture.
     const SHAPE: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (4.0, 13.0), (7.0, 20.0), (10.0, 19.0), (7.0, 12.0), (12.0, 12.0)];
     let pts: Vec<POINT> = SHAPE.iter().map(|&(dx, dy)| POINT { x: x + (dx * 1.4) as i32, y: y + (dy * 1.4) as i32 }).collect();
     unsafe {
-        let pen = CreatePen(PS_SOLID, 2, COLORREF(0));
-        let brush = CreateSolidBrush(COLORREF(0x00ff_ffff));
+        let pen = CreatePen(PS_SOLID, 2, rgb(outline));
+        let brush = CreateSolidBrush(rgb(fill));
         let op = SelectObject(dc, pen.into());
         let ob = SelectObject(dc, HGDIOBJ(brush.0));
         let _ = Polygon(dc, &pts);
@@ -417,7 +649,18 @@ mod tests {
     use super::*;
 
     fn act(kind: &str, x: Option<i32>, text: &str) -> LastAction {
-        LastAction { n: 1, kind: kind.into(), x, y: x, text: text.into() }
+        LastAction { n: 1, kind: kind.into(), x, y: x, rect: None, text: text.into() }
+    }
+
+    #[test]
+    fn agents_get_their_own_colour_and_name() {
+        assert_eq!(agent_style("claude-code"), ("Claude Code".to_string(), (217, 119, 87)));
+        assert_eq!(agent_style("codex-mcp-client").0, "Codex");
+        assert_eq!(agent_style("codex-mcp-client").1, (127, 119, 221));
+        assert_eq!(agent_style("").0, "에이전트");
+        let other = agent_style("my-agent");
+        assert_eq!(other.0, "my-agent");
+        assert_eq!(other, agent_style("my-agent"), "same name, same colour");
     }
 
     #[test]

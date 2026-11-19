@@ -3,7 +3,7 @@
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 
 const CF_UNICODETEXT: u32 = 13;
 /// What get returns at most; a screenful of text is far below it.
@@ -31,7 +31,9 @@ pub fn get() -> Result<Option<String>, String> {
                 if p.is_null() {
                     None
                 } else {
-                    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                    // Stop at the terminator or the end of the block, whichever comes first: another program put it there.
+                    let cap = GlobalSize(mem) / 2;
+                    let len = (0..cap).take_while(|&i| *p.add(i) != 0).count();
                     let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
                     let _ = GlobalUnlock(mem);
                     Some(s)

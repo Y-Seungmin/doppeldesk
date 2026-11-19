@@ -23,6 +23,9 @@ pub struct Options {
 pub struct Sandbox {
     pub mailbox: Mailbox,
     pub boot: Duration,
+    /// taskkill already sent: a retried session_stop only checks again, so it cannot close a Sandbox the user opened
+    /// in the meantime.
+    pub killed: bool,
 }
 
 fn exe() -> PathBuf {
@@ -34,21 +37,23 @@ pub fn available() -> bool {
     exe().exists()
 }
 
-/// True if any Windows Sandbox (ours or the user's) is running.
-pub fn running() -> bool {
+/// True if any Windows Sandbox (ours or the user's) is running; Err when that could not be checked.
+pub fn running() -> Result<bool, String> {
     any_running(&SANDBOX_PROCESSES)
 }
 
 /// The Sandbox's virtual machine, which can outlive its windows (seen once after session_stop, 2026-11-06). It keeps
 /// the mapped tools folder open, so a new start would fail on copying the helper with "file in use".
-fn vm_left_over() -> bool {
+fn vm_left_over() -> Result<bool, String> {
     any_running(&[SANDBOX_VM])
 }
 
-fn any_running(names: &[&str]) -> bool {
-    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output();
-    let Ok(out) = out else { return false };
-    listed(&String::from_utf8_lossy(&out.stdout), names)
+fn any_running(names: &[&str]) -> Result<bool, String> {
+    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().map_err(|e| format!("tasklist: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("tasklist failed ({})", out.status));
+    }
+    Ok(listed(&String::from_utf8_lossy(&out.stdout), names))
 }
 
 /// Whether tasklist CSV output has a row whose image name is one of `names`.
@@ -85,10 +90,10 @@ impl Sandbox {
         if !available() {
             return Err("Windows Sandbox is not enabled (Pro/Enterprise/Education: Windows Features > Windows Sandbox)".into());
         }
-        if running() {
+        if running()? {
             return Err("a Windows Sandbox is already running; only one can run at a time, close it first".into());
         }
-        if vm_left_over() {
+        if vm_left_over()? {
             return Err("an earlier Windows Sandbox is still shutting down or stuck (vmmemWindowsSandbox is running with no                         window); a new one cannot start until it exits. Wait a minute and try again; if it stays, restarting                         Windows clears it. backend \"hidden\" works meanwhile."
                 .into());
         }
@@ -114,20 +119,39 @@ impl Sandbox {
         let ready = mailbox.dir().join(READY_NAME);
         while !ready.exists() {
             if t0.elapsed() > BOOT_TIMEOUT {
-                stop();
+                let _ = stop();
                 return Err(format!("the helper did not report ready within {} s", BOOT_TIMEOUT.as_secs()));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Ok(Sandbox { mailbox, boot: t0.elapsed() })
+        Ok(Sandbox { mailbox, boot: t0.elapsed(), killed: false })
     }
 }
 
 /// Close every Windows Sandbox process. There is no API for one instance, and only one can run anyway.
-pub fn stop() {
+pub fn stop() -> Result<(), String> {
+    kill();
+    wait_gone()
+}
+
+pub fn kill() {
     for p in SANDBOX_PROCESSES {
-        let _ = Command::new("taskkill").args(["/F", "/IM", p]).output();
+        let _ = Command::new("taskkill").args(["/F", "/IM", p]).output(); // fails for the ones not running
     }
+}
+
+/// Err when the Sandbox's processes, or its virtual machine (which a new start would trip over), are still there.
+pub fn wait_gone() -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    while running()? || vm_left_over()? {
+        if t0.elapsed() > Duration::from_secs(30) {
+            return Err("Windows Sandbox (or its virtual machine) is still running; close its window or wait a minute, \
+                        then call session_stop again"
+                .into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
