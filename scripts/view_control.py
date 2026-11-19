@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import Client, agent_mailbox  # noqa: E402
 import mcp_tools  # noqa: E402
 
-DOPPEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "doppel.exe")
+from mcp_sandbox import DOPPEL  # noqa: E402  (DOPPEL_EXE picks another build, as for the MCP server)
 # mcp_tools reads the same argument for where its form saves; it only knows "sandbox" and anything else.
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "hidden"
 MB = None  # the session's mailbox, known once it started

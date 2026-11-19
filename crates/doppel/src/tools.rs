@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use doppel_proto::{Action, Button};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, RequestMetaObject, ServerCapabilities, ServerConfig};
 use rmcp::{Peer, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -496,9 +496,19 @@ fn with_notes(msg: String) -> String {
 #[tool_router]
 impl Doppel {
     #[tool(description = "Start the agent's own desktop. Nothing appears on the user's screen. Takes 10-60 s the first time.")]
-    async fn session_start(&self, peer: Peer<RoleServer>, Parameters(a): Parameters<SessionStartArgs>) -> CallToolResult {
-        // Which agent is driving (`clientInfo.name`), for doppel watch's colour and name tag.
-        let agent = peer.peer_info().map(|i| i.client_info.name.clone()).unwrap_or_default();
+    async fn session_start(
+        &self,
+        peer: Peer<RoleServer>,
+        meta: RequestMetaObject,
+        Parameters(a): Parameters<SessionStartArgs>,
+    ) -> CallToolResult {
+        // Which agent is driving, for doppel watch's colour and name tag: since MCP 2026-07-28 (no initialize) the
+        // client names itself in each request's _meta; older clients did it once, in initialize.
+        let agent = meta
+            .client_info()
+            .map(|i| i.name)
+            .or_else(|| peer.peer_info().map(|i| i.client_info.name.clone()))
+            .unwrap_or_default();
         let tell = |dir: &std::path::Path| {
             let _ = std::fs::write(dir.join(doppel_proto::AGENT_NAME), &agent);
         };

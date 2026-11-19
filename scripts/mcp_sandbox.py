@@ -6,7 +6,8 @@ Run after `cargo build --release`: python scripts/mcp_sandbox.py"""
 import base64, io, json, os, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOPPEL = os.path.join(ROOT, "target", "release", "doppel.exe")
+# DOPPEL_EXE: test another build, e.g. the doppel.exe from an unpacked release zip.
+DOPPEL = os.environ.get("DOPPEL_EXE") or os.path.join(ROOT, "target", "release", "doppel.exe")
 OUT = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk-test"); os.makedirs(OUT, exist_ok=True)
 PROCS = ("windowssandbox.exe", "windowssandboxserver.exe", "windowssandboxremotesession.exe", "windowssandboxclient.exe")
 
