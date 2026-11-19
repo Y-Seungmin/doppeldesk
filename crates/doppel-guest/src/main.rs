@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod changes;
 mod clipboard;
 mod hidden_input;
 mod input;
@@ -127,6 +128,16 @@ fn main() {
 
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
+    // For the agent's input: what it changed (windows opened, closed, renamed, the front one), so it need not look
+    // again. A click, key or launch may take a moment to show its window; look a little longer for those.
+    let wait = match &action {
+        Action::Launch { .. } => Some(Duration::from_millis(1000)),
+        Action::Click { .. } | Action::ClickRef { .. } | Action::Key { .. } => Some(Duration::from_millis(80)),
+        Action::TypeText { .. } | Action::Scroll { .. } | Action::Drag { .. } | Action::SetValue { .. } => Some(Duration::ZERO),
+        _ => None,
+    }
+    .filter(|_| seq != 0); // not for input from the person at the viewer
+    let before = wait.map(|_| changes::snap());
     match &action {
         Action::Click { x, y, button, double } => {
             let kind = match (button, double) {
@@ -195,15 +206,30 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::ListWindows => windows_list::list().map(|w| {
             res.data.insert("windows".into(), w.into());
         }),
+        Action::WaitIdle { quiet_ms, timeout_ms } => {
+            changes::wait_idle(Duration::from_millis(quiet_ms as u64), Duration::from_millis(timeout_ms as u64), hidden).map(|ms| {
+                res.data.insert("waited_ms".into(), ms.into());
+            })
+        }
         Action::UiTree { window, depth, find } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref()).map(|t| {
             res.data.insert("tree".into(), t.text.into());
             res.data.insert("nodes".into(), t.nodes.into());
             res.data.insert("truncated".into(), t.truncated.into());
         }),
     };
-    if let Err(e) = outcome {
-        res.ok = false;
-        res.error = Some(e);
+    match outcome {
+        Err(e) => {
+            res.ok = false;
+            res.error = Some(e);
+        }
+        Ok(()) => {
+            if let (Some(b), Some(w)) = (&before, wait) {
+                let c = changes::after(b, w);
+                if !c.is_empty() {
+                    res.data.insert("changes".into(), c.into());
+                }
+            }
+        }
     }
     res
 }

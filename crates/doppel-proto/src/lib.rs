@@ -226,6 +226,8 @@ pub enum Action {
         #[serde(default)]
         append: bool,
     },
+    /// Wait until the screen has not changed for `quiet_ms` (a blinking caret aside), at most `timeout_ms`.
+    WaitIdle { quiet_ms: u32, timeout_ms: u32 },
     /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6;
     /// `find`: only the controls whose name or id contains this, searched through the whole window.
     UiTree {

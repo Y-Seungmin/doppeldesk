@@ -34,9 +34,12 @@ Tell the user which backend you got (the `session_start` reply says), because it
    gone; run `ui_tree` again then. Otherwise `click` at `x`, `y` (`button`, `double`), `type_text` (any language; a
    newline presses Enter; use it when keystrokes matter, such as autocomplete), `key` (one chord such as
    `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
-4. **Check that it worked** before the next step: the title in `list_windows`, a control's `value=` in `ui_tree`,
-   or a `screenshot`. Apps take a moment to react: rather than looking again and again, `wait_for` a window
-   `title` (or `title_gone`, or a `control`, which also answers with its rectangle) with a `timeout_ms`.
+4. **Check that it worked** before the next step. Action results already end with what changed (`→ opened "Save
+   As"`, `"Untitled" is now "notes.txt"`, `closed "..."`, `front: "..."`), so often there is nothing more to look
+   at. Otherwise: the title in `list_windows`, a control's `value=` in `ui_tree`, or a `screenshot`. Apps take a
+   moment to react: rather than looking again and again, `wait_for` a window `title` (or `title_gone`, or a
+   `control`, which also answers with its rectangle), or `idle: true` when you know no name to wait for (it returns
+   once the screen has stopped changing), with a `timeout_ms`.
 
 **Fewer round trips.** Each tool call costs you a turn, and turns, not the desktop, make a task slow. When you can
 predict the next few steps, send them as one `batch`: `steps: [{"tool": "key", "keys": "ctrl+l"}, {"tool":

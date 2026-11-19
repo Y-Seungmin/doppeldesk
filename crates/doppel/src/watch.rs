@@ -3,6 +3,9 @@
 //! line at the bottom saying what it just did. It only watches; it finds sessions and beats in `view.json` the same
 //! way `doppel view` does, asking for JPEG frames sized to the window.
 //!
+//! Ctrl+] takes control, as in `doppel view`: clicks, drags, the wheel and keys in the window go to the agent desktop
+//! (for a sign-in or a robot check the agent leaves to the person), until Ctrl+] again.
+//!
 //! The pointer is drawn in the driving agent's colour with its name beside it (from `agent.txt`, the MCP client's
 //! name): two fading afterimages follow it while it moves, and corner brackets close in on what it is about to click.
 
@@ -34,7 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::mailbox::write_in_place;
-use crate::view::{Source, read_live, refresh};
+use crate::view::{Source, read_live, refresh, send_control};
+use doppel_proto::{Action, Button};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 
 const BAR: i32 = 34; // status line height, in window pixels
 const GLIDE: Duration = Duration::from_millis(280);
@@ -106,8 +116,26 @@ struct State {
     /// The driving agent's name and colour, and the session folder it was read from.
     agent: (String, (u8, u8, u8)),
     agent_dir: Option<PathBuf>,
+    ctl: Ctl,
     wic: IWICImagingFactory,
 }
+
+/// The person's control of the agent desktop from this window (Ctrl+]).
+#[derive(Default)]
+struct Ctl {
+    on: bool,
+    /// Input not sent yet, and the folder and session it was given to: it never goes anywhere else.
+    pending: Vec<Action>,
+    pending_for: Option<(PathBuf, u64)>,
+    outstanding: Option<(u64, Instant)>,
+    seq: u64,
+    problem: Option<String>,
+    /// A button held down: which, where on the agent desktop, where in the window (to tell a click from a drag).
+    press: Option<Press>,
+}
+
+/// Button, agent desktop point, window point, double click.
+type Press = (Button, (i32, i32), (i32, i32), bool);
 
 thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
@@ -139,6 +167,7 @@ pub fn run() -> Result<(), String> {
                 lock: None,
                 agent: agent_style(""),
                 agent_dir: None,
+                ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), ..Default::default() },
                 wic,
             })
         });
@@ -146,7 +175,7 @@ pub fn run() -> Result<(), String> {
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = w!("DoppeldeskWatch");
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -198,6 +227,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+                let used = STATE.with_borrow_mut(|s| s.as_mut().is_some_and(|s| input(s, hwnd, msg, wp, lp)));
+                if used {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
@@ -284,6 +323,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.shown = Some((name, dir, l));
         changed = true;
     }
+    changed |= control_tick(s);
     let dir = s.shown.as_ref().map(|(_, d, _)| d.clone());
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(AGENT_NAME)).ok()).unwrap_or_default();
@@ -296,6 +336,138 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let ringing = s.ring.is_some_and(|(_, t)| now < t + RING + Duration::from_millis(40));
     let locked = s.lock.is_some_and(|(_, _, t)| now < t + LOCK_HOLD + LOCK_FADE + Duration::from_millis(40));
     changed || gliding || ringing || locked || s.action.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() % 1000 < 40)
+}
+
+/// Window pixels -> agent desktop pixels, on the picture only.
+fn to_agent(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
+    let pr = picture_rect(client(hwnd), f);
+    if x < pr.left || x >= pr.right || y < pr.top || y >= pr.bottom {
+        return None;
+    }
+    let ax = (x - pr.left) as f64 * live.screen_width as f64 / (pr.right - pr.left).max(1) as f64;
+    let ay = (y - pr.top) as f64 * live.screen_height as f64 / (pr.bottom - pr.top).max(1) as f64;
+    Some((ax as i32, ay as i32))
+}
+
+fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
+
+/// Keyboard and mouse messages: Ctrl+] toggles control; in control, everything becomes input for the agent desktop.
+/// True when the message was used (not passed on, so alt+f4 closes the agent's window, not this one).
+fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 == 0xDD && ctrl {
+        // Ctrl+]: control only a session on screen that names itself (older helpers do not check where input goes).
+        if s.ctl.on {
+            s.ctl.on = false;
+            s.ctl.pending.clear();
+            s.ctl.press = None;
+            s.ctl.problem = None;
+        } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
+            s.ctl.on = true;
+            s.ctl.problem = None;
+            s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+        } else {
+            s.ctl.problem = Some("조작할 에이전트 화면이 아직 없음".into());
+        }
+        return true;
+    }
+    if !s.ctl.on {
+        return false;
+    }
+    let point = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+    let ctl = |s: &mut State, a: Action| {
+        // Typed characters in a row become one type_text.
+        if let (Action::TypeText { text }, Some(Action::TypeText { text: last })) = (&a, s.ctl.pending.last_mut()) {
+            last.push_str(text);
+        } else {
+            s.ctl.pending.push(a);
+        }
+    };
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if let Some(c) = crate::watch_input::chord(wp.0 as u16, ctrl, shift, alt) {
+                ctl(s, Action::Key { keys: c });
+                return true;
+            }
+            msg == WM_SYSKEYDOWN // let a plain key go on to become WM_CHAR
+        }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
+                ctl(s, Action::TypeText { text: c.to_string() });
+            }
+            true
+        }
+        WM_SYSCHAR => true,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = point();
+            if let Some(at) = to_agent(s, hwnd, x, y) {
+                let button = match msg {
+                    WM_RBUTTONDOWN => Button::Right,
+                    WM_MBUTTONDOWN => Button::Middle,
+                    _ => Button::Left,
+                };
+                s.ctl.press = Some((button, at, (x, y), msg == WM_LBUTTONDBLCLK));
+                unsafe { SetCapture(hwnd) };
+            }
+            true
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let _ = unsafe { ReleaseCapture() };
+            let (x, y) = point();
+            if let Some((button, at, (x0, y0), double)) = s.ctl.press.take() {
+                // A click is sent on release; a press that moved more than a few pixels is a drag.
+                let action = match to_agent(s, hwnd, x, y) {
+                    Some(to) if (x - x0).abs() + (y - y0).abs() > 4 => {
+                        Action::Drag { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, button }
+                    }
+                    _ => Action::Click { x: at.0, y: at.1, button, double },
+                };
+                ctl(s, action);
+            }
+            true
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT { x: point().0, y: point().1 };
+            let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+            let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y) {
+                ctl(s, Action::Scroll { x, y, dy: -(delta / 120).clamp(-10, 10) });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Send what the person did; end control when its session went away or restarted, or when an input failed.
+fn control_tick(s: &mut State) -> bool {
+    let before = (s.ctl.on, s.ctl.problem.clone());
+    let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+    if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
+        s.ctl.on = false;
+        s.ctl.problem = Some("조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴".into());
+    }
+    if !s.ctl.on {
+        s.ctl.pending.clear();
+    }
+    if s.ctl.on && s.ctl.pending_for != here {
+        s.ctl.pending_for = here.clone();
+    }
+    if let Some((dir, session)) = s.ctl.pending_for.clone()
+        && (s.ctl.on || s.ctl.outstanding.is_some())
+    {
+        send_control(&dir, session, &mut s.ctl.pending, &mut s.ctl.outstanding, &mut s.ctl.seq, &mut s.ctl.problem);
+    }
+    if s.ctl.on && s.ctl.problem.is_some() {
+        // An input failed or got no answer: what came after it would land somewhere unexpected.
+        s.ctl.on = false;
+        s.ctl.pending.clear();
+        s.ctl.press = None;
+    }
+    before != (s.ctl.on, s.ctl.problem.clone())
 }
 
 fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
@@ -363,6 +535,16 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
             let map = |p: (f64, f64)| (near(pr.left as f64 + p.0 * sx), near(pr.top as f64 + p.1 * sy));
             let colour = s.agent.1;
+            if s.ctl.on {
+                // A frame round the picture: what you click and type now goes to the agent desktop.
+                let pen = CreatePen(PS_SOLID, 4, rgb(colour));
+                let op = SelectObject(dc, pen.into());
+                let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                let _ = windows::Win32::Graphics::Gdi::Rectangle(dc, pr.left - 3, pr.top - 3, pr.right + 3, pr.bottom + 3);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                let _ = DeleteObject(pen.into());
+            }
             if let Some((rect, at, t)) = s.lock {
                 let target = match rect {
                     Some([l, tp, r, b]) => {
@@ -432,8 +614,13 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         }
         let line = match (&s.shown, &s.action) {
             (None, _) => "연결된 에이전트 화면 없음".to_string(),
-            (Some((name, ..)), None) => format!("{} · 아직 한 일 없음", place(name)),
-            (Some((name, ..)), Some((a, t))) => format!("{} · {} · {}", place(name), describe(a), ago(t.elapsed())),
+            _ if s.ctl.on => "조작 중: 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 보기로 돌아가기".to_string(),
+            (Some((name, ..)), None) => format!("{} · 아직 한 일 없음 · Ctrl+]: 조작", place(name)),
+            (Some((name, ..)), Some((a, t))) => format!("{} · {} · {} · Ctrl+]: 조작", place(name), describe(a), ago(t.elapsed())),
+        };
+        let line = match &s.ctl.problem {
+            Some(p) => format!("{line} · ({p})"),
+            None => line,
         };
         text(dc, &mut bar, &line, COLORREF(0x00f0_f0f0), false);
 

@@ -348,7 +348,7 @@ pub fn run() -> Result<(), String> {
 }
 
 /// One batch in flight: send the next only after the guest answered the last (it would overwrite it otherwise).
-fn send_control(
+pub(crate) fn send_control(
     dir: &std::path::Path,
     session: u64,
     pending: &mut Vec<Action>,

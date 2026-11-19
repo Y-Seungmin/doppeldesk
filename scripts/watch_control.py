@@ -1,0 +1,119 @@
+"""Control from the doppel watch window, end to end without touching the real keyboard or mouse: the test posts the
+window messages a person's input would produce (with ctrl held in that window's thread keyboard state only), then
+reads the test form back through MCP. Hidden desktop; a doppel watch window appears on your screen for ~20 s.
+Run after `cargo build --release`: python scripts/watch_control.py"""
+import ctypes, json, os, subprocess, sys, time
+from ctypes import wintypes as w
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_sandbox import DOPPEL, Client  # noqa: E402
+from mcp_tools import FORM, form, wait  # noqa: E402
+
+u = ctypes.windll.user32
+k32 = ctypes.windll.kernel32
+ctypes.windll.shcore.SetProcessDpiAwareness(2)
+WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x100, 0x101, 0x102, 0x201, 0x202
+BAR = 34
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print("%-4s %s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+
+
+def find_watch(pid):
+    out = []
+    def cb(h, _):
+        p = w.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == pid and u.IsWindowVisible(h):
+            out.append(h)
+        return True
+    u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
+    return out[0] if out else None
+
+
+def with_ctrl(h, fn):
+    """Run fn with ctrl down in the watch window thread's keyboard state only (no real input)."""
+    tid = u.GetWindowThreadProcessId(h, None)
+    me = k32.GetCurrentThreadId()
+    u.AttachThreadInput(me, tid, True)
+    try:
+        state = (ctypes.c_ubyte * 256)(); u.GetKeyboardState(state)
+        saved = bytes(state)
+        state[0x11] |= 0x80; state[0xA2] |= 0x80
+        u.SetKeyboardState(state)
+        fn()
+        time.sleep(0.3)  # let the window read the state while handling the messages
+        u.SetKeyboardState((ctypes.c_ubyte * 256)(*saved))
+    finally:
+        u.AttachThreadInput(me, tid, False)
+
+
+def key(h, vk):
+    u.PostMessageW(h, WM_KEYDOWN, vk, 1); u.PostMessageW(h, WM_KEYUP, vk, 0xC0000001)
+
+
+def window_point(h, mb, ax, ay):
+    """Agent desktop pixel -> watch window client pixel, as the window lays out the picture."""
+    live = json.load(open(os.path.join(mb, "live.json")))
+    r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
+    aw, ah = r.right, r.bottom - BAR
+    k = min(aw / live["width"], ah / live["height"])
+    pw, ph = int(live["width"] * k), int(live["height"] * k)
+    x0, y0 = (aw - pw) // 2, (ah - ph) // 2
+    return x0 + int(ax * pw / live["screen_width"]), y0 + int(ay * ph / live["screen_height"])
+
+
+def lparam(x, y):
+    return (y << 16) | (x & 0xFFFF)
+
+
+c = Client("watch-control")
+watch = None
+try:
+    c.call("session_start", backend="hidden")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
+    fw = wait(lambda: form(c), 30)[0]
+    mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
+    watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    h = wait(lambda: find_watch(watch.pid), 10)
+    wait(lambda: os.path.exists(os.path.join(mb, "live.json")) and json.load(open(os.path.join(mb, "live.json"))).get("jpeg") or None, 10)
+    time.sleep(1)
+
+    # Without control, a click on the picture does nothing on the agent desktop.
+    tree = c.call("ui_tree", window="doppel")[0]["content"][0]["text"]
+    import re
+    bx, by, bw, bh = map(int, re.search(r'Button "Done".*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree).groups())
+    px, py = window_point(h, mb, bx + bw // 2, by + bh // 2)
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(px, py)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(px, py))
+    time.sleep(1)
+    check("watching only: a click does not reach the agent desktop", form(c) and "doppel typing test" in form(c)[0]["title"])
+
+    with_ctrl(h, lambda: key(h, 0xDD))  # ctrl+]
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(px, py)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(px, py))
+    clicked = wait(lambda: any("done clicked" in x["title"] for x in json.loads(c.call("list_windows")[0]["content"][0]["text"])) or None, 5)
+    check("ctrl+] then a click on the picture clicks the agent's button", clicked)
+
+    ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(ex, ey)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(ex, ey))
+    time.sleep(0.5)
+    for ch in "watch 한글":
+        u.PostMessageW(h, WM_CHAR, ord(ch), 1)
+    time.sleep(0.5)
+    with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
+    saved = wait(lambda: any(x["title"] == "saved" for x in json.loads(c.call("list_windows")[0]["content"][0]["text"])) or None, 5)
+    typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
+    check("typed characters and ctrl+s go to the agent desktop", saved and "watch 한글" in typed, typed.splitlines()[1][:80] if typed else "")
+
+    with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
+    u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
+    time.sleep(0.8)
+    after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
+    check("ctrl+] again: back to watching, keys stay here", "watch 한글Z" not in after)
+finally:
+    if watch:
+        watch.terminate(); watch.wait(5)
+    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
+print("watch control", "ok" if results and all(results) else "FAILED")
+sys.exit(0 if results and all(results) else 1)

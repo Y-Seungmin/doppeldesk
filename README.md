@@ -19,11 +19,13 @@ doppel watch
 
 opens a window that shows the agent's desktop like a remote desktop: the picture in full colour (up to about 10
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
-bottom saying what it just did ("clicked "Save"", "typed ..."). It only watches. The pointer and the agent's name tag
-take the agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by
-name); corner brackets close in on what it is about to click.
+bottom saying what it just did ("clicked "Save"", "typed ..."). The pointer and the agent's name tag take the
+agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
+corner brackets close in on what it is about to click. **Ctrl+]** takes control: your clicks, drags, the wheel and
+your keys in the window go to the agent desktop (a frame round the picture shows it), until Ctrl+] again. Use it for
+what the agent leaves to you, such as a sign-in or a "are you a robot" check.
 
-To watch inside a terminal instead, and to take over with the keyboard and mouse:
+To watch inside a terminal instead (with the same Ctrl+] control):
 
 ```
 doppel view

@@ -11,6 +11,7 @@ mod tools;
 mod view;
 mod view_input;
 mod watch;
+mod watch_input;
 
 use rmcp::{ServiceExt, transport::stdio};
 

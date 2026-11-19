@@ -41,7 +41,10 @@ impl Mailbox {
         }
         self.collect_late();
         // Only actions that change something are worth a late note; a look that came too late is just dropped.
-        let looks = matches!(action, Action::Ping | Action::Screenshot { .. } | Action::ListWindows | Action::UiTree { .. } | Action::ClipboardGet);
+        let looks = matches!(
+            action,
+            Action::Ping | Action::Screenshot { .. } | Action::ListWindows | Action::UiTree { .. } | Action::ClipboardGet | Action::WaitIdle { .. }
+        );
         let what = serde_json::to_value(&action).ok().and_then(|v| v.get("action")?.as_str().map(str::to_string)).unwrap_or_default();
         self.seq += 1;
         let expires_ms = doppel_proto::now_ms() + deadline.saturating_duration_since(Instant::now()).as_millis() as u64;

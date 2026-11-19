@@ -129,11 +129,11 @@ impl Doppel {
         match (a.target, a.x, a.y) {
             (Some(target), None, None) => {
                 let (r, _) = self.ask(Action::ClickRef { target: target.clone(), button, double: a.double }, Duration::from_secs(10)).await?;
-                Ok(format!("{target}: {}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("clicked")))
+                Ok(format!("{target}: {}{}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("clicked"), changes(&r)))
             }
             (None, Some(x), Some(y)) => {
-                self.ask(Action::Click { x, y, button, double: a.double }, Duration::from_secs(10)).await?;
-                Ok(format!("clicked {x},{y}"))
+                let (r, _) = self.ask(Action::Click { x, y, button, double: a.double }, Duration::from_secs(10)).await?;
+                Ok(format!("clicked {x},{y}{}", changes(&r)))
             }
             _ => Err("click takes either ref (from ui_tree) or both x and y".into()),
         }
@@ -141,17 +141,19 @@ impl Doppel {
 
     async fn do_set_value(&self, a: SetValueArgs) -> Result<String, String> {
         let (r, _) = self.ask(Action::SetValue { target: a.target.clone(), value: a.value }, Duration::from_secs(10)).await?;
-        Ok(format!("{}: {}", a.target, r.data.get("how").and_then(|h| h.as_str()).unwrap_or("value set")))
+        Ok(format!("{}: {}{}", a.target, r.data.get("how").and_then(|h| h.as_str()).unwrap_or("value set"), changes(&r)))
     }
 
     async fn do_type_text(&self, a: TypeTextArgs) -> Result<String, String> {
         // The inbox holds 4096 bytes; 500 chars stay under it even when every char is escaped.
         let chars: Vec<char> = a.text.chars().collect();
         self.pinned(async {
+            let mut seen = String::new();
             for chunk in chars.chunks(500) {
-                self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
+                let (r, _) = self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
+                seen += &changes(&r);
             }
-            Ok(format!("typed {} chars", chars.len()))
+            Ok(format!("typed {} chars{seen}", chars.len()))
         })
         .await
     }
@@ -169,24 +171,24 @@ impl Doppel {
         doppel_proto::parse_chord(&a.keys)?;
         // Copy and paste keys reach the user's own clipboard on the hidden desktop: the same rule as the clipboard tools.
         let clipboard = doppel_proto::touches_clipboard(&a.keys);
-        self.ask_all(vec![Action::Key { keys: a.keys.clone() }], Instant::now() + Duration::from_secs(10), clipboard).await?;
-        Ok(format!("pressed {}", a.keys))
+        let r = self.ask_all(vec![Action::Key { keys: a.keys.clone() }], Instant::now() + Duration::from_secs(10), clipboard).await?;
+        Ok(format!("pressed {}{}", a.keys, changes(&r[0].0)))
     }
 
     async fn do_drag(&self, a: DragArgs) -> Result<String, String> {
         let action = Action::Drag { from_x: a.from_x, from_y: a.from_y, to_x: a.to_x, to_y: a.to_y, button: a.button.into() };
-        self.ask(action, Duration::from_secs(10)).await?;
-        Ok(format!("dragged {},{} -> {},{}", a.from_x, a.from_y, a.to_x, a.to_y))
+        let (r, _) = self.ask(action, Duration::from_secs(10)).await?;
+        Ok(format!("dragged {},{} -> {},{}{}", a.from_x, a.from_y, a.to_x, a.to_y, changes(&r)))
     }
 
     async fn do_scroll(&self, a: ScrollArgs) -> Result<String, String> {
-        self.ask(Action::Scroll { x: a.x, y: a.y, dy: a.dy }, Duration::from_secs(10)).await?;
-        Ok(format!("scrolled {} at {},{}", a.dy, a.x, a.y))
+        let (r, _) = self.ask(Action::Scroll { x: a.x, y: a.y, dy: a.dy }, Duration::from_secs(10)).await?;
+        Ok(format!("scrolled {} at {},{}{}", a.dy, a.x, a.y, changes(&r)))
     }
 
     async fn do_launch(&self, a: LaunchArgs) -> Result<String, String> {
         let (r, _) = self.ask(Action::Launch { command: a.command.clone(), args: a.args }, Duration::from_secs(30)).await?;
-        Ok(format!("launched {} (pid {})", a.command, r.data.get("pid").cloned().unwrap_or_default()))
+        Ok(format!("launched {} (pid {}){}", a.command, r.data.get("pid").cloned().unwrap_or_default(), changes(&r)))
     }
 
     async fn windows(&self) -> Result<serde_json::Value, String> {
@@ -200,13 +202,21 @@ impl Doppel {
 
     /// Poll every 250 ms until the condition holds. Polling here saves the agent a round trip per look.
     async fn do_wait_for(&self, a: WaitForArgs) -> Result<String, String> {
-        let wait = match (a.title, a.title_gone, a.control) {
-            (Some(t), None, None) => Wait::Title(t),
-            (None, Some(t), None) => Wait::TitleGone(t),
-            (None, None, Some(c)) => Wait::Control(c),
-            _ => return Err("wait_for takes exactly one of title, title_gone, control".into()),
-        };
         let limit = Duration::from_millis(a.timeout_ms.unwrap_or(10_000).clamp(100, 60_000));
+        let wait = match (a.title, a.title_gone, a.control, a.idle) {
+            (Some(t), None, None, None | Some(false)) => Wait::Title(t),
+            (None, Some(t), None, None | Some(false)) => Wait::TitleGone(t),
+            (None, None, Some(c), None | Some(false)) => Wait::Control(c),
+            (None, None, None, Some(true)) => {
+                // One request: the guest watches the screen itself, no round trip per look.
+                let quiet = a.quiet_ms.unwrap_or(500).clamp(100, 10_000);
+                let action = Action::WaitIdle { quiet_ms: quiet as u32, timeout_ms: limit.as_millis() as u32 };
+                let (r, _) = self.ask(action, limit + Duration::from_secs(2)).await?;
+                let ms = r.data.get("waited_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                return Ok(format!("the screen has been still for {quiet} ms (waited {:.1} s)", ms as f64 / 1000.0));
+            }
+            _ => return Err("wait_for takes exactly one of title, title_gone, control, idle".into()),
+        };
         // One deadline for every look and the pauses between them: no look starts after it, and none outlives it.
         let t0 = Instant::now();
         let deadline = t0 + limit;
@@ -455,6 +465,11 @@ pub struct WaitForArgs {
     pub control: Option<String>,
     /// With control: the window to search (title substring). Default: the foreground window.
     pub window: Option<String>,
+    /// Wait until the screen stops changing (a blinking caret aside): after a click or key whose effect you do not
+    /// know by name, a page load, an app starting.
+    pub idle: Option<bool>,
+    /// With idle: how long the screen must stay still, default 500 ms.
+    pub quiet_ms: Option<u64>,
     /// Give up after this long, default 10000, at most 60000.
     pub timeout_ms: Option<u64>,
 }
@@ -488,6 +503,14 @@ fn done(msg: impl Into<String>) -> CallToolResult {
 }
 
 /// The result text, then what became of earlier calls that timed out (see `Mailbox::collect_late`).
+/// What an action changed (windows opened, closed, renamed, the front one), as the guest reported it.
+fn changes(r: &doppel_proto::Response) -> String {
+    match r.data.get("changes").and_then(|c| c.as_array()) {
+        Some(c) if !c.is_empty() => format!("\n→ {}", c.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("; ")),
+        _ => String::new(),
+    }
+}
+
 fn with_notes(msg: String) -> String {
     let notes = crate::mailbox::take_notes();
     if notes.is_empty() { msg } else { format!("{msg}\n\nNote: {}.", notes.join("; ")) }
@@ -723,8 +746,8 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
 
     #[tool(
         description = "Wait on the agent desktop until a window title appears (title), goes away (title_gone), or a control \
-shows up in ui_tree find (control, which answers with its rectangle). Use it after launch, a click that opens a page or \
-dialog, or a key that saves, instead of looking again and again.",
+shows up in ui_tree find (control, which answers with its rectangle), or until the screen stops changing (idle: true). \
+Use it after launch, a click that opens a page or dialog, or a key that saves, instead of looking again and again.",
         annotations(read_only_hint = true)
     )]
     async fn wait_for(&self, Parameters(a): Parameters<WaitForArgs>) -> CallToolResult {
