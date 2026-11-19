@@ -14,6 +14,16 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 ## Watching the agent
 
 ```
+doppel watch
+```
+
+opens a window that shows the agent's desktop like a remote desktop: the picture in full colour (up to about 10
+frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
+bottom saying what it just did ("clicked "Save"", "typed ..."). It only watches.
+
+To watch inside a terminal instead, and to take over with the keyboard and mouse:
+
+```
 doppel view
 ```
 
@@ -32,7 +42,8 @@ browsers and Electron apps their own empty profile folder, which makes them a se
 
 | App | `launch` args |
 |---|---|
-| Edge, Chrome | `--user-data-dir=C:\Temp\dd-edge --no-first-run <url>` |
+| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (without `--inprivate` a fresh Edge profile signs itself in with your Windows Microsoft account and syncs your data into it) |
+| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
 | VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
 | Other Electron apps (Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (signed out: the new profile has none of your logins) |
 

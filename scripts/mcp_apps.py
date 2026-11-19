@@ -64,7 +64,8 @@ def leftovers():
 
 
 def edge(c):
-    args = ["--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
+    # InPrivate: a fresh Edge profile otherwise signs itself in with the user's Microsoft account and syncs into it.
+    args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
             "--disable-sync", "--window-position=80,60", "--window-size=1300,950", "--new-window", PAGE]
     r, _ = c.call("launch", command=EDGE, args=args)
     if not check("edge: launch", not r.get("isError")):
@@ -183,6 +184,8 @@ def main():
             left = leftovers()
             check("%s: no process left after session_stop" % name, not left, str(left))
     failed = [n for n, ok, _ in results if not ok]
+    # The throwaway profiles can hold data the browser synced from the user's account; do not leave them behind.
+    shutil.rmtree(WORK, ignore_errors=True)
     print("\n%d/%d checks passed" % (len(results) - len(failed), len(results)))
     sys.exit(1 if failed else 0)
 

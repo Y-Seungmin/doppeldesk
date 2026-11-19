@@ -22,6 +22,8 @@ pub const VIEW_NAME: &str = "view.json";
 pub const VIEW_LEN: usize = 256;
 pub const LIVE_NAME: &str = "live.six";
 pub const LIVE_META_NAME: &str = "live.json";
+/// The frame for a window viewer (`doppel watch`): full colour instead of Sixel.
+pub const LIVE_JPEG_NAME: &str = "live.jpg";
 pub const CTL_NAME: &str = "ctl.json";
 pub const CTL_ACK_NAME: &str = "ctl-ack.json";
 
@@ -62,10 +64,29 @@ pub struct View {
     pub beat: u64,
     pub width: u32,
     pub height: u32,
+    /// JPEG frames in `live.jpg` (a window viewer) instead of Sixel in `live.six` (the terminal viewer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jpeg: bool,
 }
 
-/// What the guest writes into `live.json` after each new `live.six`.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+/// The last thing done on the agent desktop, so a viewer can show it: a pointer moving to (x, y), a line of text.
+/// `n` goes up with every action. Coordinates are agent desktop pixels; actions without a point leave them out.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LastAction {
+    pub n: u64,
+    /// click, right_click, double_click, type, key, scroll, drag, launch, set_value
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// What was typed, the key chord, the program, or the control's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+/// What the guest writes into `live.json` after each new frame, and when the last action changes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Live {
     pub frame: u64,
     pub width: u32,
@@ -75,6 +96,10 @@ pub struct Live {
     pub screen_width: u32,
     #[serde(default)]
     pub screen_height: u32,
+    #[serde(default)]
+    pub jpeg: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<LastAction>,
 }
 
 pub fn encode_view(v: &View) -> Vec<u8> {
@@ -351,7 +376,7 @@ mod tests {
 
     #[test]
     fn view_round_trip_and_idle() {
-        let v = View { beat: 3, width: 960, height: 600 };
+        let v = View { beat: 3, width: 960, height: 600, jpeg: true };
         let raw = encode_view(&v);
         assert_eq!(raw.len(), VIEW_LEN);
         assert_eq!(decode_view(&raw), Some(v));

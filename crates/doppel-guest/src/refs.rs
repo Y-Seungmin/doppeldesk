@@ -101,6 +101,7 @@ fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
 /// action); anything else, or a control with none of those, gets a pointer click at the middle of its rectangle.
 pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<String, String> {
     let el = get(r)?;
+    note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
     unsafe {
         if button == Button::Left && !double {
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
@@ -146,6 +147,7 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
 /// Put a value straight into a control (Value pattern): no keys, no focus, no clipboard.
 pub fn set_value(r: &str, value: &str) -> Result<String, String> {
     let el = get(r)?;
+    note(&el, "set_value", value);
     unsafe {
         let p = el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -161,6 +163,16 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         } else {
             "value set (the control had not reported it yet; ui_tree shows it once the app updates)".into()
         })
+    }
+}
+
+/// Tell the viewers where the control is and what it is called ("Save" clicked, "Search" set to ...).
+fn note(el: &IUIAutomationElement, kind: &str, value: &str) {
+    unsafe {
+        let at = el.CurrentBoundingRectangle().ok().filter(|r| r.right > r.left).map(|r| ((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+        let text = if value.is_empty() { name } else { format!("{name}\u{1f}{value}") };
+        crate::live::note(kind, at, &text);
     }
 }
 

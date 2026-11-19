@@ -68,10 +68,13 @@ read it from a `screenshot`.
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
 would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
 
-- Edge / Chrome: `args: ["--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", "<url>"]`
+- Edge: `args: ["--inprivate", "--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", "<url>"]`. Keep
+  `--inprivate`: a fresh Edge profile otherwise signs itself in with the user's Windows Microsoft account and starts
+  syncing their favourites, history and passwords into it (seen on 2026-11-19).
+- Chrome: `args: ["--user-data-dir=C:\\Temp\\dd-chrome", "--no-first-run", "<url>"]`
 - VS Code / Cursor: `args: ["--user-data-dir=C:\\Temp\\dd-code", "--extensions-dir=C:\\Temp\\dd-code-ext", "<file>"]`
 
-A fresh profile is signed out of everything. Explorer and Office cannot be separated this way; on the hidden
+A fresh profile (or InPrivate window) is signed out of everything. Explorer and Office cannot be separated this way; on the hidden
 desktop, do not open them, and ask for the Sandbox backend if the task needs them.
 
 ## Hidden-desktop limits

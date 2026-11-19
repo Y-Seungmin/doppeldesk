@@ -77,6 +77,22 @@ fn main() {
 
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
+    match &action {
+        Action::Click { x, y, button, double } => {
+            let kind = match (button, double) {
+                (doppel_proto::Button::Right, _) => "right_click",
+                (_, true) => "double_click",
+                _ => "click",
+            };
+            live::note(kind, Some((*x, *y)), "");
+        }
+        Action::TypeText { text } => live::note("type", None, text),
+        Action::Key { keys } => live::note("key", None, keys),
+        Action::Scroll { x, y, dy } => live::note("scroll", Some((*x, *y)), if *dy > 0 { "down" } else { "up" }),
+        Action::Drag { to_x, to_y, .. } => live::note("drag", Some((*to_x, *to_y)), ""),
+        Action::Launch { command, .. } => live::note("launch", None, command),
+        _ => {} // ClickRef and SetValue note themselves, with the control's place and name
+    }
     let outcome: Result<(), String> = match action {
         Action::Ping => Ok(()),
         Action::Screenshot { scale, quality } => {

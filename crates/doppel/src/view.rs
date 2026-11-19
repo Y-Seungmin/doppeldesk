@@ -133,11 +133,11 @@ fn parse_cell_reply(s: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-struct Source {
-    name: String,
-    dir: PathBuf,
-    frame: u64,
-    seen: Option<Instant>,
+pub(crate) struct Source {
+    pub(crate) name: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) frame: u64,
+    pub(crate) seen: Option<Instant>,
 }
 
 /// The Sandbox mailbox and one per hidden-desktop server (`hidden/<pid>/mailbox`), wherever a session made one.
@@ -156,7 +156,7 @@ fn session_dirs(local: &std::path::Path) -> Vec<(String, PathBuf)> {
 
 /// Add sessions that appeared and drop those that went away. A new source starts at its current frame, so a
 /// frame a stopped session left behind is never shown.
-fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
+pub(crate) fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
     let found = session_dirs(local);
     sources.retain(|s| found.iter().any(|(_, d)| *d == s.dir));
     for (name, dir) in found {
@@ -227,7 +227,7 @@ pub fn run() -> Result<(), String> {
             last_beat = Instant::now();
             beat += 1;
             refresh(&mut sources, &local);
-            let v = View { beat, width: cols * cell.0, height: (rows - 1) * cell.1 };
+            let v = View { beat, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
             for s in &sources {
                 let _ = write_in_place(&s.dir.join(VIEW_NAME), &encode_view(&v)); // only where a session made one
             }
@@ -314,7 +314,7 @@ fn send_control(dir: &std::path::Path, pending: &mut Vec<Action>, outstanding: &
     }
 }
 
-fn read_live(dir: &std::path::Path) -> Option<Live> {
+pub(crate) fn read_live(dir: &std::path::Path) -> Option<Live> {
     serde_json::from_str(&std::fs::read_to_string(dir.join(LIVE_META_NAME)).ok()?).ok()
 }
 

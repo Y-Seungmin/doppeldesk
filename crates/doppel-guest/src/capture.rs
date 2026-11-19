@@ -147,12 +147,18 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool) -> wi
     let t0 = Instant::now();
     let (w, h, buf) = grab_screen(hidden)?;
     let t_capture_ms = t0.elapsed().as_millis();
+    let (ow, oh) = if scale < 1.0 { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) } else { (w, h) };
+    let bytes = encode_jpeg(path, w, h, &buf, (ow, oh), quality)?;
+    Ok(Shot { width: ow, height: oh, bytes, t_capture_ms, t_encode_ms: t0.elapsed().as_millis() - t_capture_ms })
+}
+
+/// A top-down BGRA picture as a JPEG file of `out` size (scaled down with Fant if smaller). Returns its size in bytes.
+pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), quality: u8) -> windows::core::Result<u64> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let mut source: IWICBitmapSource = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, &buf)?.cast()?;
-        let (mut ow, mut oh) = (w, h);
-        if scale < 1.0 {
-            (ow, oh) = (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1));
+        let mut source: IWICBitmapSource = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, buf)?.cast()?;
+        let (ow, oh) = out;
+        if (ow, oh) != (w, h) {
             let scaler = wic.CreateBitmapScaler()?;
             scaler.Initialize(&source, ow, oh, WICBitmapInterpolationModeFant)?;
             source = scaler.cast()?;
@@ -177,7 +183,6 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool) -> wi
         frame.Commit()?;
         encoder.Commit()?;
         drop(stream);
-        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        Ok(Shot { width: ow, height: oh, bytes, t_capture_ms, t_encode_ms: t0.elapsed().as_millis() - t_capture_ms })
+        Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
     }
 }
