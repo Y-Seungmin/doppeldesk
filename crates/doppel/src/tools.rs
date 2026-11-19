@@ -480,11 +480,17 @@ pub struct BatchArgs {
 }
 
 fn fail(msg: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(msg)])
+    CallToolResult::error(vec![ContentBlock::text(with_notes(msg.into()))])
 }
 
 fn done(msg: impl Into<String>) -> CallToolResult {
-    CallToolResult::success(vec![ContentBlock::text(msg)])
+    CallToolResult::success(vec![ContentBlock::text(with_notes(msg.into()))])
+}
+
+/// The result text, then what became of earlier calls that timed out (see `Mailbox::collect_late`).
+fn with_notes(msg: String) -> String {
+    let notes = crate::mailbox::take_notes();
+    if notes.is_empty() { msg } else { format!("{msg}\n\nNote: {}.", notes.join("; ")) }
 }
 
 #[tool_router]
@@ -551,13 +557,13 @@ impl Doppel {
         }
     }
 
-    #[tool(description = "Capture the agent desktop as JPEG.")]
+    #[tool(description = "Capture the agent desktop as JPEG.", annotations(read_only_hint = true))]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
         match self.ask(Action::Screenshot { scale: a.scale, quality: a.quality }, Duration::from_secs(30)).await {
             Ok((r, jpeg)) => {
                 let (w, h) = (&r.data["width"], &r.data["height"]);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-                CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(format!("{w}x{h}"))])
+                CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(with_notes(format!("{w}x{h}")))])
             }
             Err(e) => fail(e),
         }
@@ -622,7 +628,8 @@ this works for drags inside a window (sliders, canvases, text selection, resizin
 
     #[tool(
         description = "Read the text on the agent desktop's clipboard (for example after the agent copied something there). \
-Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own."
+Off on the hidden desktop unless the user allowed it, because that clipboard is the user's own.",
+        annotations(read_only_hint = true)
     )]
     async fn clipboard_get(&self) -> CallToolResult {
         match self.ask_all(vec![Action::ClipboardGet], Instant::now() + Duration::from_secs(10), true).await.map(|mut v| v.remove(0)) {
@@ -670,7 +677,10 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
         }
     }
 
-    #[tool(description = "List top-level windows on the agent desktop, front to back (title, process, pid, rectangle, minimized, foreground) as JSON.")]
+    #[tool(
+        description = "List top-level windows on the agent desktop, front to back (title, process, pid, rectangle, minimized, foreground) as JSON.",
+        annotations(read_only_hint = true)
+    )]
     async fn list_windows(&self) -> CallToolResult {
         match self.windows().await {
             Ok(w) => done(w.to_string()),
@@ -679,7 +689,8 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     }
 
     #[tool(
-        description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot."
+        description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot.",
+        annotations(read_only_hint = true)
     )]
     async fn ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> CallToolResult {
         let find = a.find.clone();
@@ -703,7 +714,8 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     #[tool(
         description = "Wait on the agent desktop until a window title appears (title), goes away (title_gone), or a control \
 shows up in ui_tree find (control, which answers with its rectangle). Use it after launch, a click that opens a page or \
-dialog, or a key that saves, instead of looking again and again."
+dialog, or a key that saves, instead of looking again and again.",
+        annotations(read_only_hint = true)
     )]
     async fn wait_for(&self, Parameters(a): Parameters<WaitForArgs>) -> CallToolResult {
         match self.pinned(self.do_wait_for(a)).await {

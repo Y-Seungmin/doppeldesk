@@ -20,10 +20,13 @@ pub const READY_NAME: &str = "ready.json";
 pub const INBOX_LEN: usize = 4096;
 pub const VIEW_NAME: &str = "view.json";
 pub const VIEW_LEN: usize = 256;
-pub const LIVE_NAME: &str = "live.six";
+/// The picture of one frame, named by its number: `live.json` names the frame, so a viewer reads the picture that
+/// belongs to it, never one replaced in between. The guest keeps the last few.
+pub fn live_file(frame: u64, jpeg: bool) -> String {
+    format!("live-{frame:06}.{}", if jpeg { "jpg" } else { "six" })
+}
 pub const LIVE_META_NAME: &str = "live.json";
 /// The frame for a window viewer (`doppel watch`): full colour instead of Sixel.
-pub const LIVE_JPEG_NAME: &str = "live.jpg";
 /// The MCP client's name (`clientInfo.name`, e.g. "claude-code"), written by the server at session start, so a
 /// viewer can tell which agent is driving.
 pub const AGENT_NAME: &str = "agent.txt";
@@ -80,7 +83,7 @@ pub struct View {
     pub viewer: u64,
     pub width: u32,
     pub height: u32,
-    /// JPEG frames in `live.jpg` (a window viewer) instead of Sixel in `live.six` (the terminal viewer).
+    /// JPEG frames (a window viewer) instead of Sixel (the terminal viewer); see `live_file`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jpeg: bool,
 }
@@ -420,6 +423,12 @@ mod tests {
         for c in ["ctrl+s", "c", "v", "ctrl+a", "delete", "insert", "alt+f4", "ctrl+banana"] {
             assert!(!touches_clipboard(c), "{c}");
         }
+    }
+
+    #[test]
+    fn frame_pictures_are_named_by_frame() {
+        assert_eq!(live_file(12, true), "live-000012.jpg");
+        assert_eq!(live_file(12, false), "live-000012.six");
     }
 
     #[test]

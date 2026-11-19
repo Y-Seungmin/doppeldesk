@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use doppel_proto::{
-    Action, CTL_ACK_NAME, CTL_NAME, Control, ControlAck, LIVE_META_NAME, LIVE_NAME, Live, VIEW_NAME, View, encode_control,
+    Action, CTL_ACK_NAME, CTL_NAME, Control, ControlAck, LIVE_META_NAME, Live, VIEW_NAME, View, encode_control, live_file,
     encode_view,
 };
 use windows::Win32::Foundation::HANDLE;
@@ -297,7 +297,7 @@ pub fn run() -> Result<(), String> {
         }
         // The frame counts as seen only once its picture was read (it may be mid-replace; retry next round).
         if let Some((name, dir, l)) = fresh
-            && let Ok(six) = std::fs::read_to_string(dir.join(LIVE_NAME))
+            && let Ok(six) = std::fs::read_to_string(dir.join(live_file(l.frame, false)))
         {
             if let Some(s) = sources.iter_mut().find(|s| s.dir == dir) {
                 s.frame = l.key();

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{AGENT_NAME, LIVE_JPEG_NAME, LastAction, Live, VIEW_NAME, View, encode_view};
+use doppel_proto::{AGENT_NAME, LastAction, Live, VIEW_NAME, View, encode_view, live_file};
 use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
@@ -263,7 +263,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         }
         if l.jpeg && old.as_ref().is_none_or(|o| o.key() != l.key()) {
             // Count the frame as shown only once its picture was read: the file may be mid-replace; retry next tick.
-            let Some(f) = decode(&s.wic, &dir.join(LIVE_JPEG_NAME)) else { continue };
+            let Some(f) = decode(&s.wic, &dir.join(live_file(l.frame, true))) else { continue };
             s.frame = Some(f);
             s.sources[i].frame = l.key();
         }

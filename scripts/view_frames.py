@@ -46,8 +46,8 @@ first = live()
 check("frames once the viewer beats", first and first["frame"] >= 1, str(first))
 check("frame fits the asked 960x600 and keeps the aspect", first and first["width"] <= 960 and first["height"] <= 600
       and (first["width"] == 960 or first["height"] == 600), str(first))
-six = open(os.path.join(MB, "live.six"), encoding="ascii").read()
-check("live.six is a Sixel image of that size", six.startswith('\x1bP0;1;0q"1;1;%d;%d' % (first["width"], first["height"])) and six.endswith("\x1b\\"),
+six = open(os.path.join(MB, "live-%06d.six" % first["frame"]), encoding="ascii").read()
+check("the frame's picture (live-<frame>.six) is a Sixel image of that size", six.startswith('\x1bP0;1;0q"1;1;%d;%d' % (first["width"], first["height"])) and six.endswith("\x1b\\"),
       "%d KB" % (len(six) // 1024))
 for i in range(4, 8):
     beat(n + i); time.sleep(0.5)
@@ -61,7 +61,7 @@ for i in range(8, 10):
     beat(n + i); time.sleep(0.5)
 typed = live()
 check("typing makes a new frame", typed["frame"] > still["frame"], "%d -> %d" % (still["frame"], typed["frame"]))
-shutil.copy(os.path.join(MB, "live.six"), os.path.join(OUT, "view-frame.six"))
+shutil.copy(os.path.join(MB, "live-%06d.six" % typed["frame"]), os.path.join(OUT, "view-frame.six"))
 
 beat(n + 10, 480, 300); time.sleep(1.5)
 small = live()

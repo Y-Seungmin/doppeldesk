@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LIVE_JPEG_NAME, LIVE_META_NAME, LIVE_NAME, LastAction, Live, VIEW_NAME, decode_view};
+use doppel_proto::{LIVE_META_NAME, LastAction, Live, VIEW_NAME, decode_view, live_file};
 
 use crate::{capture, sixel};
 
@@ -19,6 +19,8 @@ const VIEWER_TIMEOUT: Duration = Duration::from_secs(3);
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 const JPEG_INTERVAL: Duration = Duration::from_millis(100);
 const JPEG_QUALITY: u8 = 82;
+/// Frame pictures kept on disk (`live_file`).
+const KEEP_FRAMES: u64 = 3;
 
 /// Written by the request thread, read by the viewer thread (`run`).
 static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new() });
@@ -111,22 +113,21 @@ impl Viewer {
         if hash == self.last_hash {
             return; // nothing moved: the viewer keeps showing the last frame
         }
-        let (name, written) = match &small {
-            Some(s) => {
-                let tmp = dir.join(format!(".tmp-{LIVE_NAME}"));
-                (LIVE_NAME, std::fs::write(&tmp, sixel::encode(s, w, h)).is_ok() && std::fs::rename(&tmp, dir.join(LIVE_NAME)).is_ok())
-            }
-            None => {
-                let tmp = dir.join(format!(".tmp-{LIVE_JPEG_NAME}"));
-                let ok = capture::encode_jpeg(&tmp, sw, sh, &px, (w, h), JPEG_QUALITY).is_ok();
-                (LIVE_JPEG_NAME, ok && std::fs::rename(&tmp, dir.join(LIVE_JPEG_NAME)).is_ok())
-            }
-        };
+        let name = live_file(self.frame + 1, v.jpeg);
+        let tmp = dir.join(format!(".tmp-{name}"));
+        let written = match &small {
+            Some(s) => std::fs::write(&tmp, sixel::encode(s, w, h)).is_ok(),
+            None => capture::encode_jpeg(&tmp, sw, sh, &px, (w, h), JPEG_QUALITY).is_ok(),
+        } && std::fs::rename(&tmp, dir.join(&name)).is_ok();
         if !written {
-            let _ = name;
-            return; // the viewer may be reading the old one; try again on the next tick
+            return; // try again on the next tick
         }
         self.frame += 1;
+        // Keep the last few pictures: a viewer that just read live.json may still be opening one of them.
+        if let Some(old) = self.frame.checked_sub(KEEP_FRAMES) {
+            let _ = std::fs::remove_file(dir.join(live_file(old, true)));
+            let _ = std::fs::remove_file(dir.join(live_file(old, false)));
+        }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
         self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session };
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget

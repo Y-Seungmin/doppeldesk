@@ -11,7 +11,12 @@ use doppel_proto::{
 pub struct Mailbox {
     dir: PathBuf,
     seq: u64,
+    /// Requests the host stopped waiting for (seq, what it was): their replies, if they come, are reported later.
+    late: Vec<(u64, String)>,
 }
+
+/// How many timed-out requests are watched for a late reply.
+const LATE_KEEP: usize = 8;
 
 impl Mailbox {
     /// Empties `dir` and writes the idle inbox, which must exist before the guest starts.
@@ -21,7 +26,7 @@ impl Mailbox {
         std::fs::write(dir.join(INBOX_NAME), empty_inbox()).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(VIEW_NAME), encode_view(&View::default())).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(CTL_NAME), encode_control(&Control::default())?).map_err(|e| e.to_string())?;
-        Ok(Mailbox { dir, seq: 0 })
+        Ok(Mailbox { dir, seq: 0, late: Vec::new() })
     }
 
     pub fn dir(&self) -> &Path {
@@ -34,6 +39,10 @@ impl Mailbox {
         if Instant::now() >= deadline {
             return Err("no reply from the agent desktop: the time was up before the request was sent".into());
         }
+        self.collect_late();
+        // Only actions that change something are worth a late note; a look that came too late is just dropped.
+        let looks = matches!(action, Action::Ping | Action::Screenshot { .. } | Action::ListWindows | Action::UiTree { .. } | Action::ClipboardGet);
+        let what = serde_json::to_value(&action).ok().and_then(|v| v.get("action")?.as_str().map(str::to_string)).unwrap_or_default();
         self.seq += 1;
         let expires_ms = doppel_proto::now_ms() + deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
         let raw = encode_inbox(&Request { seq: self.seq, expires_ms, action })?;
@@ -53,10 +62,38 @@ impl Mailbox {
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
             if Instant::now() > deadline {
-                return Err("no reply from the agent desktop in time".into());
+                if looks {
+                    return Err("no reply from the agent desktop in time".into());
+                }
+                self.late.push((self.seq, what));
+                if self.late.len() > LATE_KEEP {
+                    self.late.remove(0);
+                }
+                return Err(format!(
+                    "no reply from the agent desktop in time: the {} may still happen or may have happened; look before \
+                     doing it again (a later reply is reported with your next call)",
+                    self.late.last().map_or("request", |(_, w)| w.as_str())
+                ));
             }
             tokio::time::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now()))).await;
         }
+    }
+
+    /// Replies that came for requests the host had stopped waiting for, turned into notes for the next tool result.
+    fn collect_late(&mut self) {
+        let dir = self.dir.clone();
+        self.late.retain(|(seq, what)| {
+            let path = dir.join(response_name(*seq));
+            let Ok(text) = std::fs::read_to_string(&path) else { return true };
+            let _ = std::fs::remove_file(&path);
+            let note = match serde_json::from_str::<Response>(&text) {
+                Ok(r) if r.ok => format!("the earlier {what} that timed out did run, late"),
+                Ok(r) => format!("the earlier {what} that timed out did not run: {}", r.error.unwrap_or_default()),
+                Err(_) => format!("the earlier {what} that timed out sent an unreadable reply"),
+            };
+            push_note(note);
+            false
+        });
     }
 
     pub fn take_file(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -70,6 +107,17 @@ impl Mailbox {
     }
 }
 
+static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn push_note(note: String) {
+    NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(note);
+}
+
+/// Notes about late replies, for the tool result being built now (each is given out once).
+pub fn take_notes() -> Vec<String> {
+    std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Overwrite the existing file from offset 0 without truncating or replacing it (see doppel-proto).
 /// The viewer writes `view.json` this way too.
 pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
@@ -78,4 +126,28 @@ pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
     f.seek(SeekFrom::Start(0))?;
     f.write_all(raw)?;
     f.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No guest: a click times out, its reply shows up afterwards, and the next request turns it into a note.
+    #[tokio::test]
+    async fn a_late_reply_becomes_a_note_on_the_next_call() {
+        let dir = std::env::temp_dir().join(format!("doppel-late-{}", std::process::id()));
+        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false };
+        let e = mb.request(click, Instant::now() + Duration::from_millis(30)).await.unwrap_err();
+        assert!(e.starts_with("no reply") && e.contains("click may still happen"), "{e}");
+        let _ = take_notes();
+        std::fs::write(dir.join(response_name(1)), r#"{"seq":1,"ok":true}"#).unwrap();
+        let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
+        assert_eq!(take_notes(), vec!["the earlier click that timed out did run, late".to_string()]);
+        // A look that timed out is not reported later.
+        std::fs::write(dir.join(response_name(2)), r#"{"seq":2,"ok":true}"#).unwrap();
+        let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
+        assert!(take_notes().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
