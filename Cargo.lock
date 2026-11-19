@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "doppel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "doppel-proto",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "doppel-guest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "doppel-proto",
  "serde_json",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "doppel-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
