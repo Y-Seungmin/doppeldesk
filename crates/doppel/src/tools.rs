@@ -210,13 +210,19 @@ impl Doppel {
         // One deadline for every look and the pauses between them: no look starts after it, and none outlives it.
         let t0 = Instant::now();
         let deadline = t0 + limit;
+        // What the last answered look saw, for the timeout message when the final look gets no answer in time.
+        let mut last_seen = "nothing yet".to_string();
         loop {
             let (met, seen) = match &wait {
                 Wait::Title(t) | Wait::TitleGone(t) => {
                     let ws = match self.windows_until(deadline).await {
                         Ok(ws) => ws,
                         Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => {
-                            return Err(format!("timed out waiting for {}", wait.describe()));
+                            return Err(format!(
+                                "timed out after {:.1} s waiting for {}; last seen: {last_seen}",
+                                t0.elapsed().as_secs_f64(),
+                                wait.describe()
+                            ));
                         }
                         Err(e) => return Err(e),
                     };
@@ -233,11 +239,12 @@ impl Doppel {
                         }
                         // The window may not be open yet; keep waiting for it.
                         Err(e) if e.starts_with("no window title contains") => (None, e),
-                        Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => (None, "no answer before the deadline".into()),
+                        Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => (None, last_seen.clone()),
                         Err(e) => return Err(e),
                     }
                 }
             };
+            last_seen = seen.clone();
             let secs = t0.elapsed().as_secs_f64();
             // Found, but only after the time was up: the caller was promised a timeout by then.
             let met = met.filter(|_| Instant::now() <= deadline);
