@@ -172,6 +172,11 @@ def main():
             r, _ = c.call("clipboard_set", text="x")
             refused &= bool(r.get("isError"))
             print("clipboard tools refuse on the hidden desktop:", bool(refused)); ok &= bool(refused)
+            # Copy and paste keys reach the user's clipboard too, so key refuses them; other chords still work.
+            keys = [c.call("key", keys=k)[0] for k in ("ctrl+c", "ctrl+v", "shift+insert")]
+            blocked = all(r.get("isError") and "DOPPEL_SHARED_CLIPBOARD" in r["content"][0]["text"] for r in keys)
+            r, _ = c.call("key", keys="ctrl+end"); blocked &= not r.get("isError")
+            print("copy/paste keys refused, ctrl+end works:", bool(blocked)); ok &= bool(blocked)
         # Refs from ui_tree: set_value writes the text box without keys, a click by ref invokes the button, and a ref
         # from a snapshot more than 4 ui_tree calls old is refused.
         tree = c.call("ui_tree", window="dragged")[0]["content"][0]["text"]

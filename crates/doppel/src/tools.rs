@@ -51,9 +51,10 @@ impl Session {
             && std::env::var(SHARED_CLIPBOARD_ENV).as_deref() != Ok("1")
         {
             return Err(format!(
-                "the hidden desktop shares the user's own clipboard, so clipboard_get and clipboard_set are off there; \
-                 type text with type_text instead. The user can allow them by setting {SHARED_CLIPBOARD_ENV}=1 in this \
-                 MCP server's environment. In Windows Sandbox the clipboard is separate and always available."
+                "the hidden desktop shares the user's own clipboard, so clipboard_get, clipboard_set and the copy, cut \
+                 and paste keys (ctrl+c/x/v, ctrl+insert, shift+insert, shift+delete) are off there; type text with \
+                 type_text instead. The user can allow them by setting {SHARED_CLIPBOARD_ENV}=1 in this MCP server's \
+                 environment. In Windows Sandbox the clipboard is separate and always available."
             ));
         }
         Ok(())
@@ -166,7 +167,9 @@ impl Doppel {
 
     async fn do_key(&self, a: KeyArgs) -> Result<String, String> {
         doppel_proto::parse_chord(&a.keys)?;
-        self.ask(Action::Key { keys: a.keys.clone() }, Duration::from_secs(10)).await?;
+        // Copy and paste keys reach the user's own clipboard on the hidden desktop: the same rule as the clipboard tools.
+        let clipboard = doppel_proto::touches_clipboard(&a.keys);
+        self.ask_all(vec![Action::Key { keys: a.keys.clone() }], Instant::now() + Duration::from_secs(10), clipboard).await?;
         Ok(format!("pressed {}", a.keys))
     }
 
@@ -286,9 +289,9 @@ const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in 
 Electron and standard controls work, but apps that read the real cursor (games, some custom-drawn UIs) may ignore \
 clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
 (a browser with the same profile) may open its window there instead: launch browsers and Electron apps with their \
-own --user-data-dir (see launch). The clipboard is the user's own: copying (ctrl+c, ctrl+x) replaces what the user \
-had copied, and pasting inserts it, so avoid both unless the user asked for it; clipboard_get and clipboard_set are \
-off here unless the user allowed them.";
+own --user-data-dir (see launch). The clipboard is the user's own, so clipboard_get, clipboard_set and the copy, cut \
+and paste keys (ctrl+c/x/v...) are refused here unless the user allowed them; type text with type_text. An app's own \
+copy and paste (menus, buttons) still reach the user's clipboard: avoid them unless the user asked.";
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]

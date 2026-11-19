@@ -81,9 +81,11 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
 - Clicks reach browsers, Electron apps and standard Windows controls. Apps that read the real cursor (games, some
   custom-drawn programs) may ignore them: use the keyboard there, or say the task needs the Sandbox.
 - `drag` works inside a window (sliders, selections, resizing); dragging between windows or apps does not.
-- The clipboard is the user's own: `ctrl+c` replaces what they copied, `ctrl+v` pastes it into your app. Avoid
-  both unless the user asked, and type text with `type_text` instead. `clipboard_get` and `clipboard_set` refuse to
-  work unless the user turned them on (`DOPPEL_SHARED_CLIPBOARD=1`); do not ask them to just to save typing.
+- The clipboard is the user's own: `ctrl+c` would replace what they copied, `ctrl+v` paste it into your app. So
+  `key` refuses the copy, cut and paste chords (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`) and
+  `clipboard_get`/`clipboard_set` refuse to work unless the user turned them on (`DOPPEL_SHARED_CLIPBOARD=1`); type
+  text with `type_text` and do not ask them to turn it on just to save typing. An app's own Copy/Paste menu items
+  still reach the clipboard: avoid them unless the user asked.
 - It is not a sandbox. Anything a program does there (delete files, send mail, install software) really happens.
 
 ## Stop and ask the user

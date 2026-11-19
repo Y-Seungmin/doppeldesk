@@ -361,6 +361,15 @@ fn key_by_name(name: &str) -> Option<Key> {
 }
 
 /// "ctrl+shift+s" -> keys in press order. Modifiers first, then at most one other key; release is the reverse.
+/// Whether a chord is a standard copy, cut or paste shortcut (ctrl+c/x/v, ctrl+insert, shift+insert, shift+delete),
+/// which on the hidden desktop reads or replaces the user's own clipboard.
+pub fn touches_clipboard(chord: &str) -> bool {
+    let Ok(keys) = parse_chord(chord) else { return false };
+    let has = |vk: u16| keys.iter().any(|k| k.vk == vk);
+    let (ctrl, shift) = (has(0x11), has(0x10));
+    (ctrl && (has(0x43) || has(0x58) || has(0x56) || has(0x2D))) || (shift && (has(0x2D) || has(0x2E)))
+}
+
 pub fn parse_chord(chord: &str) -> Result<Vec<Key>, String> {
     let parts: Vec<String> = chord.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
     let mut keys = Vec::new();
@@ -401,6 +410,16 @@ mod tests {
         let (a, b) = (fresh_id(), fresh_id());
         assert!(a != 0 && b != 0);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn finds_copy_and_paste_chords() {
+        for c in ["ctrl+c", "ctrl+x", "ctrl+v", "Ctrl+Shift+V", "ctrl+insert", "shift+insert", "shift+delete"] {
+            assert!(touches_clipboard(c), "{c}");
+        }
+        for c in ["ctrl+s", "c", "v", "ctrl+a", "delete", "insert", "alt+f4", "ctrl+banana"] {
+            assert!(!touches_clipboard(c), "{c}");
+        }
     }
 
     #[test]
