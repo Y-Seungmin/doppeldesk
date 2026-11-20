@@ -84,6 +84,10 @@ scripts/smoke.py      end-to-end check of the built binaries (no sandbox needed)
 scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_apps.py; Pillow needed)
 scripts/view_frames.py   the viewer's frames, without a terminal
 scripts/view_control.py  control from doppel view, run inside a pseudo console (ConPTY)
+scripts/watch_control.py control from the doppel watch window
+scripts/viewers_both.py  several viewers of both kinds on one session
+scripts/mcp_dialog.py    a Save As dialog driven through MCP
+scripts/soak.py          N mixed actions, watching for leaks
 ```
 
 ## Build

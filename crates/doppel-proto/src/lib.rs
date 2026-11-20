@@ -31,9 +31,16 @@ pub const LIVE_META_NAME: &str = "live.json";
 pub const VIEW_JPEG_NAME: &str = "view-jpeg.json";
 pub const LIVE_JPEG_META_NAME: &str = "live-jpeg.json";
 
-/// The heartbeat file of the viewer kind (`jpeg`: the window viewer).
-pub fn view_name(jpeg: bool) -> &'static str {
-    if jpeg { VIEW_JPEG_NAME } else { VIEW_NAME }
+/// The heartbeat file of one viewer (`jpeg`: a window viewer), so several of a kind can watch at once: each beats in
+/// its own file and the guest serves them all. `view.json` / `view-jpeg.json` are still read, for older viewers.
+pub fn viewer_file(jpeg: bool, viewer: u64) -> String {
+    format!("view-{}-{viewer:016x}.json", if jpeg { "jpeg" } else { "six" })
+}
+
+/// Whether `name` is a heartbeat file of the viewer kind (`viewer_file`, or the older shared one).
+pub fn is_viewer_file(name: &str, jpeg: bool) -> bool {
+    let (shared, prefix) = if jpeg { (VIEW_JPEG_NAME, "view-jpeg-") } else { (VIEW_NAME, "view-six-") };
+    name == shared || (name.starts_with(prefix) && name.ends_with(".json"))
 }
 
 /// The frame announcement of the viewer kind.
@@ -439,6 +446,16 @@ mod tests {
         for c in ["ctrl+s", "c", "v", "ctrl+a", "delete", "insert", "alt+f4", "ctrl+banana"] {
             assert!(!touches_clipboard(c), "{c}");
         }
+    }
+
+    #[test]
+    fn viewer_files_are_told_apart_by_kind() {
+        let (j, s) = (viewer_file(true, 0xab), viewer_file(false, 0xab));
+        assert_eq!(j, "view-jpeg-00000000000000ab.json");
+        assert!(is_viewer_file(&j, true) && !is_viewer_file(&j, false));
+        assert!(is_viewer_file(&s, false) && !is_viewer_file(&s, true));
+        assert!(is_viewer_file("view.json", false) && is_viewer_file("view-jpeg.json", true));
+        assert!(!is_viewer_file("view-jpeg.json", false) && !is_viewer_file("live.json", false));
     }
 
     #[test]

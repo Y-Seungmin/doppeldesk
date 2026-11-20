@@ -5,18 +5,21 @@
 //! picture is encoded and written (`live_file`). `live.json` also carries the last action, for the pointer a viewer
 //! draws, and is rewritten when only that changed.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LastAction, Live, decode_view, live_file, live_meta_name, view_name};
+use doppel_proto::{LastAction, Live, VIEW_JPEG_NAME, VIEW_NAME, View, decode_view, is_viewer_file, live_file, live_meta_name};
 
 use crate::{capture, sixel};
 
 /// The viewer beats about once a second; after this long without a new beat it is taken to be gone.
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(3);
+/// A viewer's own heartbeat file is removed after this long without a beat (the viewer was closed).
+const VIEWER_GONE: Duration = Duration::from_secs(30);
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 const JPEG_INTERVAL: Duration = Duration::from_millis(100);
 const JPEG_QUALITY: u8 = 82;
@@ -65,9 +68,12 @@ fn set(kind: &str, at: Option<(i32, i32)>, rect: Option<[i32; 4]>, text: &str) {
 struct Viewer {
     /// Which kind this serves: the window viewer (JPEG) or the terminal one (Sixel).
     jpeg: bool,
-    beat: u64,
-    viewer: u64,
-    alive_until: Option<Instant>,
+    /// Each viewer's heartbeat file: its last beat, when that last changed, what it asks for.
+    peers: HashMap<String, (u64, Instant, View)>,
+    files: Vec<String>,
+    last_scan: Option<Instant>,
+    /// The viewers being served; a new one gets a picture even if the screen has not changed.
+    serving: Vec<u64>,
     last_capture: Option<Instant>,
     last_hash: u64,
     frame: u64,
@@ -76,22 +82,8 @@ struct Viewer {
 
 impl Viewer {
     fn tick(&mut self, dir: &Path, hidden: bool) {
-        let Some(mut v) = crate::read_shared(&dir.join(view_name(self.jpeg))).and_then(|raw| decode_view(&raw)) else { return };
-        v.jpeg = self.jpeg; // the file says which kind, whatever an older viewer wrote in it
         let now = Instant::now();
-        // A viewer that (re)connected, or one back after a pause, gets a picture even if the screen has not changed.
-        if v.viewer != self.viewer || (v.beat != self.beat && self.alive_until.is_none_or(|t| now > t)) {
-            self.last_hash = 0;
-            self.viewer = v.viewer;
-            self.alive_until = Some(now + VIEWER_TIMEOUT);
-        }
-        if v.beat != self.beat {
-            self.beat = v.beat;
-            self.alive_until = Some(now + VIEWER_TIMEOUT);
-        }
-        if self.alive_until.is_none_or(|t| now > t) {
-            return;
-        }
+        let Some(v) = self.gather(dir, now) else { return };
         let action = { let a = last(); (a.n > 0).then(|| a.clone()) };
         if action != self.meta.action && self.frame > 0 {
             self.meta.action = action.clone();
@@ -138,6 +130,54 @@ impl Viewer {
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };
+    }
+
+    /// What the viewers of this kind ask for together, or None when none is watching. Window viewers scale the
+    /// picture down themselves, so they get the largest size asked for; terminal viewers cannot, so the smallest.
+    fn gather(&mut self, dir: &Path, now: Instant) -> Option<View> {
+        // Files come and go only with viewers: list the folder a couple of times a second, read the files every tick.
+        if self.last_scan.is_none_or(|t| now - t > Duration::from_millis(500)) {
+            self.last_scan = Some(now);
+            self.files = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_viewer_file(n, self.jpeg))
+                .collect();
+            self.peers.retain(|name, _| self.files.contains(name));
+        }
+        let mut active: Vec<View> = Vec::new();
+        for name in &self.files {
+            let Some(v) = crate::read_shared(&dir.join(name)).and_then(|raw| decode_view(&raw)) else { continue };
+            let first = !self.peers.contains_key(name);
+            let peer = self.peers.entry(name.clone()).or_insert((v.beat, now, v));
+            if peer.0 != v.beat || (first && v.beat != 0) {
+                peer.1 = now;
+            } else if first {
+                peer.1 = now - VIEWER_GONE; // never beat while we looked: not watching
+            }
+            peer.0 = v.beat;
+            peer.2 = v;
+            if now - peer.1 < VIEWER_TIMEOUT {
+                active.push(v);
+            } else if now - peer.1 > VIEWER_GONE && name != VIEW_NAME && name != VIEW_JPEG_NAME {
+                let _ = std::fs::remove_file(dir.join(name)); // a closed viewer's own file
+            }
+        }
+        let mut ids: Vec<u64> = active.iter().map(|v| v.viewer).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids != self.serving {
+            if ids.iter().any(|id| !self.serving.contains(id)) {
+                self.last_hash = 0; // someone new: send a picture now
+            }
+            self.serving = ids;
+        }
+        let pick = |a: u32, b: u32| if self.jpeg { a.max(b) } else { a.min(b) };
+        let first = active.first()?;
+        let (width, height) = active.iter().fold((first.width, first.height), |(w, h), v| (pick(w, v.width), pick(h, v.height)));
+        Some(View { beat: 0, viewer: 0, width, height, jpeg: self.jpeg })
     }
 
     fn write_meta(&self, dir: &Path) -> bool {

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{AGENT_NAME, LastAction, Live, VIEW_JPEG_NAME, View, encode_view, live_file};
+use doppel_proto::{AGENT_NAME, LastAction, Live, View, encode_view, live_file};
 use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
@@ -36,7 +36,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
-use crate::mailbox::write_in_place;
 use crate::view::{Source, read_live, refresh, send_control};
 use doppel_proto::{Action, Button};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -275,7 +274,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         let r = client(hwnd);
         let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
         for src in &s.sources {
-            let _ = write_in_place(&src.dir.join(VIEW_JPEG_NAME), &encode_view(&v));
+            crate::view::beat_into(&src.dir, true, s.viewer, &encode_view(&v));
         }
     }
     let mut changed = false;

@@ -264,7 +264,7 @@ pub fn run() -> Result<(), String> {
             refresh(&mut sources, &local, false);
             let v = View { beat, viewer: viewer_id, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
             for s in &sources {
-                let _ = write_in_place(&s.dir.join(VIEW_NAME), &encode_view(&v)); // only where a session made one
+                beat_into(&s.dir, false, viewer_id, &encode_view(&v));
             }
         }
         // Show the session already on screen; switch only when it has gone quiet and another one shows frames. While
@@ -396,6 +396,15 @@ pub(crate) fn send_control(
             }
             Err(_) => n /= 2,
         }
+    }
+}
+
+/// This viewer's heartbeat, in its own file (`viewer_file`) so several viewers can watch one session; only where a
+/// session made its mailbox.
+pub(crate) fn beat_into(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u8]) {
+    let path = dir.join(doppel_proto::viewer_file(jpeg, viewer));
+    if write_in_place(&path, raw).is_err() && dir.join(VIEW_NAME).exists() {
+        let _ = std::fs::write(&path, raw);
     }
 }
 
