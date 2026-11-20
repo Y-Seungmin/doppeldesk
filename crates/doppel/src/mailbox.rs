@@ -25,6 +25,7 @@ impl Mailbox {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         std::fs::write(dir.join(INBOX_NAME), empty_inbox()).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(VIEW_NAME), encode_view(&View::default())).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(doppel_proto::VIEW_JPEG_NAME), encode_view(&View::default())).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(CTL_NAME), encode_control(&Control::default())?).map_err(|e| e.to_string())?;
         Ok(Mailbox { dir, seq: 0, late: Vec::new() })
     }

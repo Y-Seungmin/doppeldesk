@@ -26,6 +26,20 @@ pub fn live_file(frame: u64, jpeg: bool) -> String {
     format!("live-{frame:06}.{}", if jpeg { "jpg" } else { "six" })
 }
 pub const LIVE_META_NAME: &str = "live.json";
+/// The window viewer's own pair (`doppel watch`, JPEG frames): view.json / live.json are the terminal viewer's (Sixel),
+/// so both can run at once without taking each other's frames.
+pub const VIEW_JPEG_NAME: &str = "view-jpeg.json";
+pub const LIVE_JPEG_META_NAME: &str = "live-jpeg.json";
+
+/// The heartbeat file of the viewer kind (`jpeg`: the window viewer).
+pub fn view_name(jpeg: bool) -> &'static str {
+    if jpeg { VIEW_JPEG_NAME } else { VIEW_NAME }
+}
+
+/// The frame announcement of the viewer kind.
+pub fn live_meta_name(jpeg: bool) -> &'static str {
+    if jpeg { LIVE_JPEG_META_NAME } else { LIVE_META_NAME }
+}
 /// The frame for a window viewer (`doppel watch`): full colour instead of Sixel.
 /// The MCP client's name (`clientInfo.name`, e.g. "claude-code"), written by the server at session start, so a
 /// viewer can tell which agent is driving.

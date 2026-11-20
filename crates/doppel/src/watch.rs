@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{AGENT_NAME, LastAction, Live, VIEW_NAME, View, encode_view, live_file};
+use doppel_proto::{AGENT_NAME, LastAction, Live, VIEW_JPEG_NAME, View, encode_view, live_file};
 use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
@@ -148,7 +148,7 @@ pub fn run() -> Result<(), String> {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
         let mut sources = Vec::new();
-        refresh(&mut sources, &local);
+        refresh(&mut sources, &local, true);
         let now = Instant::now();
         STATE.with_borrow_mut(|s| {
             *s = Some(State {
@@ -271,11 +271,11 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     if now - s.last_beat >= Duration::from_secs(1) {
         s.last_beat = now;
         s.beat += 1;
-        refresh(&mut s.sources, &s.local);
+        refresh(&mut s.sources, &s.local, true);
         let r = client(hwnd);
         let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
         for src in &s.sources {
-            let _ = write_in_place(&src.dir.join(VIEW_NAME), &encode_view(&v));
+            let _ = write_in_place(&src.dir.join(VIEW_JPEG_NAME), &encode_view(&v));
         }
     }
     let mut changed = false;
@@ -285,7 +285,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     for i in 0..s.sources.len() {
         let (name, dir, seen_frame) = (s.sources[i].name.clone(), s.sources[i].dir.clone(), s.sources[i].frame);
         // Only JPEG frames are this viewer's: a Sixel frame (for doppel view) has another picture and size.
-        let Some(l) = read_live(&dir).filter(|l| l.jpeg) else { continue };
+        let Some(l) = read_live(&dir, true).filter(|l| l.jpeg) else { continue };
         let old = s.shown.as_ref().filter(|(_, d, _)| *d == dir).map(|(_, _, l)| l.clone());
         if old.as_ref() == Some(&l) || (current_alive && Some(&dir) != current.as_ref()) {
             continue;

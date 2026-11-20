@@ -56,7 +56,7 @@ def key(h, vk):
 
 def window_point(h, mb, ax, ay):
     """Agent desktop pixel -> watch window client pixel, as the window lays out the picture."""
-    live = json.load(open(os.path.join(mb, "live.json")))
+    live = json.load(open(os.path.join(mb, "live-jpeg.json")))
     r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
     aw, ah = r.right, r.bottom - BAR
     k = min(aw / live["width"], ah / live["height"])
@@ -78,7 +78,7 @@ try:
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
     watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     h = wait(lambda: find_watch(watch.pid), 10)
-    wait(lambda: os.path.exists(os.path.join(mb, "live.json")) and json.load(open(os.path.join(mb, "live.json"))).get("jpeg") or None, 10)
+    wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
     time.sleep(1)
 
     # Without control, a click on the picture does nothing on the agent desktop.

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use doppel_proto::{
-    Action, CTL_ACK_NAME, CTL_NAME, Control, ControlAck, LIVE_META_NAME, Live, VIEW_NAME, View, encode_control, live_file,
+    Action, CTL_ACK_NAME, CTL_NAME, Control, ControlAck, Live, VIEW_NAME, View, encode_control, live_file, live_meta_name,
     encode_view,
 };
 use windows::Win32::Foundation::HANDLE;
@@ -157,12 +157,13 @@ fn session_dirs(local: &std::path::Path) -> Vec<(String, PathBuf)> {
 
 /// Add sessions that appeared and drop those that went away. A new source starts at its current frame, so a
 /// frame a stopped session left behind is never shown.
-pub(crate) fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
+/// `jpeg`: for the window viewer, whose frames are announced apart from the terminal viewer's.
+pub(crate) fn refresh(sources: &mut Vec<Source>, local: &std::path::Path, jpeg: bool) {
     let found = session_dirs(local);
     sources.retain(|s| found.iter().any(|(_, d)| *d == s.dir));
     for (name, dir) in found {
         if !sources.iter().any(|s| s.dir == dir) {
-            let frame = read_live(&dir).map_or((0, 0), |l| l.key());
+            let frame = read_live(&dir, jpeg).map_or((0, 0), |l| l.key());
             sources.push(Source { name, dir, frame, seen: None });
         }
     }
@@ -171,7 +172,7 @@ pub(crate) fn refresh(sources: &mut Vec<Source>, local: &std::path::Path) {
 pub fn run() -> Result<(), String> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
     let mut sources: Vec<Source> = Vec::new();
-    refresh(&mut sources, &local);
+    refresh(&mut sources, &local, false);
     let con = Console::open()?;
     let cell = con.cell();
     // Unique per run, so a guest that saw an earlier viewer still notices this one.
@@ -260,7 +261,7 @@ pub fn run() -> Result<(), String> {
         if last_beat.elapsed() >= Duration::from_secs(1) {
             last_beat = Instant::now();
             beat += 1;
-            refresh(&mut sources, &local);
+            refresh(&mut sources, &local, false);
             let v = View { beat, viewer: viewer_id, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
             for s in &sources {
                 let _ = write_in_place(&s.dir.join(VIEW_NAME), &encode_view(&v)); // only where a session made one
@@ -286,7 +287,7 @@ pub fn run() -> Result<(), String> {
             && (control || sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5))));
         let mut fresh = None;
         for s in sources.iter_mut() {
-            if let Some(l) = read_live(&s.dir).filter(|l| l.key() != s.frame && !l.jpeg) {
+            if let Some(l) = read_live(&s.dir, false).filter(|l| l.key() != s.frame && !l.jpeg) {
                 s.seen = Some(Instant::now());
                 if !current_alive || Some(&s.dir) == current.as_ref() {
                     fresh = Some((s.name.clone(), s.dir.clone(), l));
@@ -398,8 +399,9 @@ pub(crate) fn send_control(
     }
 }
 
-pub(crate) fn read_live(dir: &std::path::Path) -> Option<Live> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(LIVE_META_NAME)).ok()?).ok()
+/// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
+pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(live_meta_name(jpeg))).ok()?).ok()
 }
 
 #[cfg(test)]

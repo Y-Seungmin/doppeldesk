@@ -1,7 +1,8 @@
 //! Frames for the viewers (`doppel view` in a terminal, `doppel watch` in a window), next to the agent's requests and
-//! without using the inbox. While a viewer's heartbeat in `view.json` keeps changing, the screen is captured (Sixel
-//! up to 4 times a second, JPEG up to 10) and only a changed picture is encoded and written (`live.six` or
-//! `live.jpg`, then `live.json` to announce it). `live.json` also carries the last action, for the pointer a viewer
+//! without using the inbox. Each kind has its own pair of files, so both can watch at once: while the terminal
+//! viewer's heartbeat in `view.json` keeps changing, Sixel frames (up to 4 a second) are announced in `live.json`;
+//! while the window viewer's in `view-jpeg.json` does, JPEG frames (up to 10) in `live-jpeg.json`. Only a changed
+//! picture is encoded and written (`live_file`). `live.json` also carries the last action, for the pointer a viewer
 //! draws, and is rewritten when only that changed.
 
 use std::collections::hash_map::DefaultHasher;
@@ -10,7 +11,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LIVE_META_NAME, LastAction, Live, VIEW_NAME, decode_view, live_file};
+use doppel_proto::{LastAction, Live, decode_view, live_file, live_meta_name, view_name};
 
 use crate::{capture, sixel};
 
@@ -34,9 +35,11 @@ pub fn run(dir: std::path::PathBuf, hidden: bool) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // WIC
     }
-    let mut viewer = Viewer::default();
+    let mut viewers = [Viewer { jpeg: false, ..Default::default() }, Viewer { jpeg: true, ..Default::default() }];
     loop {
-        viewer.tick(&dir, hidden);
+        for v in &mut viewers {
+            v.tick(&dir, hidden);
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -60,6 +63,8 @@ fn set(kind: &str, at: Option<(i32, i32)>, rect: Option<[i32; 4]>, text: &str) {
 
 #[derive(Default)]
 struct Viewer {
+    /// Which kind this serves: the window viewer (JPEG) or the terminal one (Sixel).
+    jpeg: bool,
     beat: u64,
     viewer: u64,
     alive_until: Option<Instant>,
@@ -71,7 +76,8 @@ struct Viewer {
 
 impl Viewer {
     fn tick(&mut self, dir: &Path, hidden: bool) {
-        let Some(v) = crate::read_shared(&dir.join(VIEW_NAME)).and_then(|raw| decode_view(&raw)) else { return };
+        let Some(mut v) = crate::read_shared(&dir.join(view_name(self.jpeg))).and_then(|raw| decode_view(&raw)) else { return };
+        v.jpeg = self.jpeg; // the file says which kind, whatever an older viewer wrote in it
         let now = Instant::now();
         // A viewer that (re)connected, or one back after a pause, gets a picture even if the screen has not changed.
         if v.viewer != self.viewer || (v.beat != self.beat && self.alive_until.is_none_or(|t| now > t)) {
@@ -125,8 +131,7 @@ impl Viewer {
         self.frame += 1;
         // Keep the last few pictures: a viewer that just read live.json may still be opening one of them.
         if let Some(old) = self.frame.checked_sub(KEEP_FRAMES) {
-            let _ = std::fs::remove_file(dir.join(live_file(old, true)));
-            let _ = std::fs::remove_file(dir.join(live_file(old, false)));
+            let _ = std::fs::remove_file(dir.join(live_file(old, self.jpeg)));
         }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
         self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session };
@@ -136,6 +141,6 @@ impl Viewer {
     }
 
     fn write_meta(&self, dir: &Path) -> bool {
-        crate::put(dir, LIVE_META_NAME, &serde_json::to_value(&self.meta).unwrap_or_default())
+        crate::put(dir, live_meta_name(self.jpeg), &serde_json::to_value(&self.meta).unwrap_or_default())
     }
 }
