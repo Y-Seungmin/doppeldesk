@@ -104,6 +104,16 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
     note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
     unsafe {
         if button == Button::Left && !double {
+            // A native Win32 button (WinForms ones too): post BM_CLICK and return. UI Automation's Invoke waits for the
+            // button's handler, which for a button that opens a modal dialog returns only when the dialog closes, and
+            // until then every UI Automation call into that app times out (seen with a Save As dialog, 2026-11-20).
+            if let Ok(h) = el.CurrentNativeWindowHandle()
+                && !h.is_invalid()
+                && crate::hidden_input::is_button(windows::Win32::Foundation::HWND(h.0))
+            {
+                crate::hidden_input::post_button_click(windows::Win32::Foundation::HWND(h.0))?;
+                return Ok("clicked (button message)".into());
+            }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 return invoke(p);
             }

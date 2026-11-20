@@ -1,0 +1,80 @@
+"""A Save As dialog (the Windows common file dialog) on the hidden desktop, through MCP:
+1. a click by ref on the button that opens it returns at once, and ui_tree can read the dialog afterwards
+   (UI Automation's Invoke used to wait until the dialog closed and block every UI Automation call meanwhile);
+2. a path typed with a trailing newline saves (Enter has to reach the dialog's own message loop);
+3. set_value on the file name box and a click by ref on Save save too.
+Each save is checked on disk. Run after `cargo build --release`: python scripts/mcp_dialog.py"""
+import os, re, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_sandbox import OUT, Client  # noqa: E402
+from mcp_tools import wait  # noqa: E402
+
+FORM = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'dd-save test'; $f.Width = 700; $f.Height = 400
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 60)
+$t = New-Object Windows.Forms.TextBox; $t.Multiline = $true; $t.Dock = 'Fill'; $t.Text = 'saved through the common dialog'
+$f.Controls.Add($t)
+$b = New-Object Windows.Forms.Button; $b.Text = 'Save as...'; $b.Dock = 'Bottom'; $b.Height = 40
+$b.Add_Click({
+  $d = New-Object Windows.Forms.SaveFileDialog; $d.Filter = 'Text (*.txt)|*.txt'; $d.Title = 'dd save dialog'
+  if ($d.ShowDialog($f) -eq 'OK') { [IO.File]::WriteAllText($d.FileName, $t.Text); $f.Text = 'saved: ' + $d.FileName }
+  else { $f.Text = 'cancelled' }
+})
+$f.Controls.Add($b)
+[void]$f.ShowDialog()"""
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print("%-4s %s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+    return ok
+
+
+def text(r):
+    return r["content"][0]["text"]
+
+
+c = Client("dialog-test")
+paths = [os.path.join(OUT, "dd-dialog-%d.txt" % i) for i in (1, 2)]
+for p in paths:
+    if os.path.exists(p):
+        os.remove(p)
+try:
+    c.call("session_start", backend="hidden")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
+    r, _ = c.call("wait_for", control="Save as", window="dd-save test", timeout_ms=30000)
+    ref = re.search(r"(@\d+\.\d+) Button", text(r)).group(1)
+
+    t0 = time.time()
+    r, _ = c.call("click", ref=ref)
+    ms = (time.time() - t0) * 1000
+    check("a click by ref on a button that opens a modal dialog returns at once", ms < 1000, "%.0f ms: %s" % (ms, text(r)[:60]))
+    c.call("wait_for", title="dd save dialog", timeout_ms=10000)
+    r, _ = c.call("ui_tree", window="dd save dialog", find="저장")
+    save = re.search(r'(@\d+\.\d+) Button "저장', text(r)) or re.search(r'(@\d+\.\d+) Button "Save', text(r))
+    check("ui_tree reads the dialog while it is open", not r.get("isError") and save, text(r).strip()[:100])
+
+    c.call("type_text", text=paths[0] + "\n")
+    got = wait(lambda: os.path.exists(paths[0]) and open(paths[0]).read() or None, 8)
+    check("a typed path ending in a newline saves through the dialog", got == "saved through the common dialog", repr(got))
+
+    r, _ = c.call("click", ref=ref)  # the main window's button again (the form is back in front)
+    c.call("wait_for", title="dd save dialog", timeout_ms=10000)
+    r, _ = c.call("ui_tree", window="dd save dialog", find="파일 이름")
+    box = re.search(r"(@\d+\.\d+) Edit", text(r)) or re.search(r'(@\d+\.\d+) Edit "File name', text(r))
+    r2, _ = c.call("ui_tree", window="dd save dialog", find="저장")
+    save = re.search(r'(@\d+\.\d+) Button "저장', text(r2)) or re.search(r'(@\d+\.\d+) Button "Save', text(r2))
+    if check("the file name box and Save button are found by ui_tree", box and save):
+        c.call("set_value", ref=box.group(1), value=paths[1])
+        c.call("click", ref=save.group(1))
+        got = wait(lambda: os.path.exists(paths[1]) and open(paths[1]).read() or None, 8)
+        check("set_value + a click by ref on Save saves", got == "saved through the common dialog", repr(got))
+finally:
+    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
+for p in paths:
+    if os.path.exists(p):
+        os.remove(p)
+print("mcp dialog", "ok" if results and all(results) else "FAILED")
+sys.exit(0 if results and all(results) else 1)

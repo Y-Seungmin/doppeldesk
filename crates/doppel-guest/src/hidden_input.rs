@@ -82,6 +82,22 @@ fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
     }
 }
 
+/// A standard Win32 button control (class "Button", or a WinForms "WindowsForms10.BUTTON..." one).
+pub fn is_button(h: HWND) -> bool {
+    class_name(h).to_ascii_lowercase().contains("button")
+}
+
+/// Click a button control without the pointer and without waiting for what its click does.
+pub fn post_button_click(h: HWND) -> Result<(), String> {
+    post(h, BM_CLICK, 0, 0)
+}
+
+/// Whether `h` is inside a dialog box (the "#32770" class: Save As, Open, message boxes), where Enter must go
+/// through the dialog's own message loop to press its default button.
+fn in_dialog(h: HWND) -> bool {
+    class_name(unsafe { GetAncestor(h, GA_ROOT) }) == "#32770"
+}
+
 fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
@@ -198,6 +214,14 @@ pub fn type_text(text: &str) -> Result<(), String> {
     for c in text.chars() {
         match c {
             '\r' => {}
+            // In a dialog, Enter sent straight to the edit control skips the dialog manager and presses nothing; posted,
+            // it goes through the dialog's message loop like a real key. Wait for it before typing on.
+            '\n' if in_dialog(target) => {
+                let k = Key { vk: 0x0D, extended: false };
+                post(target, WM_KEYDOWN, 0x0D, key_lparam(k, false, false))?;
+                post(target, WM_KEYUP, 0x0D, key_lparam(k, true, false))?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             '\n' | '\t' => {
                 let k = Key { vk: if c == '\n' { 0x0D } else { 0x09 }, extended: false };
                 send(target, WM_KEYDOWN, k.vk as usize, key_lparam(k, false, false))?;

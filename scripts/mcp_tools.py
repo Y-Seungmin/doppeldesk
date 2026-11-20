@@ -188,7 +188,9 @@ def main():
             got = wait(lambda: open(saved, encoding="utf-8").read() == "set by value 값", 5)
             print("set_value replaced the text box (form saved it):", bool(got)); ok &= bool(got)
             r, _ = c.call("click", ref=done_ref.group(1))
-            invoked = "invoked" in r["content"][0]["text"] and bool(wait(lambda: form(c, "done clicked"), 5))
+            # The effect, not the wording: a Win32 button is clicked with BM_CLICK ("clicked (button message)"), other
+            # controls are invoked through UI Automation.
+            invoked = not r.get("isError") and bool(wait(lambda: form(c, "done clicked"), 5))
             print("click by ref invoked Done:", invoked, r["content"][0]["text"]); ok &= invoked
             for _ in range(4):
                 c.call("ui_tree", window="done clicked", depth=1)
