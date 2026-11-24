@@ -189,10 +189,23 @@ def run(b):
     listed = "dd-bench-min" in txt
     _, tree, _ = b.agent("ui_tree", window="dd-bench-min", find="bodyText")
     edit = ref_of(tree, r'Edit')
+    if not edit and "window action=restore" in tree:  # the tool told the agent what to do
+        b.agent("window", window="dd-bench-min", action="restore")
+        _, tree, _ = b.agent("ui_tree", window="dd-bench-min", find="bodyText")
+        edit = ref_of(tree, r'Edit')
     if edit:
         b.agent("set_value", ref=edit, value="최소화 창")
     got = wait(lambda: state(st2).get("text") == "최소화 창", 5)
     b.done(got, None, "listed=%s ref=%s tree=%r" % (listed, edit, tree[:100]))
+
+    b.task("T16", "move/resize a window, maximize it, restore it; each reported state matches the window")
+    _, r1, _ = b.agent("window", window="dd-bench-min", action="move", x=120, y=90, w=700, h=480)
+    _, r2, _ = b.agent("window", window="dd-bench-min", action="maximize")
+    _, r3, _ = b.agent("window", window="dd-bench-min", action="restore")
+    w = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
+    moved = bool(w) and abs(w["x"] - 120) <= 2 and abs(w["w"] - 700) <= 2 and not w["minimized"]
+    said = "now normal at [120,90,700,480]" in r1 and "now maximized" in r2 and "now normal" in r3
+    b.done(moved and said, said, "final=%s; replies=%r | %r | %r" % (w and (w["x"], w["y"], w["w"], w["h"]), r1[:60], r2[:40], r3[:60]))
 
     # ---------------- consoles ----------------
     for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),

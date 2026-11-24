@@ -283,6 +283,38 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         find: Option<String>,
     },
+    /// Restore, minimize, maximize, raise, close or move a top-level window found by title substring; `rect`
+    /// (x, y, w, h) only for `move`. The guest reads the window back and fails when it did not change.
+    Window {
+        window: String,
+        op: WindowOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<[i32; 4]>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOp {
+    Restore,
+    Minimize,
+    Maximize,
+    Front,
+    Close,
+    Move,
+}
+
+impl WindowOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowOp::Restore => "restore",
+            WindowOp::Minimize => "minimize",
+            WindowOp::Maximize => "maximize",
+            WindowOp::Front => "front",
+            WindowOp::Close => "close",
+            WindowOp::Move => "move",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]

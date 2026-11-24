@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use doppel_proto::{Action, Button};
+use doppel_proto::{Action, Button, WindowOp};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, RequestMetaObject, ServerCapabilities, ServerConfig};
 use rmcp::{Peer, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -142,6 +142,24 @@ impl Doppel {
     async fn do_set_value(&self, a: SetValueArgs) -> Result<String, String> {
         let (r, _) = self.ask(Action::SetValue { target: a.target.clone(), value: a.value }, Duration::from_secs(10)).await?;
         Ok(format!("{}: {}{}", a.target, r.data.get("how").and_then(|h| h.as_str()).unwrap_or("value set"), changes(&r)))
+    }
+
+    async fn do_window(&self, a: WindowArgs) -> Result<String, String> {
+        let op = match a.action {
+            WindowAction::Restore => WindowOp::Restore,
+            WindowAction::Minimize => WindowOp::Minimize,
+            WindowAction::Maximize => WindowOp::Maximize,
+            WindowAction::Front => WindowOp::Front,
+            WindowAction::Close => WindowOp::Close,
+            WindowAction::Move => WindowOp::Move,
+        };
+        let rect = match (op, a.x, a.y, a.w, a.h) {
+            (WindowOp::Move, Some(x), Some(y), Some(w), Some(h)) => Some([x, y, w, h]),
+            (WindowOp::Move, ..) => return Err("move needs x, y, w and h".into()),
+            _ => None,
+        };
+        let (r, _) = self.ask(Action::Window { window: a.window, op, rect }, Duration::from_secs(10)).await?;
+        Ok(format!("{}{}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("done"), changes(&r)))
     }
 
     async fn do_type_text(&self, a: TypeTextArgs) -> Result<String, String> {
@@ -474,6 +492,36 @@ pub struct WaitForArgs {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAction {
+    /// Back from minimized or maximized to its normal size (a minimized window shows ui_tree only its title bar).
+    Restore,
+    Minimize,
+    Maximize,
+    /// Restore it if minimized and put it in front of the others.
+    Front,
+    /// Ask it to close, as its title bar X does (it may ask to save first).
+    Close,
+    /// Move and resize it to x, y, w, h (screen pixels).
+    Move,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WindowArgs {
+    /// Window title (substring, case-insensitive), as list_windows shows it.
+    pub window: String,
+    pub action: WindowAction,
+    /// For move: left edge.
+    pub x: Option<i32>,
+    /// For move: top edge.
+    pub y: Option<i32>,
+    /// For move: width.
+    pub w: Option<i32>,
+    /// For move: height.
+    pub h: Option<i32>,
+}
+
 /// One step of batch: the same arguments as the tool it names.
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "tool", rename_all = "snake_case")]
@@ -486,6 +534,7 @@ pub enum Step {
     Drag(DragArgs),
     Launch(LaunchArgs),
     WaitFor(WaitForArgs),
+    Window(WindowArgs),
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -735,11 +784,26 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                     let n = r.data.get("nodes").cloned().unwrap_or_default();
                     text = format!("no control whose name or id contains {f:?} ({n} controls searched)\n");
                 }
+                if r.data.get("minimized").and_then(|t| t.as_bool()) == Some(true) {
+                    text.push_str("(the window is minimized, so UI Automation shows only its title bar: window action=restore first)\n");
+                }
                 if r.data.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
                     text.push_str("(stopped at the node limit; ask for a smaller depth, a more specific window, or use find)\n");
                 }
                 done(text)
             }
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Restore, minimize, maximize, bring to front, close or move/resize a window on the agent desktop by its \
+title. It acts like the window's own title bar buttons and reads the window back: it fails, saying where the window is, \
+when nothing changed. Restore a minimized window before ui_tree or clicks: minimized, it shows only its title bar."
+    )]
+    async fn window(&self, Parameters(a): Parameters<WindowArgs>) -> CallToolResult {
+        match self.do_window(a).await {
+            Ok(m) => done(m),
             Err(e) => fail(e),
         }
     }
@@ -785,6 +849,7 @@ impl Doppel {
                 Step::Drag(x) => self.do_drag(x).await,
                 Step::Launch(x) => self.do_launch(x).await,
                 Step::WaitFor(x) => self.do_wait_for(x).await,
+                Step::Window(x) => self.do_window(x).await,
             };
             match r {
                 Ok(m) => lines.push(format!("{}. {m}", i + 1)),
@@ -844,10 +909,12 @@ mod tests {
             {"tool": "click", "x": 1, "y": 2, "double": true},
             {"tool": "click", "ref": "@3.7"},
             {"tool": "set_value", "ref": "@3.8", "value": "hi"},
+            {"tool": "window", "window": "Notes", "action": "restore"},
         ]}))
         .unwrap();
         assert!(matches!(&a.steps[4], Step::Click(c) if c.target.as_deref() == Some("@3.7") && c.x.is_none()));
         assert!(matches!(&a.steps[5], Step::SetValue(s) if s.target == "@3.8" && s.value == "hi"));
+        assert!(matches!(&a.steps[6], Step::Window(w) if w.window == "Notes" && matches!(w.action, WindowAction::Restore)));
         assert!(matches!(&a.steps[0], Step::Key(k) if k.keys == "ctrl+l"));
         assert!(matches!(&a.steps[2], Step::WaitFor(w) if w.title.as_deref() == Some("Example")));
         assert!(matches!(&a.steps[3], Step::Click(c) if c.double && c.y == Some(2)));

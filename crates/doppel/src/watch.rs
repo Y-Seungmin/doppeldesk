@@ -826,6 +826,18 @@ pub fn describe(a: &LastAction) -> String {
         "drag" => format!("{target}까지 끌기"),
         "launch" => format!("프로그램 실행: {}", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text)),
         "set_value" => format!("{target} 칸에 입력: \"{}\"", short(value, 40)),
+        "window" => {
+            let what = match value {
+                "restore" => "복원",
+                "minimize" => "최소화",
+                "maximize" => "최대화",
+                "front" => "앞으로",
+                "close" => "닫기",
+                "move" => "옮기기",
+                other => other,
+            };
+            format!("{target} 창 {what}")
+        }
         other => other.to_string(),
     }
 }
@@ -856,6 +868,7 @@ mod tests {
         assert_eq!(describe(&act("type", None, "hi\nthere")), "글자 입력: \"hi ⏎ there\"");
         assert_eq!(describe(&act("key", None, "ctrl+s")), "키 누름: ctrl+s");
         assert_eq!(describe(&act("set_value", Some(1), "Field\u{1f}값")), "\"Field\" 칸에 입력: \"값\"");
+        assert_eq!(describe(&act("window", None, "메모\u{1f}restore")), "\"메모\" 창 복원");
         assert_eq!(describe(&act("launch", None, r"C:\Program Files\Edge\msedge.exe")), "프로그램 실행: msedge.exe");
         assert_eq!(describe(&act("type", None, &"가".repeat(50))), format!("글자 입력: \"{}…\"", "가".repeat(40)));
     }

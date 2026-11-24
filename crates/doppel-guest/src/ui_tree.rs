@@ -57,6 +57,8 @@ pub struct Tree {
     pub text: String,
     pub nodes: usize,
     pub truncated: bool,
+    /// The window is minimized: UI Automation shows only its title bar until it is restored.
+    pub minimized: bool,
 }
 
 #[derive(Default)]
@@ -185,7 +187,8 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
             }
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated });
+                let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }

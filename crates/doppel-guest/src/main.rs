@@ -18,6 +18,7 @@ mod refs;
 mod live;
 mod sixel;
 mod ui_tree;
+mod window_ctl;
 mod windows_list;
 
 use std::fs::{self, OpenOptions};
@@ -142,7 +143,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     let wait = match &action {
         Action::Launch { .. } => Some(Duration::from_millis(1000)),
         Action::Click { .. } | Action::ClickRef { .. } | Action::Key { .. } => Some(Duration::from_millis(80)),
-        Action::TypeText { .. } | Action::Scroll { .. } | Action::Drag { .. } | Action::SetValue { .. } => Some(Duration::ZERO),
+        Action::TypeText { .. } | Action::Scroll { .. } | Action::Drag { .. } | Action::SetValue { .. } | Action::Window { .. } => {
+            Some(Duration::ZERO)
+        }
         _ => None,
     }
     .filter(|_| seq != 0); // not for input from the person at the viewer
@@ -161,6 +164,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::Scroll { x, y, dy } => live::note("scroll", Some((*x, *y)), if *dy > 0 { "down" } else { "up" }),
         Action::Drag { to_x, to_y, .. } => live::note("drag", Some((*to_x, *to_y)), ""),
         Action::Launch { command, .. } => live::note("launch", None, command),
+        Action::Window { window, op, .. } => live::note("window", None, &format!("{window}\u{1f}{}", op.name())),
         _ => {} // ClickRef and SetValue note themselves, with the control's place and name
     }
     let outcome: Result<(), String> = match action {
@@ -231,6 +235,12 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
             res.data.insert("tree".into(), t.text.into());
             res.data.insert("nodes".into(), t.nodes.into());
             res.data.insert("truncated".into(), t.truncated.into());
+            if t.minimized {
+                res.data.insert("minimized".into(), true.into());
+            }
+        }),
+        Action::Window { window, op, rect } => window_ctl::act(&window, op, rect).map(|how| {
+            res.data.insert("how".into(), how.into());
         }),
     };
     match outcome {

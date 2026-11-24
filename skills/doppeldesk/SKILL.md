@@ -33,7 +33,9 @@ Tell the user which backend you got (the `session_start` reply says), because it
    field's whole value without typing. A ref lasts for the last 4 `ui_tree` calls and is refused once the control is
    gone; run `ui_tree` again then. Otherwise `click` at `x`, `y` (`button`, `double`), `type_text` (any language; a
    newline presses Enter; use it when keystrokes matter, such as autocomplete), `key` (one chord such as
-   `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`.
+   `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`. `window`
+   restores, minimizes, maximizes, raises, closes or moves a window by title and reads it back; a minimized window
+   shows `ui_tree` only its title bar, so restore it first.
 4. **Check that it worked** before the next step. Action results already end with what changed (`→ opened "Save
    As"`, `"Untitled" is now "notes.txt"`, `closed "..."`, `front: "..."`), so often there is nothing more to look
    at. Otherwise: the title in `list_windows`, a control's `value=` in `ui_tree`, or a `screenshot`. Apps take a
@@ -125,6 +127,8 @@ them to sign in, or when they want to see what you did.
 |---|---|
 | `no session: call session_start first` | Start a session. |
 | `no window title contains "..."` | `list_windows` shows the real titles. |
+| `nothing was clicked: "..." is blocked by the window "..."` | A modal dialog holds the input: answer or close that dialog first. |
+| `the window is minimized` (ui_tree) | `window` with `action: "restore"`, then `ui_tree` again. |
 | `ui_tree` shows only a frame for a browser or Electron window | It is still building its tree; call `ui_tree` again or use `find`. |
 | `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
 | `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |
