@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_ValuePatternId,
+    UIA_MenuControlTypeId, UIA_ValuePatternId,
 };
 
 /// Lines in tree mode: enough for a busy dialog; for more, the agent narrows with depth or find.
@@ -59,6 +59,8 @@ pub struct Tree {
     pub truncated: bool,
     /// The window is minimized: UI Automation shows only its title bar until it is restored.
     pub minimized: bool,
+    /// An open menu lists no items to UI Automation: the agent has to read it on a screenshot and use the keys.
+    pub blind_menu: bool,
 }
 
 #[derive(Default)]
@@ -139,6 +141,9 @@ impl Node {
 
 struct Walk {
     walker: IUIAutomationTreeWalker,
+    /// For elements the control view shows no children for: legacy menus (WinForms tool strip drop-downs) list
+    /// their items only in the raw view.
+    raw: IUIAutomationTreeWalker,
     max_depth: u32,
     find: Option<String>,
     out: String,
@@ -147,6 +152,8 @@ struct Walk {
     truncated: bool,
     path: Vec<String>,
     saw_document: bool,
+    /// Saw a menu that lists no items to UI Automation (legacy WinForms tool strip drop-downs).
+    blind_menu: bool,
     snap: u32,
 }
 
@@ -160,6 +167,20 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
         let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
         let root = uia.ElementFromHandle(HWND(hwnd.0)).map_err(|e| format!("window: {e}"))?;
         let walker = uia.ControlViewWalker().map_err(|e| e.to_string())?;
+        let raw = uia.RawViewWalker().map_err(|e| e.to_string())?;
+        let desktop = uia.GetRootElement().map_err(|e| e.to_string())?;
+        // Popups UI Automation does not already place under the window (it does for owned WinForms drop-downs),
+        // and only ones with something in them: the IME indicator and menu shadows are empty panes.
+        let popups: Vec<IUIAutomationElement> = crate::windows_list::popups_of(hwnd)
+            .into_iter()
+            .filter_map(|p| uia.ElementFromHandle(p).ok())
+            .filter(|e| {
+                let top = walker.GetParentElement(e).ok().is_some_and(|parent| uia.CompareElements(&parent, &desktop).is_ok_and(|b| b.as_bool()));
+                let named = e.CurrentName().is_ok_and(|n| !n.is_empty());
+                let filled = walker.GetFirstChildElement(e).is_ok() || raw.GetFirstChildElement(e).is_ok();
+                top && (named || filled)
+            })
+            .collect();
         let find = find.map(str::to_lowercase).filter(|f| !f.is_empty());
         let mut class = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
@@ -170,6 +191,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
             crate::refs::clear(snap);
             let mut w = Walk {
                 walker: walker.clone(),
+                raw: raw.clone(),
                 max_depth: depth,
                 find: find.clone(),
                 out: String::new(),
@@ -178,8 +200,18 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
                 truncated: false,
                 path: Vec::new(),
                 saw_document: false,
+                blind_menu: false,
                 snap,
             };
+            // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
+            for pe in &popups {
+                if w.find.is_some() {
+                    w.search(pe, 0);
+                } else {
+                    let _ = writeln!(w.out, "(open popup in front of the window:)");
+                    w.visit(pe, 0, 0);
+                }
+            }
             if w.find.is_some() {
                 w.search(&root, 0);
             } else {
@@ -188,7 +220,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
                 let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized });
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -197,13 +229,27 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
 
 impl Walk {
     unsafe fn children(&self, el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
-        let mut out = Vec::new();
-        let mut child = unsafe { self.walker.GetFirstChildElement(el) }.ok();
-        while let Some(c) = child {
-            child = unsafe { self.walker.GetNextSiblingElement(&c) }.ok();
-            out.push(c);
+        let walk = |w: &IUIAutomationTreeWalker| {
+            let mut out = Vec::new();
+            let mut child = unsafe { w.GetFirstChildElement(el) }.ok();
+            while let Some(c) = child {
+                child = unsafe { w.GetNextSiblingElement(&c) }.ok();
+                out.push(c);
+            }
+            out
+        };
+        let out = walk(&self.walker);
+        if out.is_empty() && unsafe { el.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
+            return walk(&self.raw);
         }
         out
+    }
+
+    /// A menu with no items in either view: remember it, so the reply can say how to get past it.
+    unsafe fn note_blind_menu(&mut self, el: &IUIAutomationElement, kids: &[IUIAutomationElement]) {
+        if kids.is_empty() && unsafe { el.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
+            self.blind_menu = true;
+        }
     }
 
     /// Tree mode. `depth` is the shown depth (folded layers do not add to it), `real` the actual nesting.
@@ -230,7 +276,9 @@ impl Walk {
             }
             return;
         }
-        for c in unsafe { self.children(el) } {
+        let kids = unsafe { self.children(el) };
+        unsafe { self.note_blind_menu(el, &kids) };
+        for c in kids {
             unsafe { self.visit(&c, child_depth, real + 1) };
             if self.truncated {
                 return;
@@ -265,7 +313,9 @@ impl Walk {
         if named {
             self.path.push(n.label());
         }
-        for c in unsafe { self.children(el) } {
+        let kids = unsafe { self.children(el) };
+        unsafe { self.note_blind_menu(el, &kids) };
+        for c in kids {
             unsafe { self.search(&c, real + 1) };
             if self.truncated {
                 break;

@@ -129,6 +129,7 @@ them to sign in, or when they want to see what you did.
 | `no window title contains "..."` | `list_windows` shows the real titles. |
 | `nothing was clicked: "..." is blocked by the window "..."` | A modal dialog holds the input: answer or close that dialog first. |
 | `the window is minimized` (ui_tree) | `window` with `action: "restore"`, then `ui_tree` again. |
+| `an open menu here lists no items` (ui_tree) | Some old menus hide their items from UI Automation: read the menu on a `screenshot`, then `key` `down` / `up` and `enter`. Open menus, drop-downs and context menus are otherwise listed first in `ui_tree`. |
 | `ui_tree` shows only a frame for a browser or Electron window | It is still building its tree; call `ui_tree` again or use `find`. |
 | `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
 | `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |

@@ -102,7 +102,7 @@ fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
 /// action); anything else, or a control with none of those, gets a pointer click at the middle of its rectangle.
 pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<String, String> {
     let el = get(r)?;
-    unsafe {
+    let under = unsafe {
         // The control's own window, else the window under its middle: a click there must not "succeed" while a
         // modal dialog holds the input (and a posted BM_CLICK would even get through it).
         let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0));
@@ -119,10 +119,14 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
         if let Some(why) = under.and_then(crate::windows_list::click_blocked) {
             return Err(why);
         }
-    }
+        under
+    };
     note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
+    // An item of an open Win32 menu on the hidden desktop: Invoke answered "invoked" and left the menu open with
+    // nothing run (2026-11-25), so it gets the pointer click below, which does run it.
+    let menu_item = hidden && under.is_some_and(crate::hidden_input::is_menu_window);
     unsafe {
-        if button == Button::Left && !double {
+        if button == Button::Left && !double && !menu_item {
             // A native Win32 button (WinForms ones too): post BM_CLICK and return. UI Automation's Invoke waits for the
             // button's handler, which for a button that opens a modal dialog returns only when the dialog closes, and
             // until then every UI Automation call into that app times out (seen with a Save As dialog, 2026-11-20).

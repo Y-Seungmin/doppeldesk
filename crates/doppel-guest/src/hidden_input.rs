@@ -87,6 +87,11 @@ pub fn is_button(h: HWND) -> bool {
     class_name(h).to_ascii_lowercase().contains("button")
 }
 
+/// An open Win32 menu window (class "#32768": context menus, classic menu bar drop-downs).
+pub fn is_menu_window(h: HWND) -> bool {
+    class_name(h) == "#32768"
+}
+
 /// Click a button control without the pointer and without waiting for what its click does.
 pub fn post_button_click(h: HWND) -> Result<(), String> {
     post(h, BM_CLICK, 0, 0)
@@ -155,7 +160,9 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
         Button::Right => (0x204, 0x2),
         Button::Middle => (0x207, 0x10),
     };
-    let l = make_lparam(p.x, p.y);
+    // An open Win32 menu ("#32768") holds the mouse in screen-capture mode and reads screen coordinates; client
+    // ones land outside it, which closed the menu without running the item (2026-11-25).
+    let l = if is_menu_window(target) { make_lparam(x, y) } else { make_lparam(p.x, p.y) };
     post(target, WM_MOUSEMOVE, 0, l)?;
     post(target, down, mk, l)?;
     post(target, down + 1, 0, l)?;

@@ -238,6 +238,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
             if t.minimized {
                 res.data.insert("minimized".into(), true.into());
             }
+            if t.blind_menu {
+                res.data.insert("blind_menu".into(), true.into());
+            }
         }),
         Action::Window { window, op, rect } => window_ctl::act(&window, op, rect).map(|how| {
             res.data.insert("how".into(), how.into());

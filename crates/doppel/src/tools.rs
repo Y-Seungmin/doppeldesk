@@ -784,6 +784,9 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                     let n = r.data.get("nodes").cloned().unwrap_or_default();
                     text = format!("no control whose name or id contains {f:?} ({n} controls searched)\n");
                 }
+                if r.data.get("blind_menu").and_then(|t| t.as_bool()) == Some(true) {
+                    text.push_str("(an open menu here lists no items to UI Automation: read it on a screenshot and choose with the arrow keys and enter)\n");
+                }
                 if r.data.get("minimized").and_then(|t| t.as_bool()) == Some(true) {
                     text.push_str("(the window is minimized, so UI Automation shows only its title bar: window action=restore first)\n");
                 }

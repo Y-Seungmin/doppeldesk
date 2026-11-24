@@ -65,6 +65,39 @@ pub fn foreground() -> Option<HWND> {
     wins.into_iter().find(|&h| unsafe { !IsIconic(h).as_bool() })
 }
 
+/// Untitled windows of the same program in front of `h`: its open drop-down lists, context menus, combo box lists
+/// and WinForms tool strip drop-downs. They are top-level windows of their own, so reading `h` alone misses them
+/// (a split button's menu stayed invisible, 2026-11-25). Tooltips are left out.
+pub fn popups_of(h: HWND) -> Vec<HWND> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let mut out = Vec::new();
+    for w in visible(false) {
+        if w == h {
+            break; // the rest are behind it
+        }
+        unsafe {
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(w, Some(&mut wpid));
+            let mut r = RECT::default();
+            let sized = GetWindowRect(w, &mut r).is_ok() && r.right - r.left > 4 && r.bottom - r.top > 4;
+            if wpid == pid && sized && GetWindowTextLengthW(w) == 0 && !IsIconic(w).as_bool() && !is_noise(w) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
+/// Untitled windows a program has in front that are not something to act on: tooltips, menu shadows, the input
+/// language indicator (seen in every WinForms app on 2026-11-25) and IME windows.
+fn is_noise(h: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut buf) }.max(0) as usize;
+    let c = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+    ["tooltip", "sysshadow", "inputindicator", "input indicator", "ime"].iter().any(|k| c.contains(k))
+}
+
 fn title_of(h: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0);

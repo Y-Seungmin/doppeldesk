@@ -146,9 +146,30 @@ def run(b):
     item = ref_of(tree2, r'\w+ "Bottom only"')
     if item:
         b.agent("click", ref=item)
+    elif "arrow keys" in tree2:  # the tool said the menu hides its items; the order is on the screenshot
+        b.agent("screenshot", scale=0.5)
+        b.agent("key", keys="down")
+        b.agent("key", keys="down")
+        b.agent("key", keys="enter")
     got = wait(lambda: state(st).get("picked") == "Bottom only", 5)
     b.done(got, None, "picked=%r, split=%s, tree=%s" % (state(st).get("picked"), sp, tree.strip().replace("\n", " / ")[:160]))
     b.agent("key", keys="escape")
+
+    b.task("T17", "a native context menu (right click in a text box): find its item without naming a window, click it")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="bodyText")
+    r = rect_of(tree, r'Edit')
+    b.agent("set_value", ref=ref_of(tree, r'Edit'), value="select me")
+    if r:
+        b.agent("click", x=r[0] + 200, y=r[1] + 200, button="right")
+    time.sleep(0.5)
+    _, tree, _ = b.agent("ui_tree", find="모두 선택")
+    item = ref_of(tree, r'MenuItem "(?:모두 선택|Select All)[^"]*"')
+    if item:
+        b.agent("click", ref=item)
+        time.sleep(0.5)  # an agent's next call comes later than this script's; give the menu time to close
+        b.agent("type_text", text="Q")
+    got = wait(lambda: state(st).get("text") == "Q", 5)
+    b.done(got, None, "item=%s text=%r find=%r" % (item, state(st).get("text"), tree[:80]))
 
     b.task("T5", "a modal Save dialog is open; a click on the window behind must be reported as blocked")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
