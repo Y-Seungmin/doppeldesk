@@ -412,34 +412,41 @@ pub(crate) fn beat_into(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u
 /// How long the shared heartbeat file must show the same beat before another viewer takes it over.
 const SHARED_QUIET: Duration = Duration::from_secs(3);
 
+/// Per shared file: the (viewer, beat) it showed, since when, and whether this viewer has written it yet.
+type SharedSeen = std::collections::HashMap<PathBuf, ((u64, u64), Instant, bool)>;
+
 /// Windows Sandbox shows a file the host creates about 20 s late, so a new viewer's own file is not seen at first.
 /// The shared file of the kind (`view.json` / `view-jpeg.json`) is made before boot and seen at once: the viewer also
-/// beats there while no other live viewer of the kind does. Of two that both want it, the lower id keeps it.
+/// beats there while no other live viewer of the kind does. Of two that both want it, the lower id keeps it. A new
+/// viewer writes it once even so: the guest sends a frame to an id it has not served, and a viewer does not show the
+/// frame that was there when it started (it may be a stopped session's).
 fn beat_shared(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u8]) {
-    use std::collections::HashMap;
+    use std::io::Read;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashMap<PathBuf, ((u64, u64), Instant)>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<SharedSeen>> = Mutex::new(None);
     let path = dir.join(if jpeg { doppel_proto::VIEW_JPEG_NAME } else { VIEW_NAME });
-    let Ok(old) = std::fs::read(&path) else { return }; // never create it: only one made before boot helps
+    // Never create it (only one made before boot helps), and read no more than a heartbeat: the guest can write it.
+    let Ok(f) = std::fs::File::open(&path) else { return };
+    let mut old = Vec::new();
+    if f.take(doppel_proto::VIEW_LEN as u64).read_to_end(&mut old).is_err() {
+        return;
+    }
     let cur = doppel_proto::decode_view(&old);
-    let quiet = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
-        let entry = seen.get_or_insert_with(HashMap::new).entry(path.clone()).or_insert((key, Instant::now()));
-        if entry.0 != key {
-            *entry = (key, Instant::now());
-        }
-        entry.1.elapsed()
-    };
-    if may_share(cur, viewer, quiet) {
-        let _ = write_in_place(&path, raw);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
+    let entry = seen.get_or_insert_with(Default::default).entry(path.clone()).or_insert((key, Instant::now(), false));
+    if entry.0 != key {
+        (entry.0, entry.1) = (key, Instant::now());
+    }
+    if may_share(cur, viewer, entry.1.elapsed(), entry.2) && write_in_place(&path, raw).is_ok() {
+        entry.2 = true;
     }
 }
 
 /// Whether this viewer may beat in the shared file, which holds `cur` (None: idle or unreadable) and has shown that
-/// same beat for `quiet`.
-fn may_share(cur: Option<View>, viewer: u64, quiet: Duration) -> bool {
-    cur.is_none_or(|v| v.viewer == viewer || viewer < v.viewer || quiet > SHARED_QUIET)
+/// same beat for `quiet`; `wrote`: this viewer has written it before.
+fn may_share(cur: Option<View>, viewer: u64, quiet: Duration, wrote: bool) -> bool {
+    !wrote || cur.is_none_or(|v| v.viewer == viewer || viewer < v.viewer || quiet > SHARED_QUIET)
 }
 
 /// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
@@ -456,12 +463,13 @@ mod tests {
     fn shared_heartbeat_file() {
         let other = |viewer| Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false });
         let (fresh, stale) = (Duration::from_secs(1), Duration::from_secs(4));
-        assert!(may_share(None, 7, fresh)); // idle file made before boot
-        assert!(may_share(other(7), 7, fresh)); // already ours
-        assert!(!may_share(other(3), 7, fresh)); // a live viewer with a lower id keeps it
-        assert!(may_share(other(9), 7, fresh)); // the lower id takes it over
-        assert!(may_share(other(3), 7, stale)); // that viewer closed
-        assert!(!may_share(other(0), 7, fresh)); // an older viewer without an id, still beating
+        assert!(may_share(None, 7, fresh, true)); // idle file made before boot
+        assert!(may_share(other(7), 7, fresh, true)); // already ours
+        assert!(!may_share(other(3), 7, fresh, true)); // a live viewer with a lower id keeps it
+        assert!(may_share(other(3), 7, fresh, false)); // ...but a new viewer writes once, to get a frame now
+        assert!(may_share(other(9), 7, fresh, true)); // the lower id takes it over
+        assert!(may_share(other(3), 7, stale, true)); // that viewer closed
+        assert!(!may_share(other(0), 7, fresh, true)); // an older viewer without an id, still beating
     }
 
     #[test]
