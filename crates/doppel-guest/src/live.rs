@@ -147,7 +147,7 @@ impl Viewer {
                 .collect();
             self.peers.retain(|name, _| self.files.contains(name));
         }
-        let mut active: Vec<View> = Vec::new();
+        let mut active: Vec<(Instant, View)> = Vec::new();
         for name in &self.files {
             let Some(v) = crate::read_shared(&dir.join(name)).and_then(|raw| decode_view(&raw)) else {
                 // Unreadable or emptied (or caught mid-write): it is not beating, so it still expires like a closed
@@ -169,11 +169,15 @@ impl Viewer {
             peer.0 = v.beat;
             peer.2 = v;
             if now - peer.1 < VIEWER_TIMEOUT {
-                active.push(v);
+                active.push((peer.1, v));
             } else if now - peer.1 > VIEWER_GONE && is_own_viewer_file(name, self.jpeg) {
                 let _ = std::fs::remove_file(dir.join(name)); // a closed viewer's own file
             }
         }
+        // A viewer that moved (from its own file to a slot) beats in two files for a moment: count its latest only.
+        active.sort_by(|a, b| a.1.viewer.cmp(&b.1.viewer).then(b.0.cmp(&a.0)));
+        active.dedup_by(|later, kept| later.1.viewer != 0 && later.1.viewer == kept.1.viewer);
+        let active: Vec<View> = active.into_iter().map(|(_, v)| v).collect();
         let mut ids: Vec<u64> = active.iter().map(|v| v.viewer).collect();
         ids.sort_unstable();
         ids.dedup();

@@ -430,7 +430,12 @@ fn pick_slot(dir: &std::path::Path, jpeg: bool, viewer: u64) -> Option<usize> {
     use std::sync::Mutex;
     static STATE: Mutex<Option<std::collections::HashMap<PathBuf, Slots>>> = Mutex::new(None);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let s = state.get_or_insert_with(Default::default).entry(dir.join(doppel_proto::viewer_slot(jpeg, 0))).or_default();
+    let state = state.get_or_insert_with(Default::default);
+    let key = dir.join(doppel_proto::viewer_slot(jpeg, 0));
+    if !state.contains_key(&key) {
+        state.retain(|k, _| k.exists()); // forget the slots of sessions that have gone
+    }
+    let s = state.entry(key).or_default();
     let now = Instant::now();
     let mut slots = Vec::with_capacity(doppel_proto::VIEWER_SLOTS);
     for i in 0..doppel_proto::VIEWER_SLOTS {
@@ -461,21 +466,31 @@ fn pick_slot(dir: &std::path::Path, jpeg: bool, viewer: u64) -> Option<usize> {
     s.mine
 }
 
+/// One slot as a viewer sees it: None when the file cannot be used, else what it holds and for how long.
+type SlotSeen = Option<(Option<View>, Duration)>;
+
 /// Which slot to beat in. `slots[i]`: None when the slot file cannot be used, else what it holds (None: idle or
 /// unreadable) and how long it has shown that same beat. A viewer keeps its slot while it shows only its own beats;
 /// when it sees another viewer there (both took it at once), it is the one that saw it that moves, so the two part
 /// even when their reads and writes keep the same order. A free slot is idle, its own, or quiet for SLOT_QUIET; the
-/// search starts at a slot picked by the id, so viewers starting together rarely meet at all.
-fn choose_slot(slots: &[Option<(Option<View>, Duration)>], viewer: u64, mine: Option<usize>) -> Option<usize> {
+/// search starts at a slot picked by the id (`start_slot`), so viewers starting together rarely meet at all.
+fn choose_slot(slots: &[SlotSeen], viewer: u64, mine: Option<usize>) -> Option<usize> {
     let keep = mine.filter(|&i| matches!(slots.get(i), Some(Some((cur, _))) if cur.is_none_or(|v| v.viewer == viewer)));
     if keep.is_some() {
         return keep;
     }
     let n = slots.len().max(1);
-    (0..n).map(|k| (viewer as usize).wrapping_add(k) % n).find(|&i| {
+    let start = start_slot(viewer, n);
+    (0..n).map(|k| (start + k) % n).find(|&i| {
         Some(i) != mine
             && slots.get(i).is_some_and(|s| s.is_some_and(|(cur, quiet)| cur.is_none_or(|v| v.viewer == viewer || quiet > SLOT_QUIET)))
     })
+}
+
+/// Where a viewer starts looking for a free slot. Mixed first: the first id of every process has the same low bits
+/// (`fresh_id` is a 100 ns clock with the low bit set).
+fn start_slot(viewer: u64, n: usize) -> usize {
+    (viewer.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % n.max(1)
 }
 
 /// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
@@ -485,24 +500,37 @@ pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, choose_slot, parse_cell_reply};
+    use super::{SlotSeen, View, choose_slot, parse_cell_reply, start_slot};
     use std::time::Duration;
 
     #[test]
     fn heartbeat_slots() {
         let held = |viewer, secs| Some((Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false }), Duration::from_secs(secs)));
         let idle = Some((None, Duration::ZERO));
-        // Viewer 8 starts its search at slot 8 % 4 = 0, viewer 9 at slot 1.
-        assert_eq!(choose_slot(&[held(3, 1), idle, idle, idle], 8, None), Some(1)); // first free one
-        assert_eq!(choose_slot(&[idle, idle, idle, idle], 9, None), Some(1)); // its own starting slot
-        assert_eq!(choose_slot(&[idle, held(3, 1), held(4, 1), held(5, 1)], 9, None), Some(0)); // wraps round
-        assert_eq!(choose_slot(&[held(3, 4), held(4, 1)], 8, None), Some(0)); // its viewer closed
-        assert_eq!(choose_slot(&[None, idle], 8, None), Some(1)); // an unusable slot is skipped
-        assert_eq!(choose_slot(&[None, None], 8, None), None); // a mailbox from before slots: own file
-        assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], 8, None), None); // all taken: own file
-        assert_eq!(choose_slot(&[held(8, 9), idle], 8, Some(0)), Some(0)); // keeps its own (a still beat is ours)
-        assert_eq!(choose_slot(&[held(9, 0), idle], 8, Some(0)), Some(1)); // another viewer wrote there: it moves on
-        assert_eq!(choose_slot(&[held(3, 0), idle], 8, Some(0)), Some(1)); // whatever that viewer's id
+        // Rotate a 4-slot layout so that it begins at the viewer's starting slot.
+        let v = 0x1234_5678_9abc_def1_u64;
+        let at = |k: usize| (start_slot(v, 4) + k) % 4;
+        let place = |pairs: &[(usize, SlotSeen)]| {
+            let mut slots = [None; 4];
+            for &(k, s) in pairs {
+                slots[at(k)] = s;
+            }
+            slots
+        };
+        assert_eq!(choose_slot(&place(&[(0, idle), (1, idle), (2, idle), (3, idle)]), v, None), Some(at(0))); // its starting slot
+        assert_eq!(choose_slot(&place(&[(0, held(3, 1)), (1, held(4, 1)), (2, idle), (3, idle)]), v, None), Some(at(2))); // next free
+        assert_eq!(choose_slot(&place(&[(0, held(3, 1)), (1, held(4, 1)), (2, held(5, 1)), (3, idle)]), v, None), Some(at(3))); // wraps
+        assert_eq!(choose_slot(&place(&[(0, held(3, 4)), (1, idle)]), v, None), Some(at(0))); // its viewer closed
+        assert_eq!(choose_slot(&place(&[(1, idle)]), v, None), Some(at(1))); // unusable slots are skipped
+        assert_eq!(choose_slot(&[None, None], v, None), None); // a mailbox from before slots: own file
+        assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], v, None), None); // all taken: own file
+        let mine = |s| Some((Some(View { beat: 5, viewer: v, width: 1, height: 1, jpeg: false }), Duration::from_secs(s)));
+        assert_eq!(choose_slot(&[mine(9), idle], v, Some(0)), Some(0)); // keeps its own (a still beat is ours)
+        assert_eq!(choose_slot(&[held(9, 0), idle], v, Some(0)), Some(1)); // another viewer wrote there: it moves on
+        assert_eq!(choose_slot(&[held(3, 0), idle], v, Some(0)), Some(1)); // whatever that viewer's id
+        // First ids of different processes differ only above the low bits; they must not all start at one slot.
+        let starts: std::collections::HashSet<usize> = (1..=16u64).map(|k| start_slot((k << 20) | 1, 4)).collect();
+        assert!(starts.len() > 1, "{starts:?}");
     }
 
     #[test]
