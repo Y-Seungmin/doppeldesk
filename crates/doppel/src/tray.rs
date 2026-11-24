@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
     IsIconic, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
@@ -63,6 +63,8 @@ struct Session {
     colour: (u8, u8, u8),
     /// Milliseconds since its server last asked the guest for something, if it has since the session started.
     idle: Option<u64>,
+    /// Its server has written the agent's name (`agent.txt`): a new session is announced only then.
+    named: bool,
 }
 
 struct State {
@@ -136,7 +138,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CALLBACK => {
                 match (lp.0 as u32) & 0xffff {
                     NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => open_watch(),
-                    WM_CONTEXTMENU => menu(hwnd),
+                    // With NOTIFYICON_VERSION_4 wParam holds where to open it: the icon, also when chosen with the
+                    // keyboard (the pointer may be anywhere then).
+                    WM_CONTEXTMENU => menu(hwnd, POINT { x: (wp.0 & 0xffff) as i16 as i32, y: ((wp.0 >> 16) & 0xffff) as i16 as i32 }),
                     _ => {}
                 }
                 LRESULT(0)
@@ -198,16 +202,19 @@ fn remove_icon(hwnd: HWND) {
 /// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
 fn tick(hwnd: HWND) {
     let mut notice: Option<(String, String)> = None;
+    let mut announced: Vec<PathBuf> = Vec::new();
     let mut nid = base_data(hwnd);
     STATE.with_borrow_mut(|s| {
         let Some(s) = s.as_mut() else { return };
         s.sessions = scan(&s.local);
-        let fresh: Vec<&Session> = s.sessions.iter().filter(|x| !s.known.contains(&x.dir)).collect();
+        let fresh: Vec<&Session> = s.sessions.iter().filter(|x| x.named && !s.known.contains(&x.dir)).collect();
         if !fresh.is_empty() && notify_on() {
             notice = Some(announce(&fresh));
+            announced = fresh.iter().map(|x| x.dir.clone()).collect();
         }
-        // Forget folders that went away, so a session started again in the same folder is announced again.
-        s.known = s.sessions.iter().map(|x| x.dir.clone()).collect();
+        // Forget folders that went away, so a session started again in the same folder is announced again; one
+        // without a name yet is announced once it has one.
+        s.known = s.sessions.iter().filter(|x| x.named || s.known.contains(&x.dir)).map(|x| x.dir.clone()).collect();
         let (colour, strong) = look(&s.sessions);
         if s.look != Some((colour, strong)) {
             let icon = make_icon(colour, strong);
@@ -236,6 +243,12 @@ fn tick(hwnd: HWND) {
     // Fails when the icon was never added (the notification area was not up yet): add it now.
     if nid.uFlags.0 != 0 && unsafe { !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
         add_icon(hwnd);
+        // The notice went nowhere: announce those sessions again on the next tick.
+        STATE.with_borrow_mut(|s| {
+            if let Some(s) = s.as_mut() {
+                s.known.retain(|d| !announced.contains(d));
+            }
+        });
     }
     FREE.with_borrow_mut(|f| {
         for icon in f.drain(..) {
@@ -260,7 +273,7 @@ fn announce(fresh: &[&Session]) -> (String, String) {
     }
 }
 
-fn menu(hwnd: HWND) {
+fn menu(hwnd: HWND, pt: POINT) {
     let sessions = STATE.with_borrow(|s| s.as_ref().map(|s| s.sessions.clone()).unwrap_or_default());
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -284,8 +297,6 @@ fn menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         item(MF_STRING, CMD_QUIT, "끝내기");
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
         // Without this the menu stays open when the person clicks elsewhere.
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None).0 as usize;
@@ -348,14 +359,16 @@ fn scan(local: &Path) -> Vec<Session> {
         if !beat.is_some_and(|age| age < GUEST_GONE) {
             continue;
         }
-        let (agent, colour) = agent_style(&read_small(&dir.join(doppel_proto::AGENT_NAME)));
+        let client = read_small(&dir.join(doppel_proto::AGENT_NAME));
+        let named = !client.trim().is_empty();
+        let (agent, colour) = agent_style(&client);
         // The idle inbox is written before the helper starts: only a later write is an action.
         let idle = modified(&dir.join(doppel_proto::INBOX_NAME))
             .filter(|t| *t > ready)
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .map(|d| d.as_millis() as u64);
         let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
-        out.push(Session { dir, backend, agent, colour, idle });
+        out.push(Session { dir, backend, agent, colour, idle, named });
     }
     out
 }
@@ -574,7 +587,7 @@ mod tests {
     /// `idle` in seconds.
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
-        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000) }
+        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true }
     }
 
     #[test]
