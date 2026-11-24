@@ -16,6 +16,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::Win32::Foundation::HWND;
 use windows::core::BSTR;
 
 /// Snapshots whose refs stay valid: the agent may look at a couple of windows before acting.
@@ -101,6 +102,24 @@ fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
 /// action); anything else, or a control with none of those, gets a pointer click at the middle of its rectangle.
 pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<String, String> {
     let el = get(r)?;
+    unsafe {
+        // The control's own window, else the window under its middle: a click there must not "succeed" while a
+        // modal dialog holds the input (and a posted BM_CLICK would even get through it).
+        let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0));
+        let under = own.or_else(|| {
+            let rc = el.CurrentBoundingRectangle().ok().filter(|rc| rc.right > rc.left && rc.bottom > rc.top)?;
+            let (x, y) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+            if hidden {
+                crate::hidden_input::window_at(x, y)
+            } else {
+                Some(windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y }))
+                    .filter(|h| !h.is_invalid())
+            }
+        });
+        if let Some(why) = under.and_then(crate::windows_list::click_blocked) {
+            return Err(why);
+        }
+    }
     note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
     unsafe {
         if button == Button::Left && !double {
@@ -166,13 +185,56 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
             return Err(format!("{r} is read-only"));
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
+        let told = tell_edit_changed(&el);
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
         let now = p.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-        Ok(if now == value {
-            "value set and read back".into()
+        let base = if now == value {
+            "value set and read back"
         } else {
-            "value set (the control had not reported it yet; ui_tree shows it once the app updates)".into()
-        })
+            "value set (the control had not reported it yet; ui_tree shows it once the app updates)"
+        };
+        Ok(if told { format!("{base}; the app was told it changed") } else { base.into() })
+    }
+}
+
+/// UI Automation sets a Win32 edit box's text with WM_SETTEXT, after which the box tells its window nothing
+/// (multi-line boxes never send EN_CHANGE for it): WinForms raises no TextChanged and the Save As dialog keeps the
+/// old file name and saves under it (seen 2026-11-24). Send the EN_CHANGE a typed change would have sent. A combo
+/// box's own edit (the file name box) is found inside it; its combo box turns this into CBN_EDITCHANGE.
+fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW, GetDlgCtrlID, GetParent, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    const WM_COMMAND: u32 = 0x0111;
+    const EN_CHANGE: usize = 0x0300;
+    fn is_edit(h: HWND) -> bool {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+        let c = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+        c == "edit" || c.contains(".edit.") || c.starts_with("richedit")
+    }
+    fn find_edit(h: HWND, depth: u32) -> Option<HWND> {
+        if is_edit(h) {
+            return Some(h);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut child = unsafe { FindWindowExW(Some(h), None, None, None) }.ok()?;
+        while !child.is_invalid() {
+            if let Some(e) = find_edit(child, depth - 1) {
+                return Some(e);
+            }
+            child = unsafe { FindWindowExW(Some(h), Some(child), None, None) }.ok()?;
+        }
+        None
+    }
+    unsafe {
+        let Some(own) = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0)) else { return false };
+        let Some(edit) = find_edit(own, 2) else { return false };
+        let Ok(parent) = GetParent(edit) else { return false };
+        let id = GetDlgCtrlID(edit) as usize & 0xFFFF;
+        let w = windows::Win32::Foundation::WPARAM((EN_CHANGE << 16) | id);
+        let l = windows::Win32::Foundation::LPARAM(edit.0 as isize);
+        SendMessageTimeoutW(parent, WM_COMMAND, w, l, SMTO_ABORTIFHUNG, 2000, None).0 != 0
     }
 }
 

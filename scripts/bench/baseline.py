@@ -1,0 +1,339 @@
+"""doppeldesk benchmark: tasks taken from what computer-use agents fail at in the community (docs/quality-research.md),
+run on the hidden desktop through MCP. Each task follows the path a careful agent would take; the result is checked
+from outside (the test window writes its state to a file, the test page writes it to its title, files on disk), so
+the score measures the tools, not a model.
+
+Per task: ok (the outcome really happened), honest (what doppeldesk reported matches what happened, where it
+matters), agent calls, agent time, text returned (chars, a token proxy), image bytes, and notes.
+Nothing appears on the user's screen. Run after `cargo build --release`:
+    python -X utf8 scripts/bench/baseline.py [out.json]"""
+import base64, io, json, os, re, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from mcp_sandbox import OUT, Client  # noqa: E402
+from mcp_tools import titles_on_my_desktop, wait  # noqa: E402
+
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+CODE = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Microsoft VS Code", "Code.exe")
+WORK = os.path.join(OUT, "bench")
+PAGE = "file:///" + os.path.join(HERE, "page.html").replace("\\", "/")
+FORM = os.path.join(HERE, "form.ps1")
+
+
+class Bench:
+    def __init__(self):
+        self.c = Client("bench")
+        self.rows, self.cur = [], None
+
+    # --- calls an agent would make (measured) ---
+    def agent(self, name, **args):
+        t0 = time.time()
+        r, imgs = self.c.call(name, **args)
+        ms = (time.time() - t0) * 1000
+        txt = "\n".join(x["text"] for x in r["content"] if x["type"] == "text")
+        if self.cur is not None:
+            self.cur["calls"] += 1
+            self.cur["ms"] += ms
+            self.cur["chars"] += len(txt)
+            self.cur["img_bytes"] += sum(len(i) for i in imgs)
+            self.cur["log"].append("%s %s -> %s" % (name, json.dumps(args, ensure_ascii=False)[:120], txt.replace("\n", " | ")[:220]))
+        return r, txt, imgs
+
+    # --- harness calls (not measured) ---
+    def windows(self):
+        r, _ = self.c.call("list_windows")
+        return json.loads(r["content"][0]["text"]) if not r.get("isError") else []
+
+    def task(self, tid, title):
+        self.cur = {"id": tid, "title": title, "ok": None, "honest": None, "calls": 0, "ms": 0.0, "chars": 0,
+                    "img_bytes": 0, "notes": "", "log": []}
+        self.rows.append(self.cur)
+        print("\n=== %s %s" % (tid, title), flush=True)
+        return self.cur
+
+    def done(self, ok, honest=None, notes=""):
+        self.cur.update(ok=bool(ok), honest=honest, notes=notes)
+        print("--> %s ok=%s honest=%s calls=%d ms=%.0f chars=%d  %s" % (self.cur["id"], ok, honest, self.cur["calls"],
+              self.cur["ms"], self.cur["chars"], notes), flush=True)
+        self.cur = None
+
+
+def state(path):
+    try:
+        return json.loads(open(path, encoding="utf-8-sig").read())
+    except Exception:
+        return {}
+
+
+def ref_of(tree, pattern):
+    m = re.search(r"(@\d+\.\d+) " + pattern, tree)
+    return m.group(1) if m else None
+
+
+def rect_of(tree, pattern):
+    m = re.search(pattern + r'.*?\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree)
+    return tuple(map(int, m.groups())) if m else None
+
+
+def open_form(b, title, minimized=False):
+    st = os.path.join(WORK, title + ".json")
+    if os.path.exists(st):
+        os.remove(st)
+    args = ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", FORM, "-Title", title, "-State", st]
+    if minimized:
+        args.append("-Minimized")
+    b.c.call("launch", command="powershell.exe", args=args)
+    wait(lambda: os.path.exists(st), 30)
+    wait(lambda: any(w["title"] == title for w in b.windows()), 20)
+    return st
+
+
+def page_state(b):
+    w = next((w for w in b.windows() if w["title"].startswith("dd-bench {")), None)
+    if not w:
+        return None
+    t = w["title"]
+    return json.loads(t[t.index("{"): t.rindex("}") + 1])
+
+
+TEXT = "doppeldesk 벤치 ✓ 😀\n둘째 줄 한글 입력\nthird line\twith tab"
+
+
+def run(b):
+    # ---------------- WinForms tasks ----------------
+    st = open_form(b, "dd-bench")
+
+    b.task("T1", "type Korean + emoji + multi-line into a text box, read back")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="bodyText")
+    edit = ref_of(tree, r'Edit')
+    if edit:
+        b.agent("click", ref=edit)
+    b.agent("type_text", text=TEXT)
+    got = wait(lambda: state(st).get("text", "").replace("\r\n", "\n") == TEXT, 5)
+    b.done(got, None, "text=%r" % state(st).get("text", "")[:60])
+
+    b.task("T10", "set_value by ref fires the app's change event")
+    before = state(st).get("changes", 0)
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="bodyText")
+    edit = ref_of(tree, r'Edit')
+    _, txt, _ = b.agent("set_value", ref=edit, value="값 설정됨") if edit else (None, "no ref", None)
+    s = wait(lambda: state(st).get("text") == "값 설정됨" and state(st).get("changes", 0) > before and state(st), 5)
+    b.done(bool(s), None, "changes %s->%s" % (before, state(st).get("changes")))
+
+    b.task("T7", "DPI 125%: coordinate click from ui_tree rect and ref click both hit the button")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
+    r = rect_of(tree, r'Button "Go"')
+    go = ref_of(tree, r'Button "Go"')
+    c0 = state(st).get("clicks", 0)
+    if r:
+        b.agent("click", x=r[0] + r[2] // 2, y=r[1] + r[3] // 2)
+    coord_ok = wait(lambda: state(st).get("clicks", 0) == c0 + 1, 5)
+    if go:
+        b.agent("click", ref=go)
+    ref_ok = wait(lambda: state(st).get("clicks", 0) == c0 + 2, 5)
+    b.done(coord_ok and ref_ok, None, "coord=%s ref=%s rect=%s" % (bool(coord_ok), bool(ref_ok), r))
+
+    b.task("T9", "split button: open the drop-down part and pick an item (not the default action)")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Borders")
+    sp = ref_of(tree, r'\w+ "Borders"')
+    sr = rect_of(tree, r'"Borders"')
+    # A careful agent clicks the arrow at the right edge of the split button.
+    if sr:
+        b.agent("click", x=sr[0] + sr[2] - 4, y=sr[1] + sr[3] // 2)
+    time.sleep(0.5)
+    _, tree2, _ = b.agent("ui_tree", find="Bottom only")
+    item = ref_of(tree2, r'\w+ "Bottom only"')
+    if item:
+        b.agent("click", ref=item)
+    got = wait(lambda: state(st).get("picked") == "Bottom only", 5)
+    b.done(got, None, "picked=%r, split=%s, tree=%s" % (state(st).get("picked"), sp, tree.strip().replace("\n", " / ")[:160]))
+    b.agent("key", keys="escape")
+
+    b.task("T5", "a modal Save dialog is open; a click on the window behind must be reported as blocked")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
+    r = rect_of(tree, r'Button "Go"')
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Save as")
+    sa = ref_of(tree, r'Button "Save as..."')
+    b.agent("click", ref=sa)
+    wait(lambda: any("dd bench save" in w["title"] for w in b.windows()), 10)
+    c0 = state(st).get("clicks", 0)
+    _, txt, _ = b.agent("click", x=r[0] + r[2] // 2, y=r[1] + r[3] // 2)
+    time.sleep(1)
+    clicked = state(st).get("clicks", 0) != c0
+    said_blocked = bool(re.search(r"block|modal|disabled|막|dialog", txt, re.I))
+    b.done(not clicked, said_blocked, "app clicked=%s; reply=%r" % (clicked, txt[:160]))
+
+    b.task("T2", "Save As into a nested folder through the common dialog; the name must not be appended")
+    target = os.path.join(WORK, "a", "b", "report.txt")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if not any("dd bench save" in w["title"] for w in b.windows()):
+        _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Save as")
+        b.agent("click", ref=ref_of(tree, r'Button "Save as..."'))
+        wait(lambda: any("dd bench save" in w["title"] for w in b.windows()), 10)
+    _, tree, _ = b.agent("ui_tree", window="dd bench save", find="name")
+    box = ref_of(tree, r'(?:Edit|ComboBox) "(?:File name|파일 이름)[^"]*"')
+    if box:
+        b.agent("set_value", ref=box, value=target)
+    _, tree, _ = b.agent("ui_tree", window="dd bench save", find="저장")
+    btn = ref_of(tree, r'Button "(?:Save|저장)[^"]*"')
+    if btn:
+        b.agent("click", ref=btn)
+    got = wait(lambda: os.path.exists(target) and state(st).get("saved") == target, 8)
+    b.done(got, None, "saved=%r box=%s btn=%s" % (state(st).get("saved"), box, btn))
+
+    # ---------------- minimised window ----------------
+    st2 = open_form(b, "dd-bench-min", minimized=True)
+    b.task("T6", "a minimised window: find it, fill it, see the change")
+    _, txt, _ = b.agent("list_windows")
+    listed = "dd-bench-min" in txt
+    _, tree, _ = b.agent("ui_tree", window="dd-bench-min", find="bodyText")
+    edit = ref_of(tree, r'Edit')
+    if edit:
+        b.agent("set_value", ref=edit, value="최소화 창")
+    got = wait(lambda: state(st2).get("text") == "최소화 창", 5)
+    b.done(got, None, "listed=%s ref=%s tree=%r" % (listed, edit, tree[:100]))
+
+    # ---------------- consoles ----------------
+    for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),
+                                ("T15b", "cmd", "echo 한글 입력 시험> \"%s\"\n")):
+        out = os.path.join(WORK, tid + ".txt")
+        b.task(tid, "type a Korean command into a %s console window" % shell)
+        if shell == "powershell":
+            b.agent("launch", command="conhost.exe", args=["powershell.exe", "-NoLogo", "-NoProfile"])
+        else:
+            b.agent("launch", command="conhost.exe", args=["cmd.exe", "/k", "chcp 65001>nul"])
+        time.sleep(4)  # the prompt takes a while; keys sent earlier are lost (known)
+        b.agent("type_text", text=cmdline % out)
+        got = wait(lambda: os.path.exists(out) and "한글 입력 시험" in open(out, encoding="utf-8-sig", errors="replace").read(), 6)
+        content = open(out, encoding="utf-8-sig", errors="replace").read().strip() if os.path.exists(out) else None
+        b.done(got, None, "file=%r" % content)
+        b.agent("key", keys="alt+f4")
+
+    # ---------------- Edge ----------------
+    b.task("T11", "open a page in Edge; ui_tree size of the whole window")
+    args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
+            "--disable-sync", "--window-position=40,30", "--window-size=1200,860", "--new-window", PAGE]
+    b.agent("launch", command=EDGE, args=args)
+    up = wait(lambda: page_state(b) is not None, 30)
+    time.sleep(2)
+    _, tree, _ = b.agent("ui_tree", window="dd-bench")
+    lines = tree.count("\n")
+    b.done(bool(up) and lines > 0, None, "%d lines, %d chars" % (lines, len(tree)))
+
+    b.task("T12", "screenshot sizes")
+    _, _, img1 = b.agent("screenshot")
+    _, _, img2 = b.agent("screenshot", scale=0.5)
+    b.done(bool(img1 and img2), None, "full=%d KB, half=%d KB" % (len(img1[0]) // 1024, len(img2[0]) // 1024))
+
+    b.task("T8", "canvas: find the red dot on a screenshot and click it")
+    _, _, img = b.agent("screenshot")
+    dot = None
+    if img:
+        from PIL import Image
+        im = Image.open(io.BytesIO(img[0])).convert("RGB")
+        px = im.load()
+        pts = [(x, y) for y in range(0, im.height, 2) for x in range(0, im.width, 2)
+               if px[x, y][0] > 200 and px[x, y][1] < 60 and px[x, y][2] < 110]
+        if pts:
+            dot = (sum(p[0] for p in pts) // len(pts), sum(p[1] for p in pts) // len(pts))
+    if dot:
+        b.agent("click", x=dot[0], y=dot[1])
+    hit = wait(lambda: (page_state(b) or {}).get("hit") is not None and page_state(b), 5)
+    d = (page_state(b) or {}).get("hit")
+    b.done(d is not None and d <= 8, None, "dot at %s, distance %s css px" % (dot, d))
+
+    b.task("T4", "ctrl+a then type replaces the text in a field (select-all shortcut on our desktop)")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Field")
+    fld = ref_of(tree, r'Edit "Field"')
+    if fld:
+        b.agent("click", ref=fld)
+    b.agent("key", keys="ctrl+a")
+    b.agent("type_text", text="X")
+    got = wait(lambda: (page_state(b) or {}).get("field") == "X", 5)
+    b.done(got, None, "field=%r" % (page_state(b) or {}).get("field"))
+
+    b.task("T13", "a JS alert opens; close it and continue")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Show alert")
+    btn = ref_of(tree, r'Button "Show alert"')
+    if btn:
+        b.agent("click", ref=btn)
+    wait(lambda: (page_state(b) or {}).get("alert") == "open", 5)
+    time.sleep(1)
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="확인")
+    ok_ref = ref_of(tree, r'Button "(?:OK|확인)"')
+    if not ok_ref:
+        _, tree, _ = b.agent("ui_tree", window="dd-bench", find="OK")
+        ok_ref = ref_of(tree, r'Button "(?:OK|확인)"')
+    if ok_ref:
+        b.agent("click", ref=ok_ref)
+    else:
+        b.agent("key", keys="enter")
+    got = wait(lambda: (page_state(b) or {}).get("alert") == "closed", 6)
+    b.done(got, None, "ok ref=%s; find reply=%r" % (ok_ref, tree[:120]))
+    b.agent("key", keys="ctrl+w")
+
+    # ---------------- VS Code (Electron) Save As ----------------
+    b.task("T3", "Save As in VS Code (Electron): name into a nested folder, not appended")
+    target = os.path.join(WORK, "c", "d", "code-report.txt")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    cargs = ["--user-data-dir=" + os.path.join(WORK, "code"), "--extensions-dir=" + os.path.join(WORK, "code-ext"),
+             "--disable-workspace-trust", "--skip-welcome", "--new-window"]
+    b.agent("launch", command=CODE, args=cargs)
+    w = wait(lambda: next((w for w in b.windows() if "Visual Studio Code" in w["title"]), None), 40)
+    time.sleep(6)
+    if w:
+        b.agent("click", x=w["x"] + w["w"] // 2, y=w["y"] + w["h"] // 2)
+    b.agent("key", keys="ctrl+n")
+    time.sleep(1)
+    time.sleep(1)
+    b.agent("type_text", text="from vscode 한글")
+    b.agent("key", keys="ctrl+shift+s")
+    dlg = wait(lambda: next((w for w in b.windows() if re.search(r"Save As|다른 이름으로 저장|저장", w["title"]) and "Visual Studio" not in w["title"]), None), 15)
+    if not dlg:
+        _, _, shot = b.c.call("screenshot", scale=0.5)
+        if shot:
+            open(os.path.join(OUT, "bench-T3.jpg"), "wb").write(shot[0])
+        b.cur["notes"] = "windows: %s" % [w["title"] for w in b.windows()]
+    box = btn = None
+    if dlg:
+        _, tree, _ = b.agent("ui_tree", window=dlg["title"], find="name")
+        box = ref_of(tree, r'(?:Edit|ComboBox) "(?:File name|파일 이름)[^"]*"')
+        if box:
+            b.agent("set_value", ref=box, value=target)
+        _, tree, _ = b.agent("ui_tree", window=dlg["title"], find="저장")
+        btn = ref_of(tree, r'Button "(?:Save|저장)[^"]*"')
+        if btn:
+            b.agent("click", ref=btn)
+    got = wait(lambda: os.path.exists(target), 8)
+    stray = [f for f in os.listdir(os.path.dirname(target)) if f != "code-report.txt"]
+    b.done(got and not stray, None, b.cur["notes"] + " dialog=%s box=%s btn=%s stray=%s" % (dlg and dlg["title"], box, btn, stray))
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(OUT, "bench-baseline.json")
+    shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
+    b = Bench()
+    b.c.call("session_start", backend="hidden")
+    try:
+        run(b)
+    except Exception as e:  # keep what was measured so far
+        if b.cur is not None:
+            b.done(False, None, "harness error: %r" % e)
+        print("harness error:", repr(e), flush=True)
+    finally:
+        leaked = [t for t in titles_on_my_desktop() if "dd-bench" in t or "dd bench" in t]
+        b.c.call("session_stop")
+        b.c.p.stdin.close(); b.c.p.wait(10)
+    json.dump({"when": time.strftime("%Y-%m-%d %H:%M"), "leaked_to_user_desktop": leaked, "tasks": b.rows},
+              open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    shutil.rmtree(os.path.join(WORK, "edge"), ignore_errors=True)
+    shutil.rmtree(os.path.join(WORK, "code"), ignore_errors=True)
+    print("\nwrote", out, "| leaked:", leaked)
+    for r in b.rows:
+        print("%-5s ok=%-5s honest=%-5s calls=%2d %6.0f ms %6d chars %7d img  %s" % (
+            r["id"], r["ok"], r["honest"], r["calls"], r["ms"], r["chars"], r["img_bytes"], r["notes"][:90]))
+
+
+if __name__ == "__main__":
+    main()

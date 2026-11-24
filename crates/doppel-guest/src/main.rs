@@ -187,7 +187,14 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::Key { keys } if hidden => hidden_input::key(&keys),
         Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
         Action::Drag { from_x, from_y, to_x, to_y, button } if hidden => hidden_input::drag((from_x, from_y), (to_x, to_y), button),
-        Action::Click { x, y, button, double } => input::click(x, y, button, double).map_err(|e| e.to_string()),
+        Action::Click { x, y, button, double } => {
+            // Real input: Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
+            let under = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) };
+            match windows_list::click_blocked(under) {
+                Some(why) if !under.is_invalid() => Err(why),
+                _ => input::click(x, y, button, double).map_err(|e| e.to_string()),
+            }
+        }
         Action::TypeText { text } => input::type_text(&text),
         Action::Key { keys } => input::key(&keys),
         Action::Scroll { x, y, dy } => input::scroll(x, y, dy).map_err(|e| e.to_string()),

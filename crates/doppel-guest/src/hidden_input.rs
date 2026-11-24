@@ -129,8 +129,16 @@ fn on_this_desktop(h: HWND) -> bool {
     crate::windows_list::visible(false).contains(&root)
 }
 
+/// The control under screen point (x, y) on this desktop.
+pub fn window_at(x: i32, y: i32) -> Option<HWND> {
+    at_point(x, y).map(|(h, _)| h)
+}
+
 pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    if let Some(why) = crate::windows_list::click_blocked(target) {
+        return Err(why);
+    }
     *LAST_CLICK.lock().unwrap() = target.0 as usize;
     // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
     let root = unsafe { GetAncestor(target, GA_ROOT) };

@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GA_ROOT, GW_ENABLEDPOPUP, GetAncestor, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -61,6 +63,39 @@ pub fn foreground() -> Option<HWND> {
         return Some(fg);
     }
     wins.into_iter().find(|&h| unsafe { !IsIconic(h).as_bool() })
+}
+
+fn title_of(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// Why a click on control `h` would do nothing, when Windows itself would drop it: the control is greyed out, or
+/// its window is disabled because a modal window in front of it holds the input. None when the click can land.
+/// Clicks used to report "clicked" in that case while nothing happened (and a posted BM_CLICK even got through).
+pub fn click_blocked(h: HWND) -> Option<String> {
+    unsafe {
+        let root = GetAncestor(h, GA_ROOT);
+        if root.is_invalid() {
+            return None;
+        }
+        if !IsWindowEnabled(root).as_bool() {
+            let owner = title_of(root);
+            let modal = GetWindow(root, GW_ENABLEDPOPUP).ok().filter(|p| !p.is_invalid() && *p != root).map(title_of);
+            return Some(match modal {
+                Some(m) => format!(
+                    "nothing was clicked: \"{owner}\" is blocked by the window \"{m}\" in front of it (a modal dialog); \
+                     finish or close \"{m}\" first"
+                ),
+                None => format!("nothing was clicked: \"{owner}\" is disabled (a modal window holds the input); see list_windows"),
+            });
+        }
+        if h != root && !IsWindowEnabled(h).as_bool() {
+            return Some("nothing was clicked: that control is disabled (greyed out)".into());
+        }
+        None
+    }
 }
 
 pub fn list() -> Result<Vec<Value>, String> {

@@ -1,0 +1,38 @@
+param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized)
+# A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
+# what really happened without asking doppeldesk.
+Add-Type -AssemblyName System.Windows.Forms
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0 }
+function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
+$f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 820; $f.Height = 560
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
+if ($Minimized) { $f.WindowState = 'Minimized' }
+
+$strip = New-Object Windows.Forms.ToolStrip
+$split = New-Object Windows.Forms.ToolStripSplitButton; $split.Text = 'Borders'; $split.Name = 'bordersSplit'
+$split.Add_ButtonClick({ $s.picked = 'default'; Save-State })
+foreach ($n in 'Thick box', 'Bottom only', 'No border') {
+  $it = New-Object Windows.Forms.ToolStripMenuItem; $it.Text = $n
+  $it.Add_Click({ param($o) $s.picked = $o.Text; Save-State }.GetNewClosure())
+  [void]$split.DropDownItems.Add($it)
+}
+[void]$strip.Items.Add($split)
+
+$t = New-Object Windows.Forms.TextBox; $t.Name = 'bodyText'; $t.Multiline = $true; $t.AcceptsReturn = $true
+$t.ScrollBars = 'Vertical'; $t.Dock = 'Fill'; $t.Font = New-Object Drawing.Font('Malgun Gothic', 12)
+$t.Add_TextChanged({ $s.text = $t.Text; $s.changes++; Save-State })
+
+$panel = New-Object Windows.Forms.FlowLayoutPanel; $panel.Dock = 'Bottom'; $panel.Height = 48
+$go = New-Object Windows.Forms.Button; $go.Text = 'Go'; $go.Name = 'goButton'; $go.Width = 120; $go.Height = 36
+$go.Add_Click({ $s.clicks++; Save-State })
+$sa = New-Object Windows.Forms.Button; $sa.Text = 'Save as...'; $sa.Name = 'saveAsButton'; $sa.Width = 120; $sa.Height = 36
+$sa.Add_Click({
+  $d = New-Object Windows.Forms.SaveFileDialog; $d.Filter = 'Text (*.txt)|*.txt'; $d.Title = 'dd bench save'
+  $d.FileName = 'draft.txt'
+  if ($d.ShowDialog($f) -eq 'OK') { [IO.File]::WriteAllText($d.FileName, $t.Text); $s.saved = $d.FileName } else { $s.saved = 'cancelled' }
+  Save-State
+})
+$panel.Controls.AddRange(@($go, $sa))
+$f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
+Save-State
+[void]$f.ShowDialog()
