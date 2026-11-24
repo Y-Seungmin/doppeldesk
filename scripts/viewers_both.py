@@ -63,6 +63,7 @@ try:
     time.sleep(0.5)
     blank = os.path.join(mb, "view-jpeg-%016x.json" % 0xEE)
     open(blank, "wb").write(b" " * 256)
+    open(os.path.join(mb, "view-jpeg-notes.json"), "wb").write(b" " * 256)  # matches the kind, but is no viewer's own file
     for i in range(4):
         own(True, 0xA1, 900 + i, 1200, 750); own(True, 0xA2, 700 + i, 640, 400)
         own(False, 0xB1, 300 + i, 800, 500); own(False, 0xB2, 400 + i, 480, 300)
@@ -84,6 +85,8 @@ try:
         own(True, 0xA1, 2000 + int(time.time()), 1200, 750)  # keep one viewer beating meanwhile
         time.sleep(1)
     check("an emptied viewer file expires", not os.path.exists(blank), "%.0f s" % (time.time() - t0))
+    kept = [n for n in ("view-jpeg-notes.json", "view-jpeg-slot0.json", "view-six-slot3.json", "view.json") if os.path.exists(os.path.join(mb, n))]
+    check("slots, shared files and other files are never deleted", len(kept) == 4, str(kept))
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("viewers both", "ok" if results and all(results) else "FAILED")

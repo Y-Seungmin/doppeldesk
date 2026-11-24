@@ -399,54 +399,70 @@ pub(crate) fn send_control(
     }
 }
 
-/// This viewer's heartbeat, in its own file (`viewer_file`) so several viewers can watch one session; only where a
-/// session made its mailbox.
+/// This viewer's heartbeat, so several viewers can watch one session: in a slot made before boot (`viewer_slot`),
+/// which a sandbox guest sees at once, or in its own file (`viewer_file`, about 20 s late there) while no slot is
+/// free or the mailbox has none; only where a session made its mailbox.
 pub(crate) fn beat_into(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u8]) {
+    let slot = pick_slot(dir, jpeg, viewer).map(|i| dir.join(doppel_proto::viewer_slot(jpeg, i)));
+    if slot.is_some_and(|path| write_in_place(&path, raw).is_ok()) {
+        return;
+    }
     let path = dir.join(doppel_proto::viewer_file(jpeg, viewer));
     if write_in_place(&path, raw).is_err() && dir.join(VIEW_NAME).exists() {
         let _ = std::fs::write(&path, raw);
     }
-    beat_shared(dir, jpeg, viewer, raw);
 }
 
-/// How long the shared heartbeat file must show the same beat before another viewer takes it over.
-const SHARED_QUIET: Duration = Duration::from_secs(3);
+/// How long a slot must show the same beat before another viewer takes it (its viewer closed).
+const SLOT_QUIET: Duration = Duration::from_secs(3);
 
-/// Per shared file: the (viewer, beat) it showed, since when, and whether this viewer has written it yet.
-type SharedSeen = std::collections::HashMap<PathBuf, ((u64, u64), Instant, bool)>;
+/// What one viewer knows about the slots of one mailbox and kind: the one it holds, and per slot the (viewer, beat)
+/// seen there and since when.
+#[derive(Default)]
+struct Slots {
+    mine: Option<usize>,
+    seen: Vec<((u64, u64), Instant)>,
+}
 
-/// Windows Sandbox shows a file the host creates about 20 s late, so a new viewer's own file is not seen at first.
-/// The shared file of the kind (`view.json` / `view-jpeg.json`) is made before boot and seen at once: the viewer also
-/// beats there while no other live viewer of the kind does. Of two that both want it, the lower id keeps it. A new
-/// viewer writes it once even so: the guest sends a frame to an id it has not served, and a viewer does not show the
-/// frame that was there when it started (it may be a stopped session's).
-fn beat_shared(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u8]) {
+/// The slot this viewer beats in now, or None when none is free (or the mailbox is from before slots).
+fn pick_slot(dir: &std::path::Path, jpeg: bool, viewer: u64) -> Option<usize> {
     use std::io::Read;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<SharedSeen>> = Mutex::new(None);
-    let path = dir.join(if jpeg { doppel_proto::VIEW_JPEG_NAME } else { VIEW_NAME });
-    // Never create it (only one made before boot helps), and read no more than a heartbeat: the guest can write it.
-    let Ok(f) = std::fs::File::open(&path) else { return };
-    let mut old = Vec::new();
-    if f.take(doppel_proto::VIEW_LEN as u64).read_to_end(&mut old).is_err() {
-        return;
+    static STATE: Mutex<Option<std::collections::HashMap<PathBuf, Slots>>> = Mutex::new(None);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = state.get_or_insert_with(Default::default).entry(dir.join(doppel_proto::viewer_slot(jpeg, 0))).or_default();
+    let now = Instant::now();
+    let mut slots = Vec::with_capacity(doppel_proto::VIEWER_SLOTS);
+    for i in 0..doppel_proto::VIEWER_SLOTS {
+        // Never create a slot (only one made before boot helps), and read no more than a heartbeat: the guest can
+        // write these files.
+        let mut raw = Vec::new();
+        let read = std::fs::File::open(dir.join(doppel_proto::viewer_slot(jpeg, i)))
+            .and_then(|f| f.take(doppel_proto::VIEW_LEN as u64).read_to_end(&mut raw));
+        let cur = doppel_proto::decode_view(&raw);
+        let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
+        if s.seen.len() <= i {
+            s.seen.push((key, now));
+        } else if s.seen[i].0 != key {
+            s.seen[i] = (key, now);
+        }
+        slots.push(read.ok().map(|_| (cur, now - s.seen[i].1)));
     }
-    let cur = doppel_proto::decode_view(&old);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
-    let entry = seen.get_or_insert_with(Default::default).entry(path.clone()).or_insert((key, Instant::now(), false));
-    if entry.0 != key {
-        (entry.0, entry.1) = (key, Instant::now());
-    }
-    if may_share(cur, viewer, entry.1.elapsed(), entry.2) && write_in_place(&path, raw).is_ok() {
-        entry.2 = true;
-    }
+    s.mine = choose_slot(&slots, viewer, s.mine);
+    s.mine
 }
 
-/// Whether this viewer may beat in the shared file, which holds `cur` (None: idle or unreadable) and has shown that
-/// same beat for `quiet`; `wrote`: this viewer has written it before.
-fn may_share(cur: Option<View>, viewer: u64, quiet: Duration, wrote: bool) -> bool {
-    !wrote || cur.is_none_or(|v| v.viewer == viewer || viewer < v.viewer || quiet > SHARED_QUIET)
+/// Which slot to beat in. `slots[i]`: None when the slot file is missing, else what it holds (None: idle or
+/// unreadable) and how long it has shown that same beat. A viewer keeps its slot unless one with a lower id wrote
+/// there too (both took it at once); otherwise it takes the first that is idle, its own, or quiet for SLOT_QUIET.
+fn choose_slot(slots: &[Option<(Option<View>, Duration)>], viewer: u64, mine: Option<usize>) -> Option<usize> {
+    let keep = mine.filter(|&i| matches!(slots.get(i), Some(Some((cur, _))) if cur.is_none_or(|v| v.viewer >= viewer)));
+    if keep.is_some() {
+        return keep;
+    }
+    slots.iter().position(|s| {
+        s.is_some_and(|(cur, quiet)| cur.is_none_or(|v| v.viewer == viewer || quiet > SLOT_QUIET))
+    })
 }
 
 /// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
@@ -456,20 +472,21 @@ pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, may_share, parse_cell_reply};
+    use super::{View, choose_slot, parse_cell_reply};
     use std::time::Duration;
 
     #[test]
-    fn shared_heartbeat_file() {
-        let other = |viewer| Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false });
-        let (fresh, stale) = (Duration::from_secs(1), Duration::from_secs(4));
-        assert!(may_share(None, 7, fresh, true)); // idle file made before boot
-        assert!(may_share(other(7), 7, fresh, true)); // already ours
-        assert!(!may_share(other(3), 7, fresh, true)); // a live viewer with a lower id keeps it
-        assert!(may_share(other(3), 7, fresh, false)); // ...but a new viewer writes once, to get a frame now
-        assert!(may_share(other(9), 7, fresh, true)); // the lower id takes it over
-        assert!(may_share(other(3), 7, stale, true)); // that viewer closed
-        assert!(!may_share(other(0), 7, fresh, true)); // an older viewer without an id, still beating
+    fn heartbeat_slots() {
+        let held = |viewer, secs| Some((Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false }), Duration::from_secs(secs)));
+        let idle = Some((None, Duration::ZERO));
+        assert_eq!(choose_slot(&[held(3, 1), idle, idle], 7, None), Some(1)); // first free one
+        assert_eq!(choose_slot(&[held(3, 4), idle], 7, None), Some(0)); // its viewer closed
+        assert_eq!(choose_slot(&[None, idle], 7, None), Some(1)); // a missing slot is skipped
+        assert_eq!(choose_slot(&[None, None], 7, None), None); // a mailbox from before slots: own file
+        assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], 7, None), None); // all taken: own file
+        assert_eq!(choose_slot(&[held(7, 9), idle], 7, Some(0)), Some(0)); // keeps its own (a still beat is ours)
+        assert_eq!(choose_slot(&[held(9, 0), idle], 7, Some(0)), Some(0)); // took it at once with a higher id: keeps it
+        assert_eq!(choose_slot(&[held(3, 0), idle], 7, Some(0)), Some(1)); // ...with a lower id: moves on
     }
 
     #[test]

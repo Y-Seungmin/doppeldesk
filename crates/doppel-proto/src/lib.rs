@@ -32,10 +32,26 @@ pub const VIEW_JPEG_NAME: &str = "view-jpeg.json";
 pub const LIVE_JPEG_META_NAME: &str = "live-jpeg.json";
 
 /// The heartbeat file of one viewer (`jpeg`: a window viewer), so several of a kind can watch at once: each beats in
-/// its own file and the guest serves them all. `view.json` / `view-jpeg.json` are still read: older viewers beat there,
-/// and so does one current viewer of the kind, because its own file reaches a sandbox guest about 20 s late.
+/// its own file and the guest serves them all. `view.json` / `view-jpeg.json` are still read, for older viewers.
+/// A viewer uses its own file only when no slot (`viewer_slot`) is free: a sandbox guest sees it about 20 s late.
 pub fn viewer_file(jpeg: bool, viewer: u64) -> String {
     format!("view-{}-{viewer:016x}.json", if jpeg { "jpeg" } else { "six" })
+}
+
+/// Heartbeat slots per viewer kind, made idle with the mailbox before boot, so a viewer's beats reach a sandbox guest
+/// at once (a file the host creates there shows up about 20 s late). A viewer takes a free one.
+pub const VIEWER_SLOTS: usize = 4;
+pub fn viewer_slot(jpeg: bool, slot: usize) -> String {
+    format!("view-{}-slot{slot}.json", if jpeg { "jpeg" } else { "six" })
+}
+
+/// Whether `name` is one viewer's own file (`viewer_file`): the guest deletes those once their viewer is gone, never
+/// a slot or any other file.
+pub fn is_own_viewer_file(name: &str, jpeg: bool) -> bool {
+    let prefix = if jpeg { "view-jpeg-" } else { "view-six-" };
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Whether `name` is a heartbeat file of the viewer kind (`viewer_file`, or the older shared one).
@@ -457,6 +473,10 @@ mod tests {
         assert!(is_viewer_file(&s, false) && !is_viewer_file(&s, true));
         assert!(is_viewer_file("view.json", false) && is_viewer_file("view-jpeg.json", true));
         assert!(!is_viewer_file("view-jpeg.json", false) && !is_viewer_file("live.json", false));
+        assert!(is_viewer_file(&viewer_slot(true, 3), true) && is_viewer_file(&viewer_slot(false, 0), false));
+        assert!(is_own_viewer_file(&j, true) && !is_own_viewer_file(&j, false));
+        assert!(!is_own_viewer_file(&viewer_slot(true, 0), true) && !is_own_viewer_file("view-jpeg.json", true));
+        assert!(!is_own_viewer_file("view-jpeg-notes.json", true));
     }
 
     #[test]

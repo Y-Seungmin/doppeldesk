@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use doppel_proto::{LastAction, Live, VIEW_JPEG_NAME, VIEW_NAME, View, decode_view, is_viewer_file, live_file, live_meta_name};
+use doppel_proto::{LastAction, Live, View, decode_view, is_own_viewer_file, is_viewer_file, live_file, live_meta_name};
 
 use crate::{capture, sixel};
 
@@ -153,7 +153,7 @@ impl Viewer {
                 // Unreadable or emptied (or caught mid-write): it is not beating, so it still expires like a closed
                 // viewer's file instead of being read again every tick for ever.
                 let peer = self.peers.entry(name.clone()).or_insert((0, now, View::default()));
-                if now - peer.1 > VIEWER_GONE && name != VIEW_NAME && name != VIEW_JPEG_NAME {
+                if now - peer.1 > VIEWER_GONE && is_own_viewer_file(name, self.jpeg) {
                     let _ = std::fs::remove_file(dir.join(name));
                 }
                 continue;
@@ -169,7 +169,7 @@ impl Viewer {
             peer.2 = v;
             if now - peer.1 < VIEWER_TIMEOUT {
                 active.push(v);
-            } else if now - peer.1 > VIEWER_GONE && name != VIEW_NAME && name != VIEW_JPEG_NAME {
+            } else if now - peer.1 > VIEWER_GONE && is_own_viewer_file(name, self.jpeg) {
                 let _ = std::fs::remove_file(dir.join(name)); // a closed viewer's own file
             }
         }

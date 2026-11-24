@@ -2,7 +2,7 @@
 window messages a person's input would produce (with ctrl held in that window's thread keyboard state only), then
 reads the test form back through MCP. Hidden desktop; a doppel watch window appears on your screen for ~20 s.
 Run after `cargo build --release`: python scripts/watch_control.py"""
-import ctypes, json, os, subprocess, sys, time
+import ctypes, json, os, re, subprocess, sys, time
 from ctypes import wintypes as w
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -81,10 +81,13 @@ try:
     wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
     time.sleep(1)
 
-    # The window also beats in view-jpeg.json, made before boot: a sandbox guest sees its own new file ~20 s late.
-    shared = lambda: json.loads(open(os.path.join(mb, "view-jpeg.json"), "rb").read().decode().strip() or "{}")
-    b0 = shared(); time.sleep(1.5); b1 = shared()
-    check("the window beats in the shared view-jpeg.json too", b1.get("viewer") and b1.get("viewer") == b0.get("viewer") and b1.get("beat", 0) > b0.get("beat", 0), str(b1))
+    # The window beats in a slot made before boot (a sandbox guest sees a file the host creates ~20 s late), not in a
+    # file of its own. Exactly one slot beats: another doppel watch running on this PC would make this fail, not pass.
+    slot = lambda i: json.loads(open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "rb").read().decode().strip() or "{}")
+    b0 = [slot(i) for i in range(4)]; time.sleep(1.5); b1 = [slot(i) for i in range(4)]
+    beating = [i for i in range(4) if b1[i].get("viewer") and b1[i].get("beat", 0) > b0[i].get("beat", 0)]
+    own = [n for n in os.listdir(mb) if re.fullmatch(r"view-jpeg-[0-9a-f]{16}\.json", n)]
+    check("the window beats in one slot made before boot, no file of its own", len(beating) == 1 and not own, "slots %s, own %s" % (beating, own))
 
     # Without control, a click on the picture does nothing on the agent desktop.
     tree = c.call("ui_tree", window="doppel")[0]["content"][0]["text"]
