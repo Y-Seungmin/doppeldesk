@@ -49,13 +49,7 @@ fn vm_left_over() -> Result<bool, String> {
 }
 
 fn any_running(names: &[&str]) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the tray has no console: no window flashing up every few seconds
-    let out = Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("tasklist: {e}"))?;
+    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().map_err(|e| format!("tasklist: {e}"))?;
     if !out.status.success() {
         return Err(format!("tasklist failed ({})", out.status));
     }

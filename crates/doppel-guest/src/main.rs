@@ -60,6 +60,15 @@ fn main() {
         let dir = dir.clone();
         std::thread::spawn(move || live::run(dir, hidden));
     }
+    {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            loop {
+                put(&dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::json!({ "session": session }));
+                std::thread::sleep(doppel_proto::GUEST_BEAT);
+            }
+        });
+    }
     // A reply (and a viewer ack) whose file could not be written yet. The request is done (`done` moved on), so it is
     // not run again; only posting is retried, until it works or the host moves on to a newer request.
     let mut unsent: Option<Response> = None;

@@ -40,8 +40,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const ICON_ID: u32 = 1;
 /// A session counts as working while its last action is this recent.
 const BUSY: Duration = Duration::from_secs(15);
-/// Checking whether a Windows Sandbox runs starts tasklist: not every second.
-const SANDBOX_CHECK: Duration = Duration::from_secs(5);
+/// A guest whose beat (`guest-alive.json`) is older than this has gone.
+const GUEST_GONE: Duration = Duration::from_secs(10);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("doppeldesk");
 const OWN_KEY: PCWSTR = w!("Software\\doppeldesk");
@@ -70,7 +70,6 @@ struct State {
     sessions: Vec<Session>,
     /// Folders already announced (or there when the tray started), so each new session is announced once.
     known: Vec<PathBuf>,
-    sandbox: (bool, Option<Instant>),
     look: Option<((u8, u8, u8), bool)>,
     icon: Option<HICON>,
     tip: String,
@@ -90,8 +89,8 @@ pub fn run() -> Result<(), String> {
         }
         let _ = FreeConsole();
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
-        let mut st = State { local, sessions: Vec::new(), known: Vec::new(), sandbox: (false, None), look: None, icon: None, tip: String::new() };
-        st.sessions = scan(&st.local, &mut st.sandbox);
+        let mut st = State { local, sessions: Vec::new(), known: Vec::new(), look: None, icon: None, tip: String::new() };
+        st.sessions = scan(&st.local);
         st.known = st.sessions.iter().map(|s| s.dir.clone()).collect();
         STATE.with_borrow_mut(|s| *s = Some(st));
 
@@ -202,7 +201,7 @@ fn tick(hwnd: HWND) {
     let mut nid = base_data(hwnd);
     STATE.with_borrow_mut(|s| {
         let Some(s) = s.as_mut() else { return };
-        s.sessions = scan(&s.local, &mut s.sandbox);
+        s.sessions = scan(&s.local);
         let fresh: Vec<&Session> = s.sessions.iter().filter(|x| !s.known.contains(&x.dir)).collect();
         if !fresh.is_empty() && notify_on() {
             notice = Some(announce(&fresh));
@@ -334,9 +333,9 @@ fn open_watch() {
     }
 }
 
-/// The running sessions: their helper reported ready and their MCP server still runs (a hidden desktop's folder is
-/// named by it, a Sandbox's mailbox has `server.pid`), and for the Sandbox, a Windows Sandbox runs.
-fn scan(local: &Path, sandbox: &mut (bool, Option<Instant>)) -> Vec<Session> {
+/// The running sessions: their helper reported ready and still beats, and their MCP server still runs (a hidden
+/// desktop's folder is named by it, a Sandbox's mailbox has `server.pid`).
+fn scan(local: &Path) -> Vec<Session> {
     let mut out = Vec::new();
     for (name, dir) in crate::view::session_dirs(local) {
         let Some(ready) = modified(&dir.join(doppel_proto::READY_NAME)) else { continue };
@@ -345,13 +344,9 @@ fn scan(local: &Path, sandbox: &mut (bool, Option<Instant>)) -> Vec<Session> {
         if !server.is_some_and(crate::hidden::process_alive) {
             continue;
         }
-        if hidden.is_none() {
-            if sandbox.1.is_none_or(|t| t.elapsed() > SANDBOX_CHECK) {
-                *sandbox = (crate::sandbox::running().unwrap_or(false), Some(Instant::now()));
-            }
-            if !sandbox.0 {
-                continue;
-            }
+        let beat = modified(&dir.join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|t| SystemTime::now().duration_since(t).ok());
+        if !beat.is_some_and(|age| age < GUEST_GONE) {
+            continue;
         }
         let (agent, colour) = agent_style(&read_small(&dir.join(doppel_proto::AGENT_NAME)));
         // The idle inbox is written before the helper starts: only a later write is an action.

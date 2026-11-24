@@ -96,10 +96,11 @@ try:
     for h in windows_of("DoppeldeskWatch"):
         u.PostMessageW(h, WM_CLOSE, 0, 0)
 
-    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10); c = None
+    c.call("session_stop")
     time.sleep(1.5)
-    after = [t for t, _ in menu_lines(tray)]
+    after = [t for t, _ in menu_lines(tray)]  # the server still runs: session_stop alone must take it off
     check("a stopped session leaves the menu", after and after[0] == "돌고 있는 세션 없음", str(after))
+    c.p.stdin.close(); c.p.wait(10); c = None
 
     u.PostMessageW(tray, WM_CLOSE, 0, 0)
     tray_p.wait(10)

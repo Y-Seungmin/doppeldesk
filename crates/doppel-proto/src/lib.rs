@@ -71,6 +71,10 @@ pub const AGENT_NAME: &str = "agent.txt";
 /// The MCP server's process id, written with a Sandbox session's mailbox: its `ready.json` stays behind when the
 /// session ends, so the tray counts the session as running only while this process lives.
 pub const SERVER_PID_NAME: &str = "server.pid";
+/// Rewritten by the guest every GUEST_BEAT while it runs (guest -> host is not delayed), so the tray can tell an agent's
+/// Sandbox still running from one the person opened by hand after closing the agent's.
+pub const GUEST_ALIVE_NAME: &str = "guest-alive.json";
+pub const GUEST_BEAT: std::time::Duration = std::time::Duration::from_secs(2);
 pub const CTL_NAME: &str = "ctl.json";
 pub const CTL_ACK_NAME: &str = "ctl-ack.json";
 
