@@ -38,6 +38,20 @@ the wheel and your keys go to the agent desktop (a click or drag is sent when yo
 keeps working through MCP meanwhile, so agree who is driving. Colours are reduced to 216, so
 it is for following along, not for reading fine print; the agent's own screenshots are full-quality JPEG.
 
+To keep an eye on the agents without a window open:
+
+```
+doppel tray
+```
+
+puts an icon in the notification area. Its colour says what is going on: the colour of the agent that acted last
+while it works, lighter once it has gone quiet, and a grey outline when no agent has a session. A click opens the
+`doppel watch` window (or brings it forward); the menu lists the sessions with their agent, backend and when each
+last acted, and has switches for a notice when a new session starts and for starting the tray when Windows starts
+(a `doppeldesk` entry under the user's Run key). Sessions belong to the agents' MCP servers, so the tray only
+watches; it never stops one. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
+the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
+
 ## Launching apps on the hidden desktop
 
 The hidden desktop shares your session, so a program that is already running on your desktop takes over new
@@ -85,6 +99,7 @@ scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_
 scripts/view_frames.py   the viewer's frames, without a terminal
 scripts/view_control.py  control from doppel view, run inside a pseudo console (ConPTY)
 scripts/watch_control.py control from the doppel watch window
+scripts/tray.py          the tray icon: its menu, a click opening the viewer, quitting
 scripts/viewers_both.py  several viewers of both kinds on one session
 scripts/mcp_dialog.py    a Save As dialog driven through MCP
 scripts/soak.py          N mixed actions, watching for leaks

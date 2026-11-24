@@ -142,7 +142,7 @@ pub(crate) struct Source {
 }
 
 /// The Sandbox mailbox and one per hidden-desktop server (`hidden/<pid>/mailbox`), wherever a session made one.
-fn session_dirs(local: &std::path::Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn session_dirs(local: &std::path::Path) -> Vec<(String, PathBuf)> {
     let mut out = vec![("sandbox".to_string(), local.join("sandbox").join("mailbox"))];
     if let Ok(entries) = std::fs::read_dir(local.join("hidden")) {
         for e in entries.flatten() {

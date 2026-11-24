@@ -1,0 +1,113 @@
+"""The tray icon end to end, without touching the real keyboard or mouse: the test posts the messages the notification
+area would send (a click on the icon, the menu key) and reads the tray's menu back. On your screen: the icon in the
+notification area for ~20 s, one notice ("tray-test ... 열었음") and a doppel watch window for a moment. It never
+touches the Windows start-up setting. Run after `cargo build --release`: python scripts/tray.py"""
+import ctypes, os, subprocess, sys, time
+from ctypes import wintypes as w
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_sandbox import DOPPEL, Client  # noqa: E402
+from mcp_tools import FORM, form, wait  # noqa: E402
+
+u = ctypes.windll.user32
+shell = ctypes.windll.shell32
+u.FindWindowW.restype = w.HWND
+u.SendMessageW.restype = ctypes.c_ssize_t
+u.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+u.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
+u.GetMenuItemCount.argtypes = [w.HMENU]
+u.GetMenuState.argtypes = [w.HMENU, w.UINT, w.UINT]
+WM_APP, WM_CONTEXTMENU, WM_CANCELMODE, WM_CLOSE, MN_GETHMENU = 0x8000, 0x007B, 0x001F, 0x0010, 0x01E1
+NIN_SELECT, MF_BYPOSITION, MF_GRAYED = 0x400, 0x400, 0x1
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print("%-4s %s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("guidItem", ctypes.c_byte * 16)]
+
+
+def icon_shown(h):
+    ident = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), h, 1)
+    r = w.RECT()
+    return shell.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(r)) == 0
+
+
+def windows_of(cls):
+    out = []
+    def cb(h, _):
+        name = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(h, name, 64)
+        if name.value == cls and u.IsWindowVisible(h):
+            out.append(h)
+        return True
+    u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
+    return out
+
+
+def menu_lines(tray):
+    """Open the tray's menu, read its items (text, greyed), close it again."""
+    u.PostMessageW(tray, WM_APP + 1, 0, WM_CONTEXTMENU)
+    popup = wait(lambda: (windows_of("#32768") or [None])[0], 5)
+    hmenu = u.SendMessageW(popup, MN_GETHMENU, 0, 0)
+    items = []
+    for i in range(u.GetMenuItemCount(hmenu)):
+        buf = ctypes.create_unicode_buffer(256)
+        u.GetMenuStringW(hmenu, i, buf, 256, MF_BYPOSITION)
+        items.append((buf.value, bool(u.GetMenuState(hmenu, i, MF_BYPOSITION) & MF_GRAYED)))
+    u.PostMessageW(tray, WM_CANCELMODE, 0, 0)
+    wait(lambda: not windows_of("#32768") or None, 5)
+    return items
+
+
+if u.FindWindowW("DoppeldeskTray", None):
+    sys.exit("a doppel tray is already running; quit it from its menu first")
+tray_p = subprocess.Popen([DOPPEL, "tray"])
+c = None
+try:
+    tray = wait(lambda: u.FindWindowW("DoppeldeskTray", None) or None, 10)
+    check("the icon is in the notification area", wait(lambda: icon_shown(tray) or None, 5))
+    second = subprocess.run([DOPPEL, "tray"], timeout=10)
+    check("a second tray quits at once", second.returncode == 0 and tray_p.poll() is None)
+
+    before = [t for t, _ in menu_lines(tray)]
+    check("no session: the menu says so", before and before[0] == "돌고 있는 세션 없음", str(before))
+    check("the menu has its commands", all(x in before for x in ("보기 창 열기", "새 세션 알림", "Windows 시작할 때 켜기", "끝내기")), str(before))
+
+    c = Client("tray-test")
+    c.call("session_start", backend="hidden")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
+    wait(lambda: form(c), 30)
+    time.sleep(1.5)  # the tray looks once a second
+    lines = [t for t, grey in menu_lines(tray) if not grey]
+    mine = [t for t in lines if t.startswith("tray-test")]
+    check("the session is listed with its agent, backend and work", len(mine) == 1 and "숨은 데스크탑" in mine[0] and "작업 중" in mine[0], str(lines))
+
+    u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
+    check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
+    u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)
+    time.sleep(1.5)
+    check("another click brings it forward instead of opening a second", len(windows_of("DoppeldeskWatch")) == 1)
+    for h in windows_of("DoppeldeskWatch"):
+        u.PostMessageW(h, WM_CLOSE, 0, 0)
+
+    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10); c = None
+    time.sleep(1.5)
+    after = [t for t, _ in menu_lines(tray)]
+    check("a stopped session leaves the menu", after and after[0] == "돌고 있는 세션 없음", str(after))
+
+    u.PostMessageW(tray, WM_CLOSE, 0, 0)
+    tray_p.wait(10)
+    check("quitting takes the icon away", tray_p.returncode == 0 and not icon_shown(tray))
+finally:
+    if c:
+        c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
+    if tray_p.poll() is None:
+        tray_p.kill()
+print("tray", "ok" if results and all(results) else "FAILED")
+sys.exit(0 if results and all(results) else 1)

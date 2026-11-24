@@ -134,7 +134,7 @@ fn remove_stale(all: &std::path::Path) {
     }
 }
 
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     const STILL_ACTIVE: u32 = 259;
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };

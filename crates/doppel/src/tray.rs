@@ -1,0 +1,603 @@
+//! `doppel tray`: an icon in the taskbar's notification area for the person beside the agents. Its colour says
+//! whether an agent is using its desktop (the agent's colour while it acts, faded when it has gone quiet, grey with
+//! no session); a click opens the window viewer (`doppel watch`), the menu lists the sessions with when each last
+//! acted, and a new session can pop up a notice. Sessions are found the way the viewers find them (the mailbox
+//! folders); a session's last action is when its server last wrote `inbox.json`. Sessions belong to the agents'
+//! MCP servers, so the tray never stops one.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
+use windows::Win32::System::Console::FreeConsole;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
+    IsIconic, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_NULL, WM_TIMER, WNDCLASSW,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::watch::agent_style;
+
+const CALLBACK: u32 = WM_APP + 1;
+/// The icon chosen with the keyboard (NIN_SELECT | NINF_KEY).
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const ICON_ID: u32 = 1;
+/// A session counts as working while its last action is this recent.
+const BUSY: Duration = Duration::from_secs(15);
+/// Checking whether a Windows Sandbox runs starts tasklist: not every second.
+const SANDBOX_CHECK: Duration = Duration::from_secs(5);
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("doppeldesk");
+const OWN_KEY: PCWSTR = w!("Software\\doppeldesk");
+const NOTIFY_VALUE: PCWSTR = w!("TrayNotify");
+const GREY: (u8, u8, u8) = (140, 140, 140);
+
+const CMD_WATCH: usize = 1;
+const CMD_NOTIFY: usize = 2;
+const CMD_AUTOSTART: usize = 3;
+const CMD_QUIT: usize = 4;
+const CMD_SESSION: usize = 100;
+
+/// One running session as the tray shows it.
+#[derive(Clone, Debug, PartialEq)]
+struct Session {
+    dir: PathBuf,
+    backend: &'static str,
+    agent: String,
+    colour: (u8, u8, u8),
+    /// Seconds since its server last asked the guest for something, if known.
+    idle: Option<u64>,
+}
+
+struct State {
+    local: PathBuf,
+    sessions: Vec<Session>,
+    /// Folders already announced (or there when the tray started), so each new session is announced once.
+    known: Vec<PathBuf>,
+    sandbox: (bool, Option<Instant>),
+    look: Option<((u8, u8, u8), bool)>,
+    icon: Option<HICON>,
+    tip: String,
+}
+
+thread_local! {
+    static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        // One tray per user session. Started by Windows at sign-in it has a console of its own: let it go.
+        let mutex = CreateMutexW(None, true, w!("Local\\doppeldesk-tray")).map_err(|e| e.to_string())?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return Ok(());
+        }
+        let _ = FreeConsole();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
+        let mut st = State { local, sessions: Vec::new(), known: Vec::new(), sandbox: (false, None), look: None, icon: None, tip: String::new() };
+        st.sessions = scan(&st.local, &mut st.sandbox);
+        st.known = st.sessions.iter().map(|s| s.dir.clone()).collect();
+        STATE.with_borrow_mut(|s| *s = Some(st));
+
+        let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let class = w!("DoppeldeskTray");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc);
+        // A plain window that is never shown: the notification area and the menu need one.
+        let hwnd = CreateWindowExW(Default::default(), class, w!("doppeldesk"), Default::default(), 0, 0, 0, 0, None, None, Some(instance.into()), None)
+            .map_err(|e| e.to_string())?;
+        add_icon(hwnd);
+        SetTimer(Some(hwnd), 1, 1000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = CloseHandle(mutex);
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        // Explorer restarted: the notification area is new and empty.
+        static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let created = *TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
+        if msg == created && created != 0 {
+            STATE.with_borrow_mut(|s| {
+                if let Some(s) = s.as_mut() {
+                    s.look = None;
+                    s.tip.clear();
+                }
+            });
+            add_icon(hwnd);
+            return LRESULT(0);
+        }
+        match msg {
+            WM_TIMER => {
+                tick(hwnd);
+                LRESULT(0)
+            }
+            CALLBACK => {
+                match (lp.0 as u32) & 0xffff {
+                    NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => open_watch(),
+                    WM_CONTEXTMENU => menu(hwnd),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                remove_icon(hwnd);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn base_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID, ..Default::default() }
+}
+
+fn add_icon(hwnd: HWND) {
+    let mut nid = base_data(hwnd);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid.uCallbackMessage = CALLBACK;
+    STATE.with_borrow_mut(|s| {
+        if let Some(s) = s.as_mut() {
+            let (colour, strong) = look(&s.sessions);
+            let icon = make_icon(colour, strong);
+            nid.hIcon = icon.unwrap_or_default();
+            let tip = tip(&s.sessions);
+            fill(&mut nid.szTip, &tip);
+            if let Some(old) = std::mem::replace(&mut s.icon, icon) {
+                unsafe { let _ = DestroyIcon(old); }
+            }
+            s.look = Some((colour, strong));
+            s.tip = tip;
+        }
+    });
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
+}
+
+fn remove_icon(hwnd: HWND) {
+    let nid = base_data(hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
+fn tick(hwnd: HWND) {
+    let mut notice: Option<(String, String)> = None;
+    let mut nid = base_data(hwnd);
+    STATE.with_borrow_mut(|s| {
+        let Some(s) = s.as_mut() else { return };
+        s.sessions = scan(&s.local, &mut s.sandbox);
+        let fresh: Vec<&Session> = s.sessions.iter().filter(|x| !s.known.contains(&x.dir)).collect();
+        if let Some(first) = fresh.first().filter(|_| notify_on()) {
+            notice = Some((format!("{}가 자기 데스크탑을 열었음", first.agent), format!("{} · 눌러서 보기 창 열기", first.backend)));
+        }
+        // Forget folders that went away, so a session started again in the same folder is announced again.
+        s.known = s.sessions.iter().map(|x| x.dir.clone()).collect();
+        let (colour, strong) = look(&s.sessions);
+        if s.look != Some((colour, strong)) {
+            let icon = make_icon(colour, strong);
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = icon.unwrap_or_default();
+            if let Some(old) = std::mem::replace(&mut s.icon, icon) {
+                // The shell copies the icon on NIM_MODIFY; the old one is freed after that, below.
+                let old_icon = old;
+                notice_free(old_icon);
+            }
+            s.look = Some((colour, strong));
+        }
+        let tip = tip(&s.sessions);
+        if tip != s.tip {
+            nid.uFlags |= NIF_TIP | NIF_SHOWTIP;
+            fill(&mut nid.szTip, &tip);
+            s.tip = tip;
+        }
+    });
+    if let Some((title, body)) = notice {
+        nid.uFlags |= NIF_INFO;
+        fill(&mut nid.szInfoTitle, &title);
+        fill(&mut nid.szInfo, &body);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    }
+    if nid.uFlags.0 != 0 {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+    FREE.with_borrow_mut(|f| {
+        for icon in f.drain(..) {
+            unsafe { let _ = DestroyIcon(icon); }
+        }
+    });
+}
+
+thread_local! {
+    static FREE: std::cell::RefCell<Vec<HICON>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn notice_free(icon: HICON) {
+    FREE.with_borrow_mut(|f| f.push(icon));
+}
+
+fn menu(hwnd: HWND) {
+    let sessions = STATE.with_borrow(|s| s.as_ref().map(|s| s.sessions.clone()).unwrap_or_default());
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let item = |flags, id: usize, text: &str| {
+            let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
+        };
+        if sessions.is_empty() {
+            item(MF_STRING | MF_GRAYED, 0, "돌고 있는 세션 없음");
+        }
+        for (i, line) in sessions.iter().map(session_line).enumerate() {
+            item(MF_STRING, CMD_SESSION + i, &line);
+        }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        item(MF_STRING, CMD_WATCH, "보기 창 열기");
+        let _ = SetMenuDefaultItem(m, CMD_WATCH as u32, 0);
+        item(MF_STRING | if notify_on() { MF_CHECKED } else { Default::default() }, CMD_NOTIFY, "새 세션 알림");
+        item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, "Windows 시작할 때 켜기");
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        item(MF_STRING, CMD_QUIT, "끝내기");
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Without this the menu stays open when the person clicks elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None).0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(m);
+        match cmd {
+            CMD_WATCH => open_watch(),
+            CMD_NOTIFY => set_notify(!notify_on()),
+            CMD_AUTOSTART => set_autostart(!autostart_on()),
+            CMD_QUIT => {
+                let _ = DestroyWindow(hwnd);
+            }
+            c if c >= CMD_SESSION => open_watch(),
+            _ => {}
+        }
+    }
+}
+
+/// Bring the window viewer forward, or start one.
+fn open_watch() {
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+            return;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the viewer makes its own window; no console beside it
+        let _ = std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+}
+
+/// The running sessions: a hidden desktop while its server process lives, the Sandbox while it runs and its helper
+/// has reported ready.
+fn scan(local: &Path, sandbox: &mut (bool, Option<Instant>)) -> Vec<Session> {
+    let mut out = Vec::new();
+    for (name, dir) in crate::view::session_dirs(local) {
+        let alive = match name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok()) {
+            Some(pid) => crate::hidden::process_alive(pid),
+            None => {
+                if !dir.join(doppel_proto::READY_NAME).exists() {
+                    false
+                } else {
+                    if sandbox.1.is_none_or(|t| t.elapsed() > SANDBOX_CHECK) {
+                        *sandbox = (crate::sandbox::running().unwrap_or(false), Some(Instant::now()));
+                    }
+                    sandbox.0
+                }
+            }
+        };
+        if !alive {
+            continue;
+        }
+        let (agent, colour) = agent_style(&std::fs::read_to_string(dir.join(doppel_proto::AGENT_NAME)).unwrap_or_default());
+        let idle = std::fs::metadata(dir.join(doppel_proto::INBOX_NAME))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs());
+        let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
+        out.push(Session { dir, backend, agent, colour, idle });
+    }
+    out
+}
+
+/// The icon's colour and whether it is strong: the colour of the agent that acted last, strong while one works.
+fn look(sessions: &[Session]) -> ((u8, u8, u8), bool) {
+    match sessions.iter().min_by_key(|s| s.idle.unwrap_or(u64::MAX)) {
+        None => (GREY, false),
+        Some(s) => (s.colour, s.idle.is_some_and(|i| i < BUSY.as_secs())),
+    }
+}
+
+/// "방금", "40초 전", "3분 전", "2시간 전".
+fn ago(secs: u64) -> String {
+    match secs {
+        0..5 => "방금".into(),
+        5..60 => format!("{secs}초 전"),
+        60..3600 => format!("{}분 전", secs / 60),
+        _ => format!("{}시간 전", secs / 3600),
+    }
+}
+
+fn session_line(s: &Session) -> String {
+    let when = match s.idle {
+        Some(i) if i < BUSY.as_secs() => format!("작업 중 · {} 동작", ago(i)),
+        Some(i) => format!("조용함 · 마지막 동작 {}", ago(i)),
+        None => "아직 동작 없음".into(),
+    };
+    format!("{} · {} · {}", s.agent, s.backend, when)
+}
+
+fn tip(sessions: &[Session]) -> String {
+    let busy = sessions.iter().filter(|s| s.idle.is_some_and(|i| i < BUSY.as_secs())).count();
+    match (sessions.len(), busy) {
+        (0, _) => "doppeldesk · 돌고 있는 세션 없음".into(),
+        (n, 0) => format!("doppeldesk · 세션 {n}개, 모두 조용함"),
+        (n, b) => format!("doppeldesk · 세션 {n}개, 작업 중 {b}개"),
+    }
+}
+
+/// Copy `text` into a fixed UTF-16 field, cut to fit with its terminating zero.
+fn fill<const N: usize>(field: &mut [u16; N], text: &str) {
+    let mut n = 0;
+    for (i, u) in text.encode_utf16().take(N - 1).enumerate() {
+        field[i] = u;
+        n = i + 1;
+    }
+    // Do not leave half of a surrogate pair at the end.
+    if n > 0 && (0xD800..0xDC00).contains(&field[n - 1]) {
+        n -= 1;
+    }
+    field[n..].fill(0);
+}
+
+/// Two overlapping rounded squares (the desktop and its double): the back one faint, the front one solid while an
+/// agent works, lighter when it is quiet. With no session (`GREY`) both are outlines only, so the state shows in the
+/// shape as well as the colour. Edges are smoothed from 4 x 4 samples per pixel. Premultiplied BGRA rows, top first.
+fn icon_pixels(size: usize, (r, g, b): (u8, u8, u8), strong: bool) -> Vec<u32> {
+    const SUB: usize = 4;
+    let f = size as f32 / 16.0;
+    let hollow = (r, g, b) == GREY;
+    let front_alpha = if strong || hollow { 1.0 } else { 0.75 };
+    // (x0, y0, x1, y1, alpha) in a 16-unit square: back, front.
+    let shapes: [(f32, f32, f32, f32, f32); 2] = [(1.0, 1.0, 10.5, 9.5, 0.45 * front_alpha), (5.0, 5.5, 15.0, 15.0, front_alpha)];
+    let mut px = vec![0u32; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            // Per sample: the front square (outline and inside) hides the back one completely, faint or not.
+            let mut a = 0.0f32;
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let cx = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / f;
+                    let cy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / f;
+                    let paint = |&(x0, y0, x1, y1, alpha): &(f32, f32, f32, f32, f32)| {
+                        let within = inside_rounded(cx, cy, x0, y0, x1, y1, 2.2);
+                        let ink = within && !(hollow && inside_rounded(cx, cy, x0 + 1.4, y0 + 1.4, x1 - 1.4, y1 - 1.4, 0.9));
+                        (within, if ink { alpha } else { 0.0 })
+                    };
+                    let (front_within, front) = paint(&shapes[1]);
+                    a += if front_within { front } else { paint(&shapes[0]).1 };
+                }
+            }
+            a /= (SUB * SUB) as f32;
+            if a > 0.0 {
+                let pm = |c: u8| (c as f32 * a).round() as u32;
+                px[y * size + x] = ((a * 255.0).round() as u32) << 24 | pm(r) << 16 | pm(g) << 8 | pm(b);
+            }
+        }
+    }
+    px
+}
+
+fn inside_rounded(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32) -> bool {
+    if x < x0 || x > x1 || y < y0 || y > y1 {
+        return false;
+    }
+    let qx = (x0 + rad - x).max(x - (x1 - rad)).max(0.0);
+    let qy = (y0 + rad - y).max(y - (y1 - rad)).max(0.0);
+    qx * qx + qy * qy <= rad * rad
+}
+
+fn make_icon(colour: (u8, u8, u8), strong: bool) -> Option<HICON> {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+    let px = icon_pixels(size, colour, strong);
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let colour_bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        let mask = vec![0u8; size.div_ceil(16) * 2 * size];
+        let mask_bmp = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask.as_ptr() as *const _));
+        let info = ICONINFO { fIcon: true.into(), hbmMask: mask_bmp, hbmColor: colour_bmp, ..Default::default() };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(colour_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        icon
+    }
+}
+
+// --- settings in the registry (HKCU) ---
+
+/// The command Windows runs at sign-in: this exe, quoted, with `tray`.
+fn run_command(exe: &Path) -> String {
+    format!("\"{}\" tray", exe.display())
+}
+
+fn read_value(key: PCWSTR, value: PCWSTR) -> Option<Vec<u8>> {
+    unsafe {
+        let mut h = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key, None, KEY_READ, &mut h).is_err() {
+            return None;
+        }
+        let mut buf = vec![0u8; 2048];
+        let mut len = buf.len() as u32;
+        let ok = RegQueryValueExW(h, value, None, None, Some(buf.as_mut_ptr()), Some(&mut len)).is_ok();
+        let _ = RegCloseKey(h);
+        ok.then(|| {
+            buf.truncate(len as usize);
+            buf
+        })
+    }
+}
+
+fn write_value(key: PCWSTR, value: PCWSTR, kind: windows::Win32::System::Registry::REG_VALUE_TYPE, data: Option<&[u8]>) {
+    unsafe {
+        let mut h = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, key, None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut h, None).is_err() {
+            return;
+        }
+        let _ = match data {
+            Some(d) => RegSetValueExW(h, value, None, kind, Some(d)),
+            None => RegDeleteValueW(h, value),
+        };
+        let _ = RegCloseKey(h);
+    }
+}
+
+fn notify_on() -> bool {
+    read_value(OWN_KEY, NOTIFY_VALUE).is_none_or(|d| d.first().copied().unwrap_or(1) != 0)
+}
+
+fn set_notify(on: bool) {
+    write_value(OWN_KEY, NOTIFY_VALUE, REG_DWORD, Some(&(on as u32).to_le_bytes()));
+}
+
+/// On when the Run entry starts this very exe.
+fn autostart_on() -> bool {
+    let Some(raw) = read_value(RUN_KEY, RUN_VALUE) else { return false };
+    let wide: Vec<u16> = (0..raw.len() / 2).map(|i| u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])).take_while(|&u| u != 0).collect();
+    std::env::current_exe().is_ok_and(|exe| String::from_utf16_lossy(&wide).eq_ignore_ascii_case(&run_command(&exe)))
+}
+
+fn set_autostart(on: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let bytes: Vec<u8> = run_command(&exe).encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    write_value(RUN_KEY, RUN_VALUE, REG_SZ, on.then_some(bytes.as_slice()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(agent: &str, idle: Option<u64>) -> Session {
+        let (agent, colour) = agent_style(agent);
+        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle }
+    }
+
+    #[test]
+    fn lines_and_tip() {
+        assert_eq!(ago(3), "방금");
+        assert_eq!(ago(42), "42초 전");
+        assert_eq!(ago(185), "3분 전");
+        assert_eq!(ago(7300), "2시간 전");
+        assert_eq!(session_line(&session("claude-code", Some(2))), "Claude Code · 숨은 데스크탑 · 작업 중 · 방금 동작");
+        assert_eq!(session_line(&session("codex", Some(600))), "Codex · 숨은 데스크탑 · 조용함 · 마지막 동작 10분 전");
+        assert_eq!(session_line(&session("", None)), "에이전트 · 숨은 데스크탑 · 아직 동작 없음");
+        assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
+        assert_eq!(tip(&[session("codex", Some(2)), session("claude-code", Some(900))]), "doppeldesk · 세션 2개, 작업 중 1개");
+        assert_eq!(tip(&[session("codex", None)]), "doppeldesk · 세션 1개, 모두 조용함");
+    }
+
+    #[test]
+    fn icon_follows_the_latest_agent() {
+        assert_eq!(look(&[]), (GREY, false));
+        let (codex, claude) = (session("codex", Some(300)), session("claude-code", Some(3)));
+        assert_eq!(look(&[codex.clone(), claude.clone()]), (claude.colour, true));
+        assert_eq!(look(std::slice::from_ref(&codex)), (codex.colour, false));
+    }
+
+    #[test]
+    fn icon_pixels_have_clear_corners_and_a_solid_front() {
+        let px = icon_pixels(16, (217, 119, 87), true);
+        assert_eq!(px[0], 0); // top-left corner: transparent
+        assert_eq!(px[15 * 16 + 15] >> 24, 0); // the front square's rounded corner
+        assert_eq!(px[12 * 16 + 12] >> 24, 255); // inside the front square
+        let faint = icon_pixels(16, (217, 119, 87), false);
+        assert!(faint[12 * 16 + 12] >> 24 < 255);
+        let hollow = icon_pixels(16, GREY, false);
+        assert_eq!(hollow[10 * 16 + 10] >> 24, 0); // no session: the front square is an outline, empty inside
+        assert!(hollow[10 * 16 + 5] >> 24 > 200); // its left edge
+        assert_eq!(icon_pixels(32, (1, 2, 3), true).len(), 32 * 32);
+    }
+
+    #[test]
+    fn fixed_fields_are_cut_and_terminated() {
+        let mut f = [7u16; 8];
+        fill(&mut f, "가나다");
+        assert_eq!(&f[..4], &[0xAC00, 0xB098, 0xB2E4, 0]);
+        let mut short = [7u16; 4];
+        fill(&mut short, "abcdef");
+        assert_eq!(short, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        let mut pair = [7u16; 3];
+        fill(&mut pair, "a😀"); // the emoji's two halves do not fit: no half is left
+        assert_eq!(pair, [b'a' as u16, 0, 0]);
+    }
+
+    #[test]
+    fn run_command_quotes_the_path() {
+        assert_eq!(run_command(Path::new(r"C:\Users\A B\doppel.exe")), "\"C:\\Users\\A B\\doppel.exe\" tray");
+    }
+}
+
+/// `DOPPEL_ICON_SHEET=<file> cargo test icon_sheet -- --ignored` writes the icon in every look, raw BGRA rows, for a
+/// person to look at.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn icon_sheet() {
+    let Some(path) = std::env::var_os("DOPPEL_ICON_SHEET") else { return };
+    let mut out = Vec::new();
+    for size in [16usize, 20, 24, 32] {
+        for (colour, strong) in [(GREY, false), ((217, 119, 87), true), ((217, 119, 87), false), ((127, 119, 221), true)] {
+            out.extend(icon_pixels(size, colour, strong).iter().flat_map(|p| p.to_le_bytes()));
+        }
+    }
+    std::fs::write(path, out).unwrap();
+}
