@@ -175,7 +175,15 @@ fn add_icon(hwnd: HWND) {
         }
     });
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            // Not added (the notification area is not up yet): forget the look, so the next tick tries again.
+            STATE.with_borrow_mut(|s| {
+                if let Some(s) = s.as_mut() {
+                    s.look = None;
+                }
+            });
+            return;
+        }
         nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
     }
@@ -270,7 +278,11 @@ fn menu(hwnd: HWND) {
         item(MF_STRING, CMD_WATCH, "보기 창 열기");
         let _ = SetMenuDefaultItem(m, CMD_WATCH as u32, 0);
         item(MF_STRING | if notify_on() { MF_CHECKED } else { Default::default() }, CMD_NOTIFY, "새 세션 알림");
-        item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, "Windows 시작할 때 켜기");
+        if autostart_fits() {
+            item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, "Windows 시작할 때 켜기");
+        } else {
+            item(MF_STRING | MF_GRAYED, 0, "Windows 시작할 때 켜기 (설치 경로가 너무 김)");
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         item(MF_STRING, CMD_QUIT, "끝내기");
         let mut pt = POINT::default();
@@ -296,7 +308,7 @@ fn menu(hwnd: HWND) {
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 fn open_watch() {
     thread_local! {
-        static STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
     }
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
@@ -307,14 +319,17 @@ fn open_watch() {
             return;
         }
     }
-    if STARTED.get().is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+    let starting = STARTED.with_borrow_mut(|s| {
+        s.as_mut().is_some_and(|(t, child)| t.elapsed() < Duration::from_secs(5) && matches!(child.try_wait(), Ok(None)))
+    });
+    if starting {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the viewer makes its own window; no console beside it
-        if std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn().is_ok() {
-            STARTED.set(Some(Instant::now()));
+        if let Ok(child) = std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn() {
+            STARTED.set(Some((Instant::now(), child)));
         }
     }
 }
@@ -534,6 +549,13 @@ fn set_notify(on: bool) {
     write_value(OWN_KEY, NOTIFY_VALUE, REG_DWORD, Some(&(on as u32).to_le_bytes()));
 }
 
+/// Windows runs a Run entry only up to 260 characters.
+const RUN_MAX: usize = 260;
+
+fn autostart_fits() -> bool {
+    std::env::current_exe().is_ok_and(|exe| run_command(&exe).encode_utf16().count() <= RUN_MAX)
+}
+
 /// On when the Run entry starts this very exe.
 fn autostart_on() -> bool {
     let Some(raw) = read_value(RUN_KEY, RUN_VALUE) else { return false };
@@ -543,6 +565,9 @@ fn autostart_on() -> bool {
 
 fn set_autostart(on: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
+    if on && !autostart_fits() {
+        return;
+    }
     let bytes: Vec<u8> = run_command(&exe).encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     write_value(RUN_KEY, RUN_VALUE, REG_SZ, on.then_some(bytes.as_slice()));
 }

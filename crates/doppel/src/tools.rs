@@ -34,6 +34,11 @@ impl Session {
     fn stop(&mut self) -> Result<(), String> {
         match self {
             Session::Sandbox(s) => {
+                // The mailbox stays for the next start: say the session is over, so the tray does not take a Sandbox
+                // the person opens later for this one.
+                for name in [doppel_proto::READY_NAME, doppel_proto::SERVER_PID_NAME] {
+                    let _ = std::fs::remove_file(s.mailbox.dir().join(name));
+                }
                 if !s.killed {
                     sandbox::kill();
                     s.killed = true;
