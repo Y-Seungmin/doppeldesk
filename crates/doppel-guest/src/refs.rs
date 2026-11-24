@@ -102,25 +102,12 @@ fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
 /// action); anything else, or a control with none of those, gets a pointer click at the middle of its rectangle.
 pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<String, String> {
     let el = get(r)?;
-    let under = unsafe {
-        // The control's own window, else the window under its middle: a click there must not "succeed" while a
-        // modal dialog holds the input (and a posted BM_CLICK would even get through it).
-        let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0));
-        let under = own.or_else(|| {
-            let rc = el.CurrentBoundingRectangle().ok().filter(|rc| rc.right > rc.left && rc.bottom > rc.top)?;
-            let (x, y) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
-            if hidden {
-                crate::hidden_input::window_at(x, y)
-            } else {
-                Some(windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y }))
-                    .filter(|h| !h.is_invalid())
-            }
-        });
-        if let Some(why) = under.and_then(crate::windows_list::click_blocked) {
-            return Err(why);
-        }
-        under
-    };
+    // The window the control lives in: a click there must not "succeed" while a modal dialog holds the input (and a
+    // posted BM_CLICK would even get through it).
+    let under = crate::ui_tree::native_window_of(&el);
+    if let Some(why) = under.and_then(crate::windows_list::click_blocked) {
+        return Err(why);
+    }
     note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
     // An item of an open Win32 menu on the hidden desktop: Invoke answered "invoked" and left the menu open with
     // nothing run (2026-11-25), so it gets the pointer click below, which does run it.
@@ -206,8 +193,11 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
 /// old file name and saves under it (seen 2026-11-24). Send the EN_CHANGE a typed change would have sent. A combo
 /// box's own edit (the file name box) is found inside it; its combo box turns this into CBN_EDITCHANGE.
 fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW, GetDlgCtrlID, GetParent, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    };
     const WM_COMMAND: u32 = 0x0111;
+    const ES_MULTILINE: u32 = 0x0004;
     const EN_CHANGE: usize = 0x0300;
     fn is_edit(h: HWND) -> bool {
         let mut buf = [0u16; 128];
@@ -234,6 +224,12 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
     unsafe {
         let Some(own) = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0)) else { return false };
         let Some(edit) = find_edit(own, 2) else { return false };
+        // A single-line box set directly already sent EN_CHANGE itself; a second one would count the change twice.
+        // Multi-line boxes never send it, and a combo box hides its own edit's one.
+        let multiline = GetWindowLongW(edit, GWL_STYLE) as u32 & ES_MULTILINE != 0;
+        if edit == own && !multiline {
+            return false;
+        }
         let Ok(parent) = GetParent(edit) else { return false };
         let id = GetDlgCtrlID(edit) as usize & 0xFFFF;
         let w = windows::Win32::Foundation::WPARAM((EN_CHANGE << 16) | id);

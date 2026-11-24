@@ -1,8 +1,8 @@
-param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized)
+param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$Second)
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0 }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0 }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 820; $f.Height = 560
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -32,7 +32,13 @@ $sa.Add_Click({
   if ($d.ShowDialog($f) -eq 'OK') { [IO.File]::WriteAllText($d.FileName, $t.Text); $s.saved = $d.FileName } else { $s.saved = 'cancelled' }
   Save-State
 })
-$panel.Controls.AddRange(@($go, $sa))
+$ln = New-Object Windows.Forms.TextBox; $ln.Name = 'lineText'; $ln.Width = 220  # single-line: sends its own EN_CHANGE
+$ln.Add_TextChanged({ $s.line = $ln.Text; $s.lineChanges++; Save-State })
+$panel.Controls.AddRange(@($go, $sa, $ln))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
+if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
+  $f.Add_Shown({ $f2 = New-Object Windows.Forms.Form; $f2.Text = 'second window'; $f2.StartPosition = 'Manual'
+    $f2.Location = New-Object Drawing.Point(950, 80); $f2.Width = 400; $f2.Height = 300; $f2.Show() })
+}
 Save-State
 [void]$f.ShowDialog()

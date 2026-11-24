@@ -53,6 +53,25 @@ thread_local! {
     });
 }
 
+/// The nearest window an element lives in: its own, else its closest ancestor's (a browser's DOM button has none of
+/// its own). Not the window at its middle, which may be another program's window covering it.
+pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
+    let uia = UIA.with(|u| u.clone())?;
+    unsafe {
+        let walker = uia.RawViewWalker().ok()?;
+        let mut cur = el.clone();
+        for _ in 0..64 {
+            if let Ok(h) = cur.CurrentNativeWindowHandle()
+                && !h.is_invalid()
+            {
+                return Some(HWND(h.0));
+            }
+            cur = walker.GetParentElement(&cur).ok()?;
+        }
+        None
+    }
+}
+
 pub struct Tree {
     pub text: String,
     pub nodes: usize,

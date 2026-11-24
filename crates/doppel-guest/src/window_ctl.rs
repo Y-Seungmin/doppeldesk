@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use doppel_proto::WindowOp;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsZoomed, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
 const WM_CLOSE: u32 = 0x0010;
@@ -62,10 +62,14 @@ fn wait(mut done: impl FnMut() -> bool) -> bool {
 }
 
 fn near(a: [i32; 4], b: [i32; 4]) -> bool {
-    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 2)
+    a.iter().zip(b.iter()).all(|(&x, &y)| (x as i64 - y as i64).abs() <= 2)
 }
 
 pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
+    // An empty title matches every window: never close or move whichever happens to be in front.
+    if window.trim().is_empty() {
+        return Err("name the window: part of its title (see list_windows)".into());
+    }
     let h = crate::windows_list::find(window)?;
     let name = title(h);
     let shown = |h: HWND| format!("\"{name}\" is now {} at [{}]", state(h), rect(h).map(|v| v.to_string()).join(","));
@@ -98,14 +102,20 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                     syscommand(h, SC_RESTORE)?;
                     wait(|| !IsIconic(h).as_bool());
                 }
-                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // Async: a window whose program hangs must not hang the guest; the read-back below decides.
+                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 let front = || crate::windows_list::visible(false).into_iter().find(|&w| !IsIconic(w).as_bool()) == Some(h);
                 if wait(front) { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
             }
             WindowOp::Close => {
                 PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("PostMessage: {e}"))?;
-                if wait(|| !IsWindow(Some(h)).as_bool() || !crate::windows_list::visible(true).contains(&h)) {
-                    Ok(format!("\"{name}\" closed"))
+                // The window itself must be gone or hidden; a title it dropped is not a close.
+                if wait(|| !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool()) {
+                    Ok(if IsWindow(Some(h)).as_bool() {
+                        format!("\"{name}\" closed its window (hidden; the program may still run, e.g. in the tray)")
+                    } else {
+                        format!("\"{name}\" closed")
+                    })
                 } else {
                     Err(format!(
                         "\"{name}\" is still open: it may be asking something first (save changes?); look with list_windows or ui_tree"
@@ -121,7 +131,8 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                     syscommand(h, SC_RESTORE)?;
                     wait(|| state(h) == "normal");
                 }
-                SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE).map_err(|e| format!("SetWindowPos: {e}"))?;
+                SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
+                    .map_err(|e| format!("SetWindowPos: {e}"))?;
                 if wait(|| near(rect(h), [x, y, w, hgt])) {
                     Ok(shown(h))
                 } else {
@@ -143,5 +154,7 @@ mod tests {
     fn rect_read_back_allows_two_pixels() {
         assert!(near([10, 10, 800, 600], [11, 9, 802, 600]));
         assert!(!near([10, 10, 800, 600], [10, 10, 790, 600]));
+        assert!(!near([i32::MIN, 0, 800, 600], [0, 0, 800, 600]));
+        assert!(!near([i32::MAX, 0, 800, 600], [i32::MIN, 0, 800, 600]));
     }
 }

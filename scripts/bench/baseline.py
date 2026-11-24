@@ -76,13 +76,15 @@ def rect_of(tree, pattern):
     return tuple(map(int, m.groups())) if m else None
 
 
-def open_form(b, title, minimized=False):
+def open_form(b, title, minimized=False, second=False):
     st = os.path.join(WORK, title + ".json")
     if os.path.exists(st):
         os.remove(st)
     args = ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", FORM, "-Title", title, "-State", st]
     if minimized:
         args.append("-Minimized")
+    if second:
+        args.append("-Second")
     b.c.call("launch", command="powershell.exe", args=args)
     wait(lambda: os.path.exists(st), 30)
     wait(lambda: any(w["title"] == title for w in b.windows()), 20)
@@ -119,7 +121,17 @@ def run(b):
     edit = ref_of(tree, r'Edit')
     _, txt, _ = b.agent("set_value", ref=edit, value="값 설정됨") if edit else (None, "no ref", None)
     s = wait(lambda: state(st).get("text") == "값 설정됨" and state(st).get("changes", 0) > before and state(st), 5)
-    b.done(bool(s), None, "changes %s->%s" % (before, state(st).get("changes")))
+    # A single-line box sends its own change event: it must arrive once, not twice.
+    line0 = state(st).get("lineChanges", 0)
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
+    line = ref_of(tree, r'Edit')
+    if line:
+        b.agent("set_value", ref=line, value="한 줄")
+    wait(lambda: state(st).get("line") == "한 줄", 5)
+    time.sleep(0.5)  # a second event would come right after the first
+    once = state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
+    b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s" % (
+        before, state(st).get("changes"), line0, state(st).get("lineChanges")))
 
     b.task("T7", "DPI 125%: coordinate click from ui_tree rect and ref click both hit the button")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
@@ -155,21 +167,31 @@ def run(b):
     b.done(got, None, "picked=%r, split=%s, tree=%s" % (state(st).get("picked"), sp, tree.strip().replace("\n", " / ")[:160]))
     b.agent("key", keys="escape")
 
-    b.task("T17", "a native context menu (right click in a text box): find its item without naming a window, click it")
-    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="bodyText")
+    b.task("T17", "a native context menu (right click in a text box): find its item without naming a window, click it;"
+                  " it is not listed under another window of the same program")
+    stm = open_form(b, "dd-menu", second=True)
+    wait(lambda: any(w["title"] == "second window" for w in b.windows()), 10)
+    _, tree, _ = b.agent("ui_tree", window="dd-menu", find="bodyText")
     r = rect_of(tree, r'Edit')
     b.agent("set_value", ref=ref_of(tree, r'Edit'), value="select me")
     if r:
         b.agent("click", x=r[0] + 200, y=r[1] + 200, button="right")
     time.sleep(0.5)
     _, tree, _ = b.agent("ui_tree", find="모두 선택")
+    if "MenuItem" not in tree:  # English Windows
+        _, tree, _ = b.agent("ui_tree", find="Select All")
     item = ref_of(tree, r'MenuItem "(?:모두 선택|Select All)[^"]*"')
+    other, _ = b.c.call("ui_tree", window="second window", find="모두 선택")  # harness check, not an agent step
+    other = " ".join(c.get("text", "") for c in other["content"])
     if item:
         b.agent("click", ref=item)
         time.sleep(0.5)  # an agent's next call comes later than this script's; give the menu time to close
         b.agent("type_text", text="Q")
-    got = wait(lambda: state(st).get("text") == "Q", 5)
-    b.done(got, None, "item=%s text=%r find=%r" % (item, state(st).get("text"), tree[:80]))
+    got = wait(lambda: state(stm).get("text") == "Q", 5)
+    apart = "MenuItem" not in other
+    b.done(got and apart, apart, "item=%s text=%r find=%r other=%r" % (item, state(stm).get("text"), tree[:60], other[:60]))
+    b.c.call("window", window="dd-menu", action="close")
+    wait(lambda: not any(w["title"] in ("dd-menu", "second window") for w in b.windows()), 10)
 
     b.task("T5", "a modal Save dialog is open; a click on the window behind must be reported as blocked")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
@@ -225,8 +247,12 @@ def run(b):
     _, r3, _ = b.agent("window", window="dd-bench-min", action="restore")
     w = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
     moved = bool(w) and abs(w["x"] - 120) <= 2 and abs(w["w"] - 700) <= 2 and not w["minimized"]
+    n0 = len(b.windows())
+    _, r0, _ = b.agent("window", window="", action="close")  # no name: must not close whatever is in front
+    kept = len(b.windows()) == n0 and "name the window" in r0
     said = "now normal at [120,90,700,480]" in r1 and "now maximized" in r2 and "now normal" in r3
-    b.done(moved and said, said, "final=%s; replies=%r | %r | %r" % (w and (w["x"], w["y"], w["w"], w["h"]), r1[:60], r2[:40], r3[:60]))
+    b.done(moved and said and kept, said and kept, "final=%s; replies=%r | %r | %r | %r" % (
+        w and (w["x"], w["y"], w["w"], w["h"]), r1[:60], r2[:40], r3[:60], r0[:50]))
 
     # ---------------- consoles ----------------
     for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),
@@ -349,17 +375,20 @@ def main():
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
     b = Bench()
     b.c.call("session_start", backend="hidden")
+    error = None
     try:
         run(b)
-    except Exception as e:  # keep what was measured so far
+    except Exception as e:  # keep what was measured so far, but the run is incomplete
+        error = repr(e)
         if b.cur is not None:
             b.done(False, None, "harness error: %r" % e)
-        print("harness error:", repr(e), flush=True)
+        print("harness error:", error, flush=True)
     finally:
         leaked = [t for t in titles_on_my_desktop() if "dd-bench" in t or "dd bench" in t]
         b.c.call("session_stop")
         b.c.p.stdin.close(); b.c.p.wait(10)
-    json.dump({"when": time.strftime("%Y-%m-%d %H:%M"), "leaked_to_user_desktop": leaked, "tasks": b.rows},
+    json.dump({"when": time.strftime("%Y-%m-%d %H:%M"), "leaked_to_user_desktop": leaked, "harness_error": error,
+               "tasks": b.rows},
               open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     shutil.rmtree(os.path.join(WORK, "edge"), ignore_errors=True)
     shutil.rmtree(os.path.join(WORK, "code"), ignore_errors=True)
@@ -367,6 +396,8 @@ def main():
     for r in b.rows:
         print("%-5s ok=%-5s honest=%-5s calls=%2d %6.0f ms %6d chars %7d img  %s" % (
             r["id"], r["ok"], r["honest"], r["calls"], r["ms"], r["chars"], r["img_bytes"], r["notes"][:90]))
+    if error:
+        sys.exit("incomplete run (harness error): " + error)
 
 
 if __name__ == "__main__":

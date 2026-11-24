@@ -72,6 +72,9 @@ pub fn popups_of(h: HWND) -> Vec<HWND> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let mut out = Vec::new();
+    // Another titled window of the same program in front of `h`: a popup whose owner is not known belongs to that
+    // one more likely than to `h` (it is where the agent just clicked), so only popups known to be h's are kept.
+    let mut sibling_in_front = false;
     for w in visible(false) {
         if w == h {
             break; // the rest are behind it
@@ -79,14 +82,42 @@ pub fn popups_of(h: HWND) -> Vec<HWND> {
         unsafe {
             let mut wpid = 0u32;
             GetWindowThreadProcessId(w, Some(&mut wpid));
+            if wpid != pid {
+                continue;
+            }
+            if GetWindowTextLengthW(w) > 0 {
+                sibling_in_front |= !IsIconic(w).as_bool();
+                continue;
+            }
             let mut r = RECT::default();
             let sized = GetWindowRect(w, &mut r).is_ok() && r.right - r.left > 4 && r.bottom - r.top > 4;
-            if wpid == pid && sized && GetWindowTextLengthW(w) == 0 && !IsIconic(w).as_bool() && !is_noise(w) {
-                out.push(w);
+            if sized && !IsIconic(w).as_bool() && !is_noise(w) {
+                out.push((w, popup_owner(w)));
             }
         }
     }
-    out
+    out.into_iter().filter(|&(_, owner)| owner.map_or(!sibling_in_front, |o| o == h)).map(|(w, _)| w).collect()
+}
+
+/// The top-level window a popup belongs to, when Windows says: its owner window, or for an open Win32 menu
+/// ("#32768", which has no owner) the window its thread reports as the menu's owner. None when neither is known
+/// (a combo box list, or an owner that is a hidden helper window such as WinForms' parking window).
+fn popup_owner(p: HWND) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GW_OWNER, GetGUIThreadInfo};
+    unsafe {
+        let owner = GetWindow(p, GW_OWNER).ok().filter(|o| !o.is_invalid()).map(|o| GetAncestor(o, GA_ROOT));
+        if let Some(o) = owner.filter(|o| IsWindowVisible(*o).as_bool()) {
+            return Some(o);
+        }
+        if crate::hidden_input::is_menu_window(p) {
+            let tid = GetWindowThreadProcessId(p, None);
+            let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            if tid != 0 && GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndMenuOwner.is_invalid() {
+                return Some(GetAncestor(gti.hwndMenuOwner, GA_ROOT));
+            }
+        }
+        None
+    }
 }
 
 /// Untitled windows a program has in front that are not something to act on: tooltips, menu shadows, the input

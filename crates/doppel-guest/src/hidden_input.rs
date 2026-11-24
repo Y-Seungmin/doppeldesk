@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
     GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     PostMessageW, WS_EX_TRANSPARENT,
-    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
 };
 
 const WM_KEYDOWN: u32 = 0x100;
@@ -147,7 +147,7 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
     *LAST_CLICK.lock().unwrap() = target.0 as usize;
     // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
     let root = unsafe { GetAncestor(target, GA_ROOT) };
-    let _ = unsafe { SetWindowPos(root, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    let _ = unsafe { SetWindowPos(root, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
     if button == Button::Left && class_name(target).eq_ignore_ascii_case("button") {
         for _ in 0..if double { 2 } else { 1 } {
             post(target, BM_CLICK, 0, 0)?;

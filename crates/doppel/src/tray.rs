@@ -65,13 +65,22 @@ struct Session {
     idle: Option<u64>,
     /// Its server has written the agent's name (`agent.txt`): a new session is announced only then.
     named: bool,
+    /// When its guest wrote ready.json: a session stopped and started again in the same folder between two scans
+    /// is a new session.
+    ready: SystemTime,
+}
+
+impl Session {
+    fn key(&self) -> (PathBuf, SystemTime) {
+        (self.dir.clone(), self.ready)
+    }
 }
 
 struct State {
     local: PathBuf,
     sessions: Vec<Session>,
-    /// Folders already announced (or there when the tray started), so each new session is announced once.
-    known: Vec<PathBuf>,
+    /// Sessions (folder, start) already announced or there when the tray started, so each is announced once.
+    known: Vec<(PathBuf, SystemTime)>,
     look: Option<((u8, u8, u8), bool)>,
     icon: Option<HICON>,
     tip: String,
@@ -93,7 +102,7 @@ pub fn run() -> Result<(), String> {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
         let mut st = State { local, sessions: Vec::new(), known: Vec::new(), look: None, icon: None, tip: String::new() };
         st.sessions = scan(&st.local);
-        st.known = st.sessions.iter().map(|s| s.dir.clone()).collect();
+        st.known = st.sessions.iter().map(Session::key).collect();
         STATE.with_borrow_mut(|s| *s = Some(st));
 
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -202,19 +211,19 @@ fn remove_icon(hwnd: HWND) {
 /// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
 fn tick(hwnd: HWND) {
     let mut notice: Option<(String, String)> = None;
-    let mut announced: Vec<PathBuf> = Vec::new();
+    let mut announced: Vec<(PathBuf, SystemTime)> = Vec::new();
     let mut nid = base_data(hwnd);
     STATE.with_borrow_mut(|s| {
         let Some(s) = s.as_mut() else { return };
         s.sessions = scan(&s.local);
-        let fresh: Vec<&Session> = s.sessions.iter().filter(|x| x.named && !s.known.contains(&x.dir)).collect();
+        let fresh: Vec<&Session> = s.sessions.iter().filter(|x| x.named && !s.known.contains(&x.key())).collect();
         if !fresh.is_empty() && notify_on() {
             notice = Some(announce(&fresh));
-            announced = fresh.iter().map(|x| x.dir.clone()).collect();
+            announced = fresh.iter().map(|x| x.key()).collect();
         }
-        // Forget folders that went away, so a session started again in the same folder is announced again; one
+        // Forget sessions that went away (a session started again in the same folder has a new start); one
         // without a name yet is announced once it has one.
-        s.known = s.sessions.iter().filter(|x| x.named || s.known.contains(&x.dir)).map(|x| x.dir.clone()).collect();
+        s.known = s.sessions.iter().filter(|x| x.named || s.known.contains(&x.key())).map(Session::key).collect();
         let (colour, strong) = look(&s.sessions);
         if s.look != Some((colour, strong)) {
             let icon = make_icon(colour, strong);
@@ -368,7 +377,7 @@ fn scan(local: &Path) -> Vec<Session> {
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .map(|d| d.as_millis() as u64);
         let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
-        out.push(Session { dir, backend, agent, colour, idle, named });
+        out.push(Session { dir, backend, agent, colour, idle, named, ready });
     }
     out
 }
@@ -587,7 +596,7 @@ mod tests {
     /// `idle` in seconds.
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
-        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true }
+        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true, ready: SystemTime::UNIX_EPOCH }
     }
 
     #[test]

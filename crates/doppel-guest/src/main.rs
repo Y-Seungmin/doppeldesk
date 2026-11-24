@@ -193,10 +193,10 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::Drag { from_x, from_y, to_x, to_y, button } if hidden => hidden_input::drag((from_x, from_y), (to_x, to_y), button),
         Action::Click { x, y, button, double } => {
             // Real input: Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
-            let under = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) };
-            match windows_list::click_blocked(under) {
-                Some(why) if !under.is_invalid() => Err(why),
-                _ => input::click(x, y, button, double).map_err(|e| e.to_string()),
+            // Not WindowFromPoint: it passes over disabled windows, which are exactly the ones blocked by a modal.
+            match hidden_input::window_at(x, y).and_then(windows_list::click_blocked) {
+                Some(why) => Err(why),
+                None => input::click(x, y, button, double).map_err(|e| e.to_string()),
             }
         }
         Action::TypeText { text } => input::type_text(&text),
