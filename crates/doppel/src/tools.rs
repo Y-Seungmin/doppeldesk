@@ -38,8 +38,10 @@ impl Session {
                 // the person opens later for this one. Only while the mailbox is still this server's: a retried stop
                 // must not end a session another server has started there since.
                 let dir = s.mailbox.dir();
-                let pid = std::fs::read_to_string(dir.join(doppel_proto::SERVER_PID_NAME)).unwrap_or_default();
-                if pid.trim() == std::process::id().to_string() {
+                let mut pid = Vec::new(); // the guest can write the mailbox: read no more than a pid
+                let _ = std::fs::File::open(dir.join(doppel_proto::SERVER_PID_NAME))
+                    .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 32), &mut pid));
+                if String::from_utf8_lossy(&pid).trim() == std::process::id().to_string() {
                     for name in [doppel_proto::READY_NAME, doppel_proto::SERVER_PID_NAME] {
                         let _ = std::fs::remove_file(dir.join(name));
                     }
