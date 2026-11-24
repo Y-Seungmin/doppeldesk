@@ -133,7 +133,8 @@ impl Doppel {
             }
             (None, Some(x), Some(y)) => {
                 let (r, _) = self.ask(Action::Click { x, y, button, double: a.double }, Duration::from_secs(10)).await?;
-                Ok(format!("clicked {x},{y}{}", changes(&r)))
+                let note = r.data.get("note").and_then(|n| n.as_str()).map(|n| format!(" ({n})")).unwrap_or_default();
+                Ok(format!("clicked {x},{y}{note}{}", changes(&r)))
             }
             _ => Err("click takes either ref (from ui_tree) or both x and y".into()),
         }

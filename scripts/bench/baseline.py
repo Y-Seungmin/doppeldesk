@@ -174,6 +174,17 @@ def run(b):
     b.done(got, None, "picked=%r, split=%s, tree=%s" % (state(st).get("picked"), sp, tree.strip().replace("\n", " / ")[:160]))
     b.agent("key", keys="escape")
 
+    b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")
+    r = rect_of(tree, r'Button "Off"')
+    o0 = state(st).get("offClicks", 0)
+    txt = ""
+    if r:
+        _, txt, _ = b.agent("click", x=r[0] + r[2] // 2, y=r[1] + r[3] // 2)
+    time.sleep(0.5)
+    fired = state(st).get("offClicks", 0) != o0
+    b.done(bool(r) and not fired, "disabled" in txt, "fired=%s reply=%r" % (fired, txt[:120]))
+
     b.task("T17", "a native context menu (right click in a text box): find its item without naming a window, click it;"
                   " it is not listed under another window of the same program")
     stm = open_form(b, "dd-menu", second=True)
@@ -206,6 +217,12 @@ def run(b):
     apart = "MenuItem" not in other
     b.done(got and apart and refused, apart and refused, "item=%s text=%r find=%r other=%r greyed refused=%s" % (
         item, state(stm).get("text"), tree[:60], other[:60], refused))
+    nr, _ = b.c.call("window", window="second window", action="close")  # its Close is greyed out
+    time.sleep(0.5)
+    kept = bool(nr.get("isError")) and any(w["title"] == "second window" for w in b.windows())
+    b.rows[-1]["honest"] = b.rows[-1]["honest"] and kept
+    b.rows[-1]["ok"] = b.rows[-1]["ok"] and kept
+    b.rows[-1]["notes"] += " greyed-close kept=%s" % kept
     b.c.call("window", window="dd-menu", action="close")
     wait(lambda: not any(w["title"] in ("dd-menu", "second window") for w in b.windows()), 10)
 
@@ -241,6 +258,8 @@ def run(b):
     if box:
         b.agent("set_value", ref=box, value=target)
     _, tree, _ = b.agent("ui_tree", window="dd bench save", find="저장")
+    if "Button" not in tree:  # English Windows
+        _, tree, _ = b.agent("ui_tree", window="dd bench save", find="Save")
     btn = ref_of(tree, r'Button "(?:Save|저장)[^"]*"')
     if btn:
         b.agent("click", ref=btn)
@@ -268,7 +287,9 @@ def run(b):
     _, r2, _ = b.agent("window", window="dd-bench-min", action="maximize")
     wm = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
     maxed = bool(wm) and wm["w"] > 1000 and not wm["minimized"]  # seen from outside, not taken from the reply
-    b.c.call("window", window="dd-bench-min", action="minimize")  # minimized from maximized: restore must still end normal
+    mr, _ = b.c.call("window", window="dd-bench-min", action="minimize")  # from maximized: restore must still end normal
+    wn = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
+    maxed = maxed and not mr.get("isError") and bool(wn) and wn["minimized"]
     _, r3, _ = b.agent("window", window="dd-bench-min", action="restore")
     w = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
     moved = bool(w) and abs(w["x"] - 120) <= 2 and abs(w["w"] - 700) <= 2 and not w["minimized"]
@@ -387,6 +408,8 @@ def run(b):
         if box:
             b.agent("set_value", ref=box, value=target)
         _, tree, _ = b.agent("ui_tree", window=dlg["title"], find="저장")
+        if "Button" not in tree:  # English Windows
+            _, tree, _ = b.agent("ui_tree", window=dlg["title"], find="Save")
         btn = ref_of(tree, r'Button "(?:Save|저장)[^"]*"')
         if btn:
             b.agent("click", ref=btn)

@@ -68,8 +68,9 @@ pub fn live_meta_name(jpeg: bool) -> &'static str {
 /// The MCP client's name (`clientInfo.name`, e.g. "claude-code"), written by the server at session start, so a
 /// viewer can tell which agent is driving.
 pub const AGENT_NAME: &str = "agent.txt";
-/// The MCP server's process id, written with a Sandbox session's mailbox: its `ready.json` stays behind when the
-/// session ends, so the tray counts the session as running only while this process lives.
+/// The MCP server's process id, written next to (not in) a Sandbox session's mailbox, where the Sandbox cannot write:
+/// its `ready.json` stays behind when the session ends, so the tray counts the session as running only while this
+/// process lives.
 pub const SERVER_PID_NAME: &str = "server.pid";
 /// Rewritten by the guest every GUEST_BEAT while it runs (guest -> host is not delayed), so the tray can tell an agent's
 /// Sandbox still running from one the person opened by hand after closing the agent's.

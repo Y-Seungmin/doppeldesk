@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
     IsIconic, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
+    RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindowAsync,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
     WM_NULL, WM_TIMER, WNDCLASSW,
 };
@@ -333,7 +333,7 @@ fn open_watch() {
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
             if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = ShowWindowAsync(h, SW_RESTORE); // a hung viewer must not hang the tray
             }
             let _ = SetForegroundWindow(h);
             return;
@@ -361,8 +361,8 @@ fn scan(local: &Path) -> Vec<Session> {
     for (name, dir) in crate::view::session_dirs(local) {
         let Some(ready) = modified(&dir.join(doppel_proto::READY_NAME)) else { continue };
         let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
-        let server = hidden.or_else(|| read_small(&dir.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
-        // A Sandbox guest can write server.pid: the pid counts only when it is a doppeldesk program.
+        // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.
+        let server = hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
         if !server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) {
             continue;
         }

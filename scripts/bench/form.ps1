@@ -2,7 +2,7 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0 }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0 }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 820; $f.Height = 560
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -36,11 +36,19 @@ $ln = New-Object Windows.Forms.TextBox; $ln.Name = 'lineText'; $ln.Width = 220  
 $ln.Add_TextChanged({ $s.line = $ln.Text; $s.lineChanges++; Save-State })
 $rt = New-Object Windows.Forms.RichTextBox; $rt.Name = 'richText'; $rt.Width = 220; $rt.Height = 36  # sends its own EN_CHANGE
 $rt.Add_TextChanged({ $s.rich = $rt.Text; $s.richChanges++; Save-State })
-$panel.Controls.AddRange(@($go, $sa, $ln, $rt))
+$off = New-Object Windows.Forms.Button; $off.Text = 'Off'; $off.Name = 'offButton'; $off.Width = 80; $off.Height = 36
+$off.Enabled = $false; $off.Add_Click({ $s.offClicks++; Save-State })  # greyed out: a click must do nothing
+$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
 if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
+  # Its Close is greyed out in the window menu, as some apps do while busy: the window tool must not close it.
+  Add-Type -Namespace DdBench -Name SysMenu -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetSystemMenu(IntPtr h, bool revert);
+[DllImport("user32.dll")] public static extern int EnableMenuItem(IntPtr m, uint id, uint flags);
+'@
   $f.Add_Shown({ $f2 = New-Object Windows.Forms.Form; $f2.Text = 'second window'; $f2.StartPosition = 'Manual'
-    $f2.Location = New-Object Drawing.Point(950, 80); $f2.Width = 400; $f2.Height = 300; $f2.Show() })
+    $f2.Location = New-Object Drawing.Point(950, 80); $f2.Width = 400; $f2.Height = 300; $f2.Show()
+    [void][DdBench.SysMenu]::EnableMenuItem([DdBench.SysMenu]::GetSystemMenu($f2.Handle, $false), 0xF060, 0x1) })
 }
 Save-State
 [void]$f.ShowDialog()

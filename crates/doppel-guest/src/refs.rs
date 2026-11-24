@@ -159,6 +159,19 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
             return Err(format!("{r} has no rectangle on screen (offscreen or collapsed) and no action to invoke"));
         }
         let (x, y) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+        // The middle must show the ref's own window: another window over it (an always-on-top one, a popup) would
+        // take the click while the reply named the ref.
+        if let Some(own) = under {
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+            let at = crate::hidden_input::window_at(x, y);
+            if at.is_none_or(|a| a != own && GetAncestor(a, GA_ROOT) != GetAncestor(own, GA_ROOT)) {
+                let what = at.map(|a| crate::windows_list::title_of(GetAncestor(a, GA_ROOT))).filter(|t| !t.is_empty());
+                return Err(format!(
+                    "nothing was clicked: the middle of {r} ({x},{y}) is covered by {}; move or close that first, or ui_tree again",
+                    what.map_or("another window".to_string(), |t| format!("the window \"{t}\""))
+                ));
+            }
+        }
         if hidden {
             crate::hidden_input::click(x, y, button, double)?;
         } else {
@@ -181,6 +194,12 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
         let told = tell_edit_changed(&el);
+        if told == Some(false) {
+            return Err(format!(
+                "{r}: the text was put in, but the app did not take the change notice (no answer within 2 s), so it may \
+                 still use the old value; check it (ui_tree or a screenshot) before going on"
+            ));
+        }
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
         let now = p.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
         let base = if now == value {
@@ -188,7 +207,7 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         } else {
             "value set (the control had not reported it yet; ui_tree shows it once the app updates)"
         };
-        Ok(if told { format!("{base}; the app was told it changed") } else { base.into() })
+        Ok(if told == Some(true) { format!("{base}; the app was told it changed") } else { base.into() })
     }
 }
 
@@ -196,7 +215,8 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
 /// (multi-line boxes never send EN_CHANGE for it): WinForms raises no TextChanged and the Save As dialog keeps the
 /// old file name and saves under it (seen 2026-11-24). Send the EN_CHANGE a typed change would have sent. A combo
 /// box's own edit (the file name box) is found inside it; its combo box turns this into CBN_EDITCHANGE.
-fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
+/// None: no notice was needed; Some(false): one was needed and the app did not take it.
+fn tell_edit_changed(el: &IUIAutomationElement) -> Option<bool> {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     };
@@ -227,19 +247,19 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
         None
     }
     unsafe {
-        let Some(own) = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0)) else { return false };
-        let Some(edit) = find_edit(own, 2) else { return false };
+        let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0))?;
+        let edit = find_edit(own, 2)?;
         // A single-line box set directly already sent EN_CHANGE itself; a second one would count the change twice.
         // Multi-line boxes never send it, and a combo box hides its own edit's one.
         let multiline = GetWindowLongW(edit, GWL_STYLE) as u32 & ES_MULTILINE != 0;
         if edit == own && !multiline {
-            return false;
+            return None;
         }
-        let Ok(parent) = GetParent(edit) else { return false };
+        let Ok(parent) = GetParent(edit) else { return Some(false) };
         let id = GetDlgCtrlID(edit) as usize & 0xFFFF;
         let w = windows::Win32::Foundation::WPARAM((EN_CHANGE << 16) | id);
         let l = windows::Win32::Foundation::LPARAM(edit.0 as isize);
-        SendMessageTimeoutW(parent, WM_COMMAND, w, l, SMTO_ABORTIFHUNG, 2000, None).0 != 0
+        Some(SendMessageTimeoutW(parent, WM_COMMAND, w, l, SMTO_ABORTIFHUNG, 2000, None).0 != 0)
     }
 }
 

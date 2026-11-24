@@ -186,7 +186,11 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
                     Ok(())
                 })
         }
-        Action::Click { x, y, button, double } if hidden => hidden_input::click(x, y, button, double),
+        Action::Click { x, y, button, double } if hidden => hidden_input::click(x, y, button, double).map(|note| {
+            if let Some(n) = note {
+                res.data.insert("note".into(), n.into());
+            }
+        }),
         Action::TypeText { text } if hidden => hidden_input::type_text(&text),
         Action::Key { keys } if hidden => hidden_input::key(&keys),
         Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
@@ -194,9 +198,14 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
         Action::Click { x, y, button, double } => {
             // Real input: Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
             // Not WindowFromPoint: it passes over disabled windows, which are exactly the ones blocked by a modal.
+            // A disabled control there hands the click to its window, as with real input: say so.
             match hidden_input::window_at(x, y).and_then(windows_list::click_blocked) {
                 Some(why) => Err(why),
-                None => input::click(x, y, button, double).map_err(|e| e.to_string()),
+                None => input::click(x, y, button, double).map_err(|e| e.to_string()).map(|_| {
+                    if let Some(n) = hidden_input::disabled_note(x, y) {
+                        res.data.insert("note".into(), n.into());
+                    }
+                }),
             }
         }
         Action::TypeText { text } => input::type_text(&text),

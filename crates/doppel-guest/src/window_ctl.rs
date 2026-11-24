@@ -9,15 +9,17 @@ use doppel_proto::WindowOp;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_TOPMOST,
+    CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
+    MF_GRAYED, PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    WS_EX_TOPMOST,
 };
 
-const WM_CLOSE: u32 = 0x0010;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const SC_MINIMIZE: usize = 0xF020;
 const SC_MAXIMIZE: usize = 0xF030;
 const SC_RESTORE: usize = 0xF120;
+const SC_CLOSE: usize = 0xF060;
 /// How long the app gets to act on the request before the read-back decides.
 const SETTLE: Duration = Duration::from_millis(1500);
 
@@ -70,6 +72,57 @@ fn near(a: [i32; 4], b: [i32; 4]) -> bool {
     a.iter().zip(b.iter()).all(|(&x, &y)| (x as i64 - y as i64).abs() <= 2)
 }
 
+/// Back to normal (not minimized, not maximized). A window minimized from maximized comes back maximized from one
+/// SC_RESTORE, so a second one follows. False when it did not get there (or closed instead).
+unsafe fn restore_normal(h: HWND) -> Result<bool, String> {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            syscommand(h, SC_RESTORE)?;
+            wait(|| !IsIconic(h).as_bool() || !IsWindow(Some(h)).as_bool());
+        }
+        if IsWindow(Some(h)).as_bool() && IsZoomed(h).as_bool() {
+            syscommand(h, SC_RESTORE)?;
+        }
+        Ok(wait(|| state(h) == "normal" || !IsWindow(Some(h)).as_bool()) && IsWindow(Some(h)).as_bool())
+    }
+}
+
+/// Whether `w` is owned by `h`, directly or through other owned windows: owned windows stay above their owner.
+fn owned_by(w: HWND, h: HWND) -> bool {
+    let mut o = w;
+    for _ in 0..16 {
+        o = unsafe { GetWindow(o, GW_OWNER) }.unwrap_or_default();
+        if o.is_invalid() {
+            return false;
+        }
+        if o == h {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why the window's own close button would not close it now, if it would not: a modal dialog of its own holds the
+/// input, its class has no close (CS_NOCLOSE), or the app greyed out Close in its window menu.
+fn close_refused(h: HWND, name: &str) -> Option<String> {
+    unsafe {
+        if !IsWindowEnabled(h).as_bool() {
+            return Some(
+                crate::windows_list::click_blocked(h)
+                    .map(|why| why.replacen("nothing was clicked", "not closed", 1))
+                    .unwrap_or_else(|| format!("not closed: \"{name}\" is disabled (a modal window holds the input)")),
+            );
+        }
+        let no_close = GetClassLongPtrW(h, GCL_STYLE) as u32 & CS_NOCLOSE.0 != 0;
+        let menu = GetSystemMenu(h, false);
+        let greyed = !menu.is_invalid() && {
+            let st = GetMenuState(menu, SC_CLOSE as u32, MF_BYCOMMAND);
+            st != u32::MAX && st & (MF_GRAYED.0 | MF_DISABLED.0) != 0
+        };
+        (no_close || greyed).then(|| format!("not closed: \"{name}\" has its Close turned off (the app does not let it be closed now)"))
+    }
+}
+
 pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
     // An empty title matches every window: never close or move whichever happens to be in front.
     if window.trim().is_empty() {
@@ -85,18 +138,13 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
             rect(h).map(|v| v.to_string()).join(",")
         )
     };
-    unsafe {
+    let out = unsafe {
         match op {
             WindowOp::Restore => {
                 if state(h) == "normal" {
                     return Ok(format!("\"{name}\" was already normal at [{}]", rect(h).map(|v| v.to_string()).join(",")));
                 }
-                syscommand(h, SC_RESTORE)?;
-                // A window minimized from maximized comes back maximized: one more restore makes it normal.
-                if wait(|| !IsIconic(h).as_bool()) && IsZoomed(h).as_bool() {
-                    syscommand(h, SC_RESTORE)?;
-                }
-                if wait(|| state(h) == "normal") { Ok(shown(h)) } else { Err(unchanged(h, "restore")) }
+                if restore_normal(h)? { Ok(shown(h)) } else { Err(unchanged(h, "restore")) }
             }
             WindowOp::Minimize => {
                 syscommand(h, SC_MINIMIZE)?;
@@ -114,23 +162,24 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                 // Async: a window whose program hangs must not hang the guest; the read-back below decides.
                 let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 // In front of every window of its own kind: always-on-top ones (tooltips, overlays) stay above a
-                // normal window whatever it does.
+                // normal window whatever it does, and its own tool windows stay above it.
                 let on_top = topmost(h);
                 let front = || {
-                    crate::windows_list::visible(false).into_iter().find(|&w| !IsIconic(w).as_bool() && topmost(w) == on_top) == Some(h)
+                    crate::windows_list::visible(false)
+                        .into_iter()
+                        .find(|&w| !IsIconic(w).as_bool() && topmost(w) == on_top && !owned_by(w, h))
+                        == Some(h)
                 };
                 if wait(front) { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
             }
             WindowOp::Close => {
-                // Its close button does nothing while a modal dialog of its own holds the input; neither may this.
-                if !IsWindowEnabled(h).as_bool() {
-                    return Err(crate::windows_list::click_blocked(h)
-                        .map(|why| why.replacen("nothing was clicked", "not closed", 1))
-                        .unwrap_or_else(|| format!("not closed: \"{name}\" is disabled (a modal window holds the input)")));
+                if let Some(why) = close_refused(h, &name) {
+                    return Err(why);
                 }
-                PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("PostMessage: {e}"))?;
+                // What its close button sends (an app may handle it apart from WM_CLOSE, e.g. hide to the tray).
+                syscommand(h, SC_CLOSE)?;
                 // The window itself must be gone or hidden; a title it dropped is not a close.
-                if wait(|| !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool()) {
+                return if wait(|| !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool()) {
                     Ok(if IsWindow(Some(h)).as_bool() {
                         format!("\"{name}\" closed its window (hidden; the program may still run, e.g. in the tray)")
                     } else {
@@ -140,30 +189,35 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                     Err(format!(
                         "\"{name}\" is still open: it may be asking something first (save changes?); look with list_windows or ui_tree"
                     ))
-                }
+                };
             }
             WindowOp::Move => {
                 let [x, y, w, hgt] = want.ok_or("move needs x, y, w and h")?;
                 if w < 50 || hgt < 30 {
                     return Err("move needs w of at least 50 and h of at least 30".into());
                 }
-                if state(h) != "normal" {
-                    syscommand(h, SC_RESTORE)?;
-                    wait(|| state(h) == "normal");
+                if state(h) != "normal" && !restore_normal(h)? {
+                    return Err(unchanged(h, "restore before the move"));
                 }
                 SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
                     .map_err(|e| format!("SetWindowPos: {e}"))?;
-                if wait(|| near(rect(h), [x, y, w, hgt])) {
+                if wait(|| state(h) == "normal" && near(rect(h), [x, y, w, hgt])) {
                     Ok(shown(h))
                 } else {
                     Err(format!(
-                        "\"{name}\" did not take [{x},{y},{w},{hgt}]: it is at [{}] (it may keep a minimum or fixed size)",
+                        "\"{name}\" did not take [{x},{y},{w},{hgt}]: it is {} at [{}] (it may keep a minimum or fixed size)",
+                        state(h),
                         rect(h).map(|v| v.to_string()).join(",")
                     ))
                 }
             }
         }
+    };
+    // A window that closed itself instead (some do on restore) has no state or place to report.
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return Err(format!("\"{name}\" is gone: the window closed instead of doing \"{}\"", op.name()));
     }
+    out
 }
 
 #[cfg(test)]

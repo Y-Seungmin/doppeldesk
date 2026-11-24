@@ -129,7 +129,7 @@ fn is_noise(h: HWND) -> bool {
     ["tooltip", "sysshadow", "inputindicator", "input indicator", "ime"].iter().any(|k| c.contains(k))
 }
 
-fn title_of(h: HWND) -> String {
+pub fn title_of(h: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0);
     String::from_utf16_lossy(&buf[..n as usize])

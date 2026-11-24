@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
+    CWP_FLAGS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
     GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     PostMessageW, WS_EX_TRANSPARENT,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
@@ -56,9 +56,31 @@ fn make_lparam(x: i32, y: i32) -> isize {
     ((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize
 }
 
-/// Deepest visible child under screen point (x, y), and the point in its client coordinates. Click-through
-/// windows (WS_EX_TRANSPARENT overlays) are passed over, as the real hit test does.
+/// Deepest visible child under screen point (x, y) that takes mouse input, and the point in its client coordinates.
+/// Click-through windows (WS_EX_TRANSPARENT overlays) are passed over, and a disabled child hands its mouse input to
+/// its parent, as the real hit test does.
 fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
+    at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED)
+}
+
+/// The disabled control under (x, y), if one is there: its clicks go to its parent, so it does nothing itself.
+fn disabled_at(x: i32, y: i32) -> Option<HWND> {
+    let (h, _) = at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)?;
+    let disabled = unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() };
+    (disabled && unsafe { GetAncestor(h, GA_ROOT) } != h).then_some(h)
+}
+
+/// What a click at (x, y) on a disabled control did, for the reply: nothing to the control itself.
+pub fn disabled_note(x: i32, y: i32) -> Option<String> {
+    let h = disabled_at(x, y)?;
+    let mut buf = [0u16; 128];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) }.max(0) as usize;
+    let name = String::from_utf16_lossy(&buf[..n]);
+    let name = if name.is_empty() { String::new() } else { format!(" \"{name}\"") };
+    Some(format!("the control there{name} is disabled (greyed out): Windows gives the click to its window, so the control itself did nothing"))
+}
+
+fn at_point_with(x: i32, y: i32, flags: CWP_FLAGS) -> Option<(HWND, POINT)> {
     let top = crate::windows_list::visible(false).into_iter().find(|&h| unsafe {
         let mut r = RECT::default();
         let click_through = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
@@ -74,7 +96,7 @@ fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
     loop {
         let mut p = POINT { x, y };
         let _ = unsafe { ScreenToClient(h, &mut p) };
-        let c = unsafe { ChildWindowFromPointEx(h, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+        let c = unsafe { ChildWindowFromPointEx(h, p, flags) };
         if c.is_invalid() || c == h {
             return Some((h, p));
         }
@@ -139,8 +161,10 @@ pub fn window_at(x: i32, y: i32) -> Option<HWND> {
     at_point(x, y).map(|(h, _)| h)
 }
 
-pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String> {
+/// Ok carries a note for the reply when the click went past a disabled control to its window.
+pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<Option<String>, String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    let note = disabled_note(x, y);
     if let Some(why) = crate::windows_list::click_blocked(target) {
         return Err(why);
     }
@@ -153,7 +177,7 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
             post(target, BM_CLICK, 0, 0)?;
         }
         std::thread::sleep(SETTLE);
-        return Ok(());
+        return Ok(note);
     }
     let (down, mk) = match button {
         Button::Left => (0x201, 0x1),
@@ -171,7 +195,7 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<(), String>
         post(target, down + 1, 0, l)?;
     }
     std::thread::sleep(SETTLE);
-    Ok(())
+    Ok(note)
 }
 
 /// Press on the control under the start point, then moves and the release all to that control, in its client
