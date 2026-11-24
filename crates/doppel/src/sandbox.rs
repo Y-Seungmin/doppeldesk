@@ -74,6 +74,7 @@ fn wsb(tools: &Path, mailbox: &Path, o: &Options) -> String {
   <Networking>{net}</Networking>
   <MemoryInMB>{mem}</MemoryInMB>
   <ClipboardRedirection>Disable</ClipboardRedirection>
+  <AudioInput>Disable</AudioInput>
   <MappedFolders>
     <MappedFolder><HostFolder>{t}</HostFolder><SandboxFolder>C:\agent\tools</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
     <MappedFolder><HostFolder>{m}</HostFolder><SandboxFolder>C:\agent\mailbox</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
@@ -174,5 +175,7 @@ mod tests {
         assert!(x.contains(r"<HostFolder>C:\Users\A&amp;B\tools</HostFolder>"));
         assert!(x.contains("<Networking>Disable</Networking>") && x.contains("<MemoryInMB>2048</MemoryInMB>"));
         assert!(!x.contains("A&B"));
+        // Windows Sandbox gives the microphone to the sandbox unless told not to.
+        assert!(x.contains("<AudioInput>Disable</AudioInput>"));
     }
 }
