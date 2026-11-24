@@ -160,7 +160,8 @@ impl Viewer {
             };
             let first = !self.peers.contains_key(name);
             let peer = self.peers.entry(name.clone()).or_insert((v.beat, now, v));
-            if peer.0 != v.beat || (first && v.beat != 0) {
+            // A slot is reused by the next viewer, whose count may stand where the last one's stopped: the id counts.
+            if peer.0 != v.beat || peer.2.viewer != v.viewer || (first && v.beat != 0) {
                 peer.1 = now;
             } else if first {
                 peer.1 = now - VIEWER_GONE; // never beat while we looked: not watching

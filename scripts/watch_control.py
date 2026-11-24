@@ -76,6 +76,8 @@ try:
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     fw = wait(lambda: form(c), 30)[0]
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
+    for i in range(3):  # slots grown past one heartbeat (the guest could do that) must not be used
+        open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "ab").write(b"x")
     watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     h = wait(lambda: find_watch(watch.pid), 10)
     wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
@@ -83,11 +85,11 @@ try:
 
     # The window beats in a slot made before boot (a sandbox guest sees a file the host creates ~20 s late), not in a
     # file of its own. Exactly one slot beats: another doppel watch running on this PC would make this fail, not pass.
-    slot = lambda i: json.loads(open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "rb").read().decode().strip() or "{}")
+    slot = lambda i: json.loads(open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "rb").read(256).decode().strip() or "{}")
     b0 = [slot(i) for i in range(4)]; time.sleep(1.5); b1 = [slot(i) for i in range(4)]
     beating = [i for i in range(4) if b1[i].get("viewer") and b1[i].get("beat", 0) > b0[i].get("beat", 0)]
     own = [n for n in os.listdir(mb) if re.fullmatch(r"view-jpeg-[0-9a-f]{16}\.json", n)]
-    check("the window beats in one slot made before boot, no file of its own", len(beating) == 1 and not own, "slots %s, own %s" % (beating, own))
+    check("the window beats in the one usable slot made before boot, no file of its own", beating == [3] and not own, "slots %s, own %s" % (beating, own))
 
     # Without control, a click on the picture does nothing on the agent desktop.
     tree = c.call("ui_tree", window="doppel")[0]["content"][0]["text"]

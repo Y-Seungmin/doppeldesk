@@ -434,11 +434,20 @@ fn pick_slot(dir: &std::path::Path, jpeg: bool, viewer: u64) -> Option<usize> {
     let now = Instant::now();
     let mut slots = Vec::with_capacity(doppel_proto::VIEWER_SLOTS);
     for i in 0..doppel_proto::VIEWER_SLOTS {
-        // Never create a slot (only one made before boot helps), and read no more than a heartbeat: the guest can
-        // write these files.
+        // Never create a slot (only one made before boot helps). The guest can write these files: read no more than
+        // a heartbeat, and use only a slot this viewer can write that is exactly one heartbeat long (the guest reads
+        // the whole file).
         let mut raw = Vec::new();
-        let read = std::fs::File::open(dir.join(doppel_proto::viewer_slot(jpeg, i)))
-            .and_then(|f| f.take(doppel_proto::VIEW_LEN as u64).read_to_end(&mut raw));
+        let read = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(doppel_proto::viewer_slot(jpeg, i)))
+            .and_then(|f| {
+                if f.metadata()?.len() != doppel_proto::VIEW_LEN as u64 {
+                    return Err(std::io::Error::other("not one heartbeat long"));
+                }
+                f.take(doppel_proto::VIEW_LEN as u64).read_to_end(&mut raw)
+            });
         let cur = doppel_proto::decode_view(&raw);
         let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
         if s.seen.len() <= i {
@@ -452,16 +461,20 @@ fn pick_slot(dir: &std::path::Path, jpeg: bool, viewer: u64) -> Option<usize> {
     s.mine
 }
 
-/// Which slot to beat in. `slots[i]`: None when the slot file is missing, else what it holds (None: idle or
-/// unreadable) and how long it has shown that same beat. A viewer keeps its slot unless one with a lower id wrote
-/// there too (both took it at once); otherwise it takes the first that is idle, its own, or quiet for SLOT_QUIET.
+/// Which slot to beat in. `slots[i]`: None when the slot file cannot be used, else what it holds (None: idle or
+/// unreadable) and how long it has shown that same beat. A viewer keeps its slot while it shows only its own beats;
+/// when it sees another viewer there (both took it at once), it is the one that saw it that moves, so the two part
+/// even when their reads and writes keep the same order. A free slot is idle, its own, or quiet for SLOT_QUIET; the
+/// search starts at a slot picked by the id, so viewers starting together rarely meet at all.
 fn choose_slot(slots: &[Option<(Option<View>, Duration)>], viewer: u64, mine: Option<usize>) -> Option<usize> {
-    let keep = mine.filter(|&i| matches!(slots.get(i), Some(Some((cur, _))) if cur.is_none_or(|v| v.viewer >= viewer)));
+    let keep = mine.filter(|&i| matches!(slots.get(i), Some(Some((cur, _))) if cur.is_none_or(|v| v.viewer == viewer)));
     if keep.is_some() {
         return keep;
     }
-    slots.iter().position(|s| {
-        s.is_some_and(|(cur, quiet)| cur.is_none_or(|v| v.viewer == viewer || quiet > SLOT_QUIET))
+    let n = slots.len().max(1);
+    (0..n).map(|k| (viewer as usize).wrapping_add(k) % n).find(|&i| {
+        Some(i) != mine
+            && slots.get(i).is_some_and(|s| s.is_some_and(|(cur, quiet)| cur.is_none_or(|v| v.viewer == viewer || quiet > SLOT_QUIET)))
     })
 }
 
@@ -479,14 +492,17 @@ mod tests {
     fn heartbeat_slots() {
         let held = |viewer, secs| Some((Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false }), Duration::from_secs(secs)));
         let idle = Some((None, Duration::ZERO));
-        assert_eq!(choose_slot(&[held(3, 1), idle, idle], 7, None), Some(1)); // first free one
-        assert_eq!(choose_slot(&[held(3, 4), idle], 7, None), Some(0)); // its viewer closed
-        assert_eq!(choose_slot(&[None, idle], 7, None), Some(1)); // a missing slot is skipped
-        assert_eq!(choose_slot(&[None, None], 7, None), None); // a mailbox from before slots: own file
-        assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], 7, None), None); // all taken: own file
-        assert_eq!(choose_slot(&[held(7, 9), idle], 7, Some(0)), Some(0)); // keeps its own (a still beat is ours)
-        assert_eq!(choose_slot(&[held(9, 0), idle], 7, Some(0)), Some(0)); // took it at once with a higher id: keeps it
-        assert_eq!(choose_slot(&[held(3, 0), idle], 7, Some(0)), Some(1)); // ...with a lower id: moves on
+        // Viewer 8 starts its search at slot 8 % 4 = 0, viewer 9 at slot 1.
+        assert_eq!(choose_slot(&[held(3, 1), idle, idle, idle], 8, None), Some(1)); // first free one
+        assert_eq!(choose_slot(&[idle, idle, idle, idle], 9, None), Some(1)); // its own starting slot
+        assert_eq!(choose_slot(&[idle, held(3, 1), held(4, 1), held(5, 1)], 9, None), Some(0)); // wraps round
+        assert_eq!(choose_slot(&[held(3, 4), held(4, 1)], 8, None), Some(0)); // its viewer closed
+        assert_eq!(choose_slot(&[None, idle], 8, None), Some(1)); // an unusable slot is skipped
+        assert_eq!(choose_slot(&[None, None], 8, None), None); // a mailbox from before slots: own file
+        assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], 8, None), None); // all taken: own file
+        assert_eq!(choose_slot(&[held(8, 9), idle], 8, Some(0)), Some(0)); // keeps its own (a still beat is ours)
+        assert_eq!(choose_slot(&[held(9, 0), idle], 8, Some(0)), Some(1)); // another viewer wrote there: it moves on
+        assert_eq!(choose_slot(&[held(3, 0), idle], 8, Some(0)), Some(1)); // whatever that viewer's id
     }
 
     #[test]
