@@ -406,6 +406,40 @@ pub(crate) fn beat_into(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u
     if write_in_place(&path, raw).is_err() && dir.join(VIEW_NAME).exists() {
         let _ = std::fs::write(&path, raw);
     }
+    beat_shared(dir, jpeg, viewer, raw);
+}
+
+/// How long the shared heartbeat file must show the same beat before another viewer takes it over.
+const SHARED_QUIET: Duration = Duration::from_secs(3);
+
+/// Windows Sandbox shows a file the host creates about 20 s late, so a new viewer's own file is not seen at first.
+/// The shared file of the kind (`view.json` / `view-jpeg.json`) is made before boot and seen at once: the viewer also
+/// beats there while no other live viewer of the kind does. Of two that both want it, the lower id keeps it.
+fn beat_shared(dir: &std::path::Path, jpeg: bool, viewer: u64, raw: &[u8]) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<PathBuf, ((u64, u64), Instant)>>> = Mutex::new(None);
+    let path = dir.join(if jpeg { doppel_proto::VIEW_JPEG_NAME } else { VIEW_NAME });
+    let Ok(old) = std::fs::read(&path) else { return }; // never create it: only one made before boot helps
+    let cur = doppel_proto::decode_view(&old);
+    let quiet = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let key = cur.map_or((0, 0), |v| (v.viewer, v.beat));
+        let entry = seen.get_or_insert_with(HashMap::new).entry(path.clone()).or_insert((key, Instant::now()));
+        if entry.0 != key {
+            *entry = (key, Instant::now());
+        }
+        entry.1.elapsed()
+    };
+    if may_share(cur, viewer, quiet) {
+        let _ = write_in_place(&path, raw);
+    }
+}
+
+/// Whether this viewer may beat in the shared file, which holds `cur` (None: idle or unreadable) and has shown that
+/// same beat for `quiet`.
+fn may_share(cur: Option<View>, viewer: u64, quiet: Duration) -> bool {
+    cur.is_none_or(|v| v.viewer == viewer || viewer < v.viewer || quiet > SHARED_QUIET)
 }
 
 /// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
@@ -415,7 +449,20 @@ pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cell_reply;
+    use super::{View, may_share, parse_cell_reply};
+    use std::time::Duration;
+
+    #[test]
+    fn shared_heartbeat_file() {
+        let other = |viewer| Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false });
+        let (fresh, stale) = (Duration::from_secs(1), Duration::from_secs(4));
+        assert!(may_share(None, 7, fresh)); // idle file made before boot
+        assert!(may_share(other(7), 7, fresh)); // already ours
+        assert!(!may_share(other(3), 7, fresh)); // a live viewer with a lower id keeps it
+        assert!(may_share(other(9), 7, fresh)); // the lower id takes it over
+        assert!(may_share(other(3), 7, stale)); // that viewer closed
+        assert!(!may_share(other(0), 7, fresh)); // an older viewer without an id, still beating
+    }
 
     #[test]
     fn cell_reply() {

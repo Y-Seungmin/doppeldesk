@@ -54,25 +54,36 @@ try:
 
     # Two viewers of each kind, each in its own file (as doppel watch / doppel view write them): window viewers get the
     # largest size asked for (they scale down), terminal viewers the smallest (they cannot), and a still screen makes
-    # no new frames however their beats interleave.
+    # no new frames however their beats interleave. Sizes differ from the first part, so a frame left from it cannot pass.
     def own(jpeg, viewer, n, wd, ht):
         name = "view-%s-%016x.json" % ("jpeg" if jpeg else "six", viewer)
         open(os.path.join(mb, name), "wb").write(json.dumps({"beat": n, "viewer": viewer, "width": wd, "height": ht, "jpeg": jpeg}).encode().ljust(256, b" "))
+    # A viewer whose file is emptied after one good beat: the guest must still expire it (about 30 s).
+    own(True, 0xEE, 1, 320, 200)
+    time.sleep(0.5)
+    blank = os.path.join(mb, "view-jpeg-%016x.json" % 0xEE)
+    open(blank, "wb").write(b" " * 256)
     for i in range(4):
-        own(True, 0xA1, 900 + i, 1280, 800); own(True, 0xA2, 700 + i, 640, 400)
-        own(False, 0xB1, 300 + i, 960, 600); own(False, 0xB2, 400 + i, 480, 300)
+        own(True, 0xA1, 900 + i, 1200, 750); own(True, 0xA2, 700 + i, 640, 400)
+        own(False, 0xB1, 300 + i, 800, 500); own(False, 0xB2, 400 + i, 480, 300)
         time.sleep(0.5)
     j0, s0 = live(mb, "live-jpeg.json"), live(mb, "live.json")
     for i in range(4, 8):
-        own(True, 0xA1, 900 + i, 1280, 800); own(True, 0xA2, 700 + i, 640, 400)
-        own(False, 0xB1, 300 + i, 960, 600); own(False, 0xB2, 400 + i, 480, 300)
+        own(True, 0xA1, 900 + i, 1200, 750); own(True, 0xA2, 700 + i, 640, 400)
+        own(False, 0xB1, 300 + i, 800, 500); own(False, 0xB2, 400 + i, 480, 300)
         time.sleep(0.5)
     j1, s1 = live(mb, "live-jpeg.json"), live(mb, "live.json")
-    check("two window viewers: the larger size", (j1.get("width"), j1.get("height")) == (1280, 800), str((j1.get("width"), j1.get("height"))))
+    check("two window viewers: the larger size", (j1.get("width"), j1.get("height")) == (1200, 750) and j1.get("frame", 0) > jpg.get("frame", 0)
+          and os.path.exists(os.path.join(mb, "live-%06d.jpg" % j1.get("frame", 0))), str({k: j1.get(k) for k in ("frame", "width", "height")}))
     check("two terminal viewers: the smaller size", (s1.get("width"), s1.get("height")) == (480, 300), str((s1.get("width"), s1.get("height"))))
     # A blinking caret may add a frame or two; taking turns with sizes made one every tick.
     check("a still screen makes (almost) no new frames with two viewers each", j1.get("frame", 0) - j0.get("frame", 0) <= 4 and s1.get("frame", 0) - s0.get("frame", 0) <= 3,
           "jpeg %s -> %s, sixel %s -> %s" % (j0.get("frame"), j1.get("frame"), s0.get("frame"), s1.get("frame")))
+    t0 = time.time()
+    while os.path.exists(blank) and time.time() - t0 < 45:
+        own(True, 0xA1, 2000 + int(time.time()), 1200, 750)  # keep one viewer beating meanwhile
+        time.sleep(1)
+    check("an emptied viewer file expires", not os.path.exists(blank), "%.0f s" % (time.time() - t0))
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("viewers both", "ok" if results and all(results) else "FAILED")

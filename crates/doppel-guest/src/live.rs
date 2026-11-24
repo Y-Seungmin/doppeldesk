@@ -149,7 +149,15 @@ impl Viewer {
         }
         let mut active: Vec<View> = Vec::new();
         for name in &self.files {
-            let Some(v) = crate::read_shared(&dir.join(name)).and_then(|raw| decode_view(&raw)) else { continue };
+            let Some(v) = crate::read_shared(&dir.join(name)).and_then(|raw| decode_view(&raw)) else {
+                // Unreadable or emptied (or caught mid-write): it is not beating, so it still expires like a closed
+                // viewer's file instead of being read again every tick for ever.
+                let peer = self.peers.entry(name.clone()).or_insert((0, now, View::default()));
+                if now - peer.1 > VIEWER_GONE && name != VIEW_NAME && name != VIEW_JPEG_NAME {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+                continue;
+            };
             let first = !self.peers.contains_key(name);
             let peer = self.peers.entry(name.clone()).or_insert((v.beat, now, v));
             if peer.0 != v.beat || (first && v.beat != 0) {

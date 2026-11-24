@@ -81,6 +81,11 @@ try:
     wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
     time.sleep(1)
 
+    # The window also beats in view-jpeg.json, made before boot: a sandbox guest sees its own new file ~20 s late.
+    shared = lambda: json.loads(open(os.path.join(mb, "view-jpeg.json"), "rb").read().decode().strip() or "{}")
+    b0 = shared(); time.sleep(1.5); b1 = shared()
+    check("the window beats in the shared view-jpeg.json too", b1.get("viewer") and b1.get("viewer") == b0.get("viewer") and b1.get("beat", 0) > b0.get("beat", 0), str(b1))
+
     # Without control, a click on the picture does nothing on the agent desktop.
     tree = c.call("ui_tree", window="doppel")[0]["content"][0]["text"]
     import re

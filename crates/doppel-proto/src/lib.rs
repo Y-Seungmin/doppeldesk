@@ -32,7 +32,8 @@ pub const VIEW_JPEG_NAME: &str = "view-jpeg.json";
 pub const LIVE_JPEG_META_NAME: &str = "live-jpeg.json";
 
 /// The heartbeat file of one viewer (`jpeg`: a window viewer), so several of a kind can watch at once: each beats in
-/// its own file and the guest serves them all. `view.json` / `view-jpeg.json` are still read, for older viewers.
+/// its own file and the guest serves them all. `view.json` / `view-jpeg.json` are still read: older viewers beat there,
+/// and so does one current viewer of the kind, because its own file reaches a sandbox guest about 20 s late.
 pub fn viewer_file(jpeg: bool, viewer: u64) -> String {
     format!("view-{}-{viewer:016x}.json", if jpeg { "jpeg" } else { "six" })
 }
