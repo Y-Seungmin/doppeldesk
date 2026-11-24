@@ -19,7 +19,7 @@ u.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
 u.GetMenuItemCount.argtypes = [w.HMENU]
 u.GetMenuState.argtypes = [w.HMENU, w.UINT, w.UINT]
 WM_APP, WM_CONTEXTMENU, WM_CANCELMODE, WM_CLOSE, MN_GETHMENU = 0x8000, 0x007B, 0x001F, 0x0010, 0x01E1
-NIN_SELECT, MF_BYPOSITION, MF_GRAYED = 0x400, 0x400, 0x1
+NIN_SELECT, MF_BYPOSITION, MF_GRAYED, MF_DISABLED = 0x400, 0x400, 0x1, 0x2
 results = []
 
 
@@ -51,7 +51,7 @@ def windows_of(cls):
 
 
 def menu_lines(tray):
-    """Open the tray's menu, read its items (text, greyed), close it again."""
+    """Open the tray's menu, read its items (text, greyed, not selectable), close it again."""
     u.PostMessageW(tray, WM_APP + 1, 0, WM_CONTEXTMENU)
     popup = wait(lambda: (windows_of("#32768") or [None])[0], 5)
     hmenu = u.SendMessageW(popup, MN_GETHMENU, 0, 0)
@@ -59,7 +59,8 @@ def menu_lines(tray):
     for i in range(u.GetMenuItemCount(hmenu)):
         buf = ctypes.create_unicode_buffer(256)
         u.GetMenuStringW(hmenu, i, buf, 256, MF_BYPOSITION)
-        items.append((buf.value, bool(u.GetMenuState(hmenu, i, MF_BYPOSITION) & MF_GRAYED)))
+        st = u.GetMenuState(hmenu, i, MF_BYPOSITION)
+        items.append((buf.value, bool(st & MF_GRAYED), bool(st & (MF_GRAYED | MF_DISABLED))))
     u.PostMessageW(tray, WM_CANCELMODE, 0, 0)
     wait(lambda: not windows_of("#32768") or None, 5)
     return items
@@ -75,7 +76,7 @@ try:
     second = subprocess.run([DOPPEL, "tray"], timeout=10)
     check("a second tray quits at once", second.returncode == 0 and tray_p.poll() is None)
 
-    before = [t for t, _ in menu_lines(tray)]
+    before = [t for t, _, _ in menu_lines(tray)]
     check("no session: the menu says so", before and before[0] == "돌고 있는 세션 없음", str(before))
     check("the menu has its commands", all(x in before for x in ("보기 창 열기", "새 세션 알림", "Windows 시작할 때 켜기", "끝내기")), str(before))
 
@@ -84,9 +85,12 @@ try:
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     wait(lambda: form(c), 30)
     time.sleep(1.5)  # the tray looks once a second
-    lines = [t for t, grey in menu_lines(tray) if not grey]
+    items = menu_lines(tray)
+    lines = [t for t, grey, _ in items if not grey]
     mine = [t for t in lines if t.startswith("tray-test")]
     check("the session is listed with its agent, backend and work", len(mine) == 1 and "숨은 데스크탑" in mine[0] and "작업 중" in mine[0], str(lines))
+    # The viewer cannot be pointed at one session, so its row must not look like a choice that opens it.
+    check("the session row is a line to read, not a choice", all(off for t, _, off in items if t.startswith("tray-test")), str(items))
 
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
     check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
@@ -98,7 +102,7 @@ try:
 
     c.call("session_stop")
     time.sleep(1.5)
-    after = [t for t, _ in menu_lines(tray)]  # the server still runs: session_stop alone must take it off
+    after = [t for t, _, _ in menu_lines(tray)]  # the server still runs: session_stop alone must take it off
     check("a stopped session leaves the menu", after and after[0] == "돌고 있는 세션 없음", str(after))
     c.p.stdin.close(); c.p.wait(10); c = None
 

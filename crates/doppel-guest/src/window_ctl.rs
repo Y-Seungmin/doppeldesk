@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use doppel_proto::WindowOp;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_TOPMOST,
 };
 
 const WM_CLOSE: u32 = 0x0010;
@@ -42,6 +43,10 @@ fn state(h: HWND) -> &'static str {
             "normal"
         }
     }
+}
+
+fn topmost(h: HWND) -> bool {
+    unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
 fn syscommand(h: HWND, sc: usize) -> Result<(), String> {
@@ -87,6 +92,10 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                     return Ok(format!("\"{name}\" was already normal at [{}]", rect(h).map(|v| v.to_string()).join(",")));
                 }
                 syscommand(h, SC_RESTORE)?;
+                // A window minimized from maximized comes back maximized: one more restore makes it normal.
+                if wait(|| !IsIconic(h).as_bool()) && IsZoomed(h).as_bool() {
+                    syscommand(h, SC_RESTORE)?;
+                }
                 if wait(|| state(h) == "normal") { Ok(shown(h)) } else { Err(unchanged(h, "restore")) }
             }
             WindowOp::Minimize => {
@@ -104,10 +113,21 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                 }
                 // Async: a window whose program hangs must not hang the guest; the read-back below decides.
                 let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                let front = || crate::windows_list::visible(false).into_iter().find(|&w| !IsIconic(w).as_bool()) == Some(h);
+                // In front of every window of its own kind: always-on-top ones (tooltips, overlays) stay above a
+                // normal window whatever it does.
+                let on_top = topmost(h);
+                let front = || {
+                    crate::windows_list::visible(false).into_iter().find(|&w| !IsIconic(w).as_bool() && topmost(w) == on_top) == Some(h)
+                };
                 if wait(front) { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
             }
             WindowOp::Close => {
+                // Its close button does nothing while a modal dialog of its own holds the input; neither may this.
+                if !IsWindowEnabled(h).as_bool() {
+                    return Err(crate::windows_list::click_blocked(h)
+                        .map(|why| why.replacen("nothing was clicked", "not closed", 1))
+                        .unwrap_or_else(|| format!("not closed: \"{name}\" is disabled (a modal window holds the input)")));
+                }
                 PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("PostMessage: {e}"))?;
                 // The window itself must be gone or hidden; a title it dropped is not a close.
                 if wait(|| !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool()) {

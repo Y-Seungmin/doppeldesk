@@ -108,6 +108,10 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
     if let Some(why) = under.and_then(crate::windows_list::click_blocked) {
         return Err(why);
     }
+    // A greyed-out control (a disabled menu item, button or link) takes the click and does nothing.
+    if unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| !b.as_bool()) {
+        return Err(format!("nothing was clicked: {r} is disabled (greyed out)"));
+    }
     note(&el, if button == Button::Right { "right_click" } else if double { "double_click" } else { "click" }, "");
     // An item of an open Win32 menu on the hidden desktop: Invoke answered "invoked" and left the menu open with
     // nothing run (2026-11-25), so it gets the pointer click below, which does run it.
@@ -203,7 +207,8 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> bool {
         let mut buf = [0u16; 128];
         let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
         let c = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
-        c == "edit" || c.contains(".edit.") || c.starts_with("richedit")
+        // Not rich edit boxes: with change events on (ENM_CHANGE) they already send EN_CHANGE for WM_SETTEXT.
+        c == "edit" || c.contains(".edit.")
     }
     fn find_edit(h: HWND, depth: u32) -> Option<HWND> {
         if is_edit(h) {

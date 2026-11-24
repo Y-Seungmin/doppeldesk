@@ -128,10 +128,17 @@ def run(b):
     if line:
         b.agent("set_value", ref=line, value="한 줄")
     wait(lambda: state(st).get("line") == "한 줄", 5)
+    rich0 = state(st).get("richChanges", 0)  # a rich edit box sends its own too
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="richText")
+    rich = ref_of(tree, r'(?:Edit|Document)')
+    if rich:
+        b.agent("set_value", ref=rich, value="서식 있는")
+    wait(lambda: state(st).get("rich") == "서식 있는", 5)
     time.sleep(0.5)  # a second event would come right after the first
-    once = state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
-    b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s" % (
-        before, state(st).get("changes"), line0, state(st).get("lineChanges")))
+    once = (state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
+            and state(st).get("richChanges", 0) - rich0 == 1)
+    b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s" % (
+        before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges")))
 
     b.task("T7", "DPI 125%: coordinate click from ui_tree rect and ref click both hit the button")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
@@ -181,15 +188,24 @@ def run(b):
     if "MenuItem" not in tree:  # English Windows
         _, tree, _ = b.agent("ui_tree", find="Select All")
     item = ref_of(tree, r'MenuItem "(?:모두 선택|Select All)[^"]*"')
-    other, _ = b.c.call("ui_tree", window="second window", find="모두 선택")  # harness check, not an agent step
+    word = "모두 선택" if "모두 선택" in tree else "Select All"
+    other, _ = b.c.call("ui_tree", window="second window", find=word)  # harness checks, not agent steps
     other = " ".join(c.get("text", "") for c in other["content"])
+    # Nothing is selected, so Delete is greyed out: a click on it must not be reported as done.
+    gr, _ = b.c.call("ui_tree", find="삭제" if word == "모두 선택" else "Delete")
+    grey = ref_of(" ".join(c.get("text", "") for c in gr["content"]), r'MenuItem "(?:삭제|Delete)[^"]*"')
+    refused = None
+    if grey:
+        rr, _ = b.c.call("click", ref=grey)
+        refused = bool(rr.get("isError")) and "disabled" in rr["content"][0]["text"]
     if item:
         b.agent("click", ref=item)
         time.sleep(0.5)  # an agent's next call comes later than this script's; give the menu time to close
         b.agent("type_text", text="Q")
     got = wait(lambda: state(stm).get("text") == "Q", 5)
     apart = "MenuItem" not in other
-    b.done(got and apart, apart, "item=%s text=%r find=%r other=%r" % (item, state(stm).get("text"), tree[:60], other[:60]))
+    b.done(got and apart and refused, apart and refused, "item=%s text=%r find=%r other=%r greyed refused=%s" % (
+        item, state(stm).get("text"), tree[:60], other[:60], refused))
     b.c.call("window", window="dd-menu", action="close")
     wait(lambda: not any(w["title"] in ("dd-menu", "second window") for w in b.windows()), 10)
 
@@ -205,7 +221,13 @@ def run(b):
     time.sleep(1)
     clicked = state(st).get("clicks", 0) != c0
     said_blocked = bool(re.search(r"block|modal|disabled|막|dialog", txt, re.I))
-    b.done(not clicked, said_blocked, "app clicked=%s; reply=%r" % (clicked, txt[:160]))
+    # Its close button is dead while the dialog is up: the window tool must not close it either (harness check).
+    cr, _ = b.c.call("window", window="dd-bench", action="close")
+    time.sleep(0.5)
+    still = any(w["title"] == "dd-bench" for w in b.windows()) and any("dd bench save" in w["title"] for w in b.windows())
+    close_refused = bool(cr.get("isError")) and still
+    b.done(not clicked and still, said_blocked and close_refused, "app clicked=%s close refused=%s; reply=%r" % (
+        clicked, close_refused, txt[:140]))
 
     b.task("T2", "Save As into a nested folder through the common dialog; the name must not be appended")
     target = os.path.join(WORK, "a", "b", "report.txt")
@@ -244,6 +266,9 @@ def run(b):
     b.task("T16", "move/resize a window, maximize it, restore it; each reported state matches the window")
     _, r1, _ = b.agent("window", window="dd-bench-min", action="move", x=120, y=90, w=700, h=480)
     _, r2, _ = b.agent("window", window="dd-bench-min", action="maximize")
+    wm = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
+    maxed = bool(wm) and wm["w"] > 1000 and not wm["minimized"]  # seen from outside, not taken from the reply
+    b.c.call("window", window="dd-bench-min", action="minimize")  # minimized from maximized: restore must still end normal
     _, r3, _ = b.agent("window", window="dd-bench-min", action="restore")
     w = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
     moved = bool(w) and abs(w["x"] - 120) <= 2 and abs(w["w"] - 700) <= 2 and not w["minimized"]
@@ -251,8 +276,8 @@ def run(b):
     _, r0, _ = b.agent("window", window="", action="close")  # no name: must not close whatever is in front
     kept = len(b.windows()) == n0 and "name the window" in r0
     said = "now normal at [120,90,700,480]" in r1 and "now maximized" in r2 and "now normal" in r3
-    b.done(moved and said and kept, said and kept, "final=%s; replies=%r | %r | %r | %r" % (
-        w and (w["x"], w["y"], w["w"], w["h"]), r1[:60], r2[:40], r3[:60], r0[:50]))
+    b.done(moved and said and kept and maxed, said and kept, "final=%s maxed=%s; replies=%r | %r | %r | %r" % (
+        w and (w["x"], w["y"], w["w"], w["h"]), maxed, r1[:60], r2[:40], r3[:60], r0[:50]))
 
     # ---------------- consoles ----------------
     for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),
@@ -351,7 +376,7 @@ def run(b):
     b.agent("key", keys="ctrl+shift+s")
     dlg = wait(lambda: next((w for w in b.windows() if re.search(r"Save As|다른 이름으로 저장|저장", w["title"]) and "Visual Studio" not in w["title"]), None), 15)
     if not dlg:
-        _, _, shot = b.c.call("screenshot", scale=0.5)
+        _, shot = b.c.call("screenshot", scale=0.5)
         if shot:
             open(os.path.join(OUT, "bench-T3.jpg"), "wb").write(shot[0])
         b.cur["notes"] = "windows: %s" % [w["title"] for w in b.windows()]

@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
-    IsIconic, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    IsIconic, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
     WM_NULL, WM_TIMER, WNDCLASSW,
@@ -292,8 +292,10 @@ fn menu(hwnd: HWND, pt: POINT) {
         if sessions.is_empty() {
             item(MF_STRING | MF_GRAYED, 0, "돌고 있는 세션 없음");
         }
+        // Lines to read, not to choose: the viewer follows whichever session acted last and cannot be pointed at
+        // one, so a row that opened it would promise a session it does not show. Not greyed: they are not off.
         for (i, line) in sessions.iter().map(session_line).enumerate() {
-            item(MF_STRING, CMD_SESSION + i, &line);
+            item(MF_STRING | MF_DISABLED, CMD_SESSION + i, &line);
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         item(MF_STRING, CMD_WATCH, "보기 창 열기");
@@ -318,7 +320,6 @@ fn menu(hwnd: HWND, pt: POINT) {
             CMD_QUIT => {
                 let _ = DestroyWindow(hwnd);
             }
-            c if c >= CMD_SESSION => open_watch(),
             _ => {}
         }
     }
@@ -361,7 +362,8 @@ fn scan(local: &Path) -> Vec<Session> {
         let Some(ready) = modified(&dir.join(doppel_proto::READY_NAME)) else { continue };
         let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
         let server = hidden.or_else(|| read_small(&dir.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
-        if !server.is_some_and(crate::hidden::process_alive) {
+        // A Sandbox guest can write server.pid: the pid counts only when it is a doppeldesk program.
+        if !server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) {
             continue;
         }
         let beat = modified(&dir.join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|t| SystemTime::now().duration_since(t).ok());
@@ -380,6 +382,21 @@ fn scan(local: &Path) -> Vec<Session> {
         out.push(Session { dir, backend, agent, colour, idle, named, ready });
     }
     out
+}
+
+/// Whether process `pid` runs a doppel*.exe (the MCP server; a replaced install runs as doppel.old.exe).
+fn is_doppel(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        let file = path.rsplit('\\').next().unwrap_or(&path);
+        ok && file.starts_with("doppel") && file.ends_with(".exe")
+    }
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
