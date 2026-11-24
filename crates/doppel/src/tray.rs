@@ -61,7 +61,7 @@ struct Session {
     backend: &'static str,
     agent: String,
     colour: (u8, u8, u8),
-    /// Seconds since its server last asked the guest for something, if known.
+    /// Milliseconds since its server last asked the guest for something, if it has since the session started.
     idle: Option<u64>,
 }
 
@@ -196,8 +196,8 @@ fn tick(hwnd: HWND) {
         let Some(s) = s.as_mut() else { return };
         s.sessions = scan(&s.local, &mut s.sandbox);
         let fresh: Vec<&Session> = s.sessions.iter().filter(|x| !s.known.contains(&x.dir)).collect();
-        if let Some(first) = fresh.first().filter(|_| notify_on()) {
-            notice = Some((format!("{}가 자기 데스크탑을 열었음", first.agent), format!("{} · 눌러서 보기 창 열기", first.backend)));
+        if !fresh.is_empty() && notify_on() {
+            notice = Some(announce(&fresh));
         }
         // Forget folders that went away, so a session started again in the same folder is announced again.
         s.known = s.sessions.iter().map(|x| x.dir.clone()).collect();
@@ -226,10 +226,9 @@ fn tick(hwnd: HWND) {
         fill(&mut nid.szInfo, &body);
         nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
     }
-    if nid.uFlags.0 != 0 {
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
+    // Fails when the icon was never added (the notification area was not up yet): add it now.
+    if nid.uFlags.0 != 0 && unsafe { !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
+        add_icon(hwnd);
     }
     FREE.with_borrow_mut(|f| {
         for icon in f.drain(..) {
@@ -244,6 +243,14 @@ thread_local! {
 
 fn notice_free(icon: HICON) {
     FREE.with_borrow_mut(|f| f.push(icon));
+}
+
+/// The notice for sessions that just started: one names its agent, several are counted.
+fn announce(fresh: &[&Session]) -> (String, String) {
+    match fresh {
+        [one] => (format!("{}가 자기 데스크탑을 열었음", one.agent), format!("{} · 눌러서 보기 창 열기", one.backend)),
+        _ => (format!("에이전트 {}개가 자기 데스크탑을 열었음", fresh.len()), "눌러서 보기 창 열기".into()),
+    }
 }
 
 fn menu(hwnd: HWND) {
@@ -286,8 +293,11 @@ fn menu(hwnd: HWND) {
     }
 }
 
-/// Bring the window viewer forward, or start one.
+/// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 fn open_watch() {
+    thread_local! {
+        static STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
             if IsIconic(h).as_bool() {
@@ -297,51 +307,66 @@ fn open_watch() {
             return;
         }
     }
+    if STARTED.get().is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the viewer makes its own window; no console beside it
-        let _ = std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn();
+        if std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn().is_ok() {
+            STARTED.set(Some(Instant::now()));
+        }
     }
 }
 
-/// The running sessions: a hidden desktop while its server process lives, the Sandbox while it runs and its helper
-/// has reported ready.
+/// The running sessions: their helper reported ready and their MCP server still runs (a hidden desktop's folder is
+/// named by it, a Sandbox's mailbox has `server.pid`), and for the Sandbox, a Windows Sandbox runs.
 fn scan(local: &Path, sandbox: &mut (bool, Option<Instant>)) -> Vec<Session> {
     let mut out = Vec::new();
     for (name, dir) in crate::view::session_dirs(local) {
-        let alive = match name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok()) {
-            Some(pid) => crate::hidden::process_alive(pid),
-            None => {
-                if !dir.join(doppel_proto::READY_NAME).exists() {
-                    false
-                } else {
-                    if sandbox.1.is_none_or(|t| t.elapsed() > SANDBOX_CHECK) {
-                        *sandbox = (crate::sandbox::running().unwrap_or(false), Some(Instant::now()));
-                    }
-                    sandbox.0
-                }
-            }
-        };
-        if !alive {
+        let Some(ready) = modified(&dir.join(doppel_proto::READY_NAME)) else { continue };
+        let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
+        let server = hidden.or_else(|| read_small(&dir.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
+        if !server.is_some_and(crate::hidden::process_alive) {
             continue;
         }
-        let (agent, colour) = agent_style(&std::fs::read_to_string(dir.join(doppel_proto::AGENT_NAME)).unwrap_or_default());
-        let idle = std::fs::metadata(dir.join(doppel_proto::INBOX_NAME))
-            .and_then(|m| m.modified())
-            .ok()
+        if hidden.is_none() {
+            if sandbox.1.is_none_or(|t| t.elapsed() > SANDBOX_CHECK) {
+                *sandbox = (crate::sandbox::running().unwrap_or(false), Some(Instant::now()));
+            }
+            if !sandbox.0 {
+                continue;
+            }
+        }
+        let (agent, colour) = agent_style(&read_small(&dir.join(doppel_proto::AGENT_NAME)));
+        // The idle inbox is written before the helper starts: only a later write is an action.
+        let idle = modified(&dir.join(doppel_proto::INBOX_NAME))
+            .filter(|t| *t > ready)
             .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map(|d| d.as_secs());
+            .map(|d| d.as_millis() as u64);
         let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
         out.push(Session { dir, backend, agent, colour, idle });
     }
     out
 }
 
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The start of a small text file (a name, a pid): a Sandbox guest can write the mailbox, so never all of it.
+fn read_small(path: &Path) -> String {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let _ = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut raw));
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 /// The icon's colour and whether it is strong: the colour of the agent that acted last, strong while one works.
 fn look(sessions: &[Session]) -> ((u8, u8, u8), bool) {
     match sessions.iter().min_by_key(|s| s.idle.unwrap_or(u64::MAX)) {
         None => (GREY, false),
-        Some(s) => (s.colour, s.idle.is_some_and(|i| i < BUSY.as_secs())),
+        Some(s) => (s.colour, s.idle.is_some_and(|i| i < BUSY.as_millis() as u64)),
     }
 }
 
@@ -357,15 +382,15 @@ fn ago(secs: u64) -> String {
 
 fn session_line(s: &Session) -> String {
     let when = match s.idle {
-        Some(i) if i < BUSY.as_secs() => format!("작업 중 · {} 동작", ago(i)),
-        Some(i) => format!("조용함 · 마지막 동작 {}", ago(i)),
+        Some(i) if i < BUSY.as_millis() as u64 => format!("작업 중 · {} 동작", ago(i / 1000)),
+        Some(i) => format!("조용함 · 마지막 동작 {}", ago(i / 1000)),
         None => "아직 동작 없음".into(),
     };
     format!("{} · {} · {}", s.agent, s.backend, when)
 }
 
 fn tip(sessions: &[Session]) -> String {
-    let busy = sessions.iter().filter(|s| s.idle.is_some_and(|i| i < BUSY.as_secs())).count();
+    let busy = sessions.iter().filter(|s| s.idle.is_some_and(|i| i < BUSY.as_millis() as u64)).count();
     match (sessions.len(), busy) {
         (0, _) => "doppeldesk · 돌고 있는 세션 없음".into(),
         (n, 0) => format!("doppeldesk · 세션 {n}개, 모두 조용함"),
@@ -526,9 +551,10 @@ fn set_autostart(on: bool) {
 mod tests {
     use super::*;
 
+    /// `idle` in seconds.
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
-        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle }
+        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000) }
     }
 
     #[test]
@@ -551,6 +577,17 @@ mod tests {
         let (codex, claude) = (session("codex", Some(300)), session("claude-code", Some(3)));
         assert_eq!(look(&[codex.clone(), claude.clone()]), (claude.colour, true));
         assert_eq!(look(std::slice::from_ref(&codex)), (codex.colour, false));
+        // Within one second: the one that acted later wins, not the first listed.
+        let (mut a, mut b) = (session("codex", None), session("claude-code", None));
+        (a.idle, b.idle) = (Some(1800), Some(1200));
+        assert_eq!(look(&[a, b.clone()]), (b.colour, true));
+    }
+
+    #[test]
+    fn notices() {
+        let (a, b) = (session("codex", None), session("claude-code", None));
+        assert_eq!(announce(&[&a]).0, "Codex가 자기 데스크탑을 열었음");
+        assert_eq!(announce(&[&a, &b]).0, "에이전트 2개가 자기 데스크탑을 열었음");
     }
 
     #[test]

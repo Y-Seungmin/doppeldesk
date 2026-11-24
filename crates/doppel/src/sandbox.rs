@@ -117,6 +117,7 @@ impl Sandbox {
         std::fs::create_dir_all(&tools).map_err(|e| format!("{}: {e}", tools.display()))?;
         std::fs::copy(&guest, tools.join("doppel-guest.exe")).map_err(|e| e.to_string())?;
         let mailbox = Mailbox::create(work.join("mailbox"))?; // before boot, see proto
+        std::fs::write(mailbox.dir().join(doppel_proto::SERVER_PID_NAME), std::process::id().to_string()).map_err(|e| e.to_string())?;
         let config = work.join("doppeldesk.wsb");
         std::fs::write(&config, wsb(&tools, mailbox.dir(), &o)).map_err(|e| e.to_string())?;
 

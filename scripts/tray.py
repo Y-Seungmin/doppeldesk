@@ -65,8 +65,8 @@ def menu_lines(tray):
     return items
 
 
-if u.FindWindowW("DoppeldeskTray", None):
-    sys.exit("a doppel tray is already running; quit it from its menu first")
+if u.FindWindowW("DoppeldeskTray", None) or windows_of("DoppeldeskWatch"):
+    sys.exit("a doppel tray or doppel watch is already running; close it first (this test counts and closes viewers)")
 tray_p = subprocess.Popen([DOPPEL, "tray"])
 c = None
 try:
