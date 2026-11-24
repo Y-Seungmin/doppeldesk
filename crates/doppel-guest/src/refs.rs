@@ -162,9 +162,10 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
         // The middle must show the ref's own window: another window over it (an always-on-top one, a popup) would
         // take the click while the reply named the ref.
         if let Some(own) = under {
-            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsChild};
             let at = crate::hidden_input::window_at(x, y);
-            if at.is_none_or(|a| a != own && GetAncestor(a, GA_ROOT) != GetAncestor(own, GA_ROOT)) {
+            // Its own window, a child of it, or the window it sits in; not another control or window over it.
+            if at.is_none_or(|a| a != own && !IsChild(own, a).as_bool() && !IsChild(a, own).as_bool()) {
                 let what = at.map(|a| crate::windows_list::title_of(GetAncestor(a, GA_ROOT))).filter(|t| !t.is_empty());
                 return Err(format!(
                     "nothing was clicked: the middle of {r} ({x},{y}) is covered by {}; move or close that first, or ui_tree again",
@@ -246,9 +247,15 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> Option<bool> {
         }
         None
     }
+    fn is_combo(h: HWND) -> bool {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase().contains("combobox")
+    }
     unsafe {
         let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0))?;
-        let edit = find_edit(own, 2)?;
+        // The box itself, or a combo box's own edit; not some other edit inside a control that keeps its own value.
+        let edit = if is_edit(own) { own } else if is_combo(own) { find_edit(own, 2)? } else { return None };
         // A single-line box set directly already sent EN_CHANGE itself; a second one would count the change twice.
         // Multi-line boxes never send it, and a combo box hides its own edit's one.
         let multiline = GetWindowLongW(edit, GWL_STYLE) as u32 & ES_MULTILINE != 0;

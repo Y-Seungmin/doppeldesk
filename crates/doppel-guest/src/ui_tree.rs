@@ -197,7 +197,8 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
                 let top = walker.GetParentElement(e).ok().is_some_and(|parent| uia.CompareElements(&parent, &desktop).is_ok_and(|b| b.as_bool()));
                 let named = e.CurrentName().is_ok_and(|n| !n.is_empty());
                 let filled = walker.GetFirstChildElement(e).is_ok() || raw.GetFirstChildElement(e).is_ok();
-                top && (named || filled)
+                let menu = e.CurrentControlType().is_ok_and(|t| t == UIA_MenuControlTypeId); // may be blind (see note)
+                top && (named || filled || menu)
             })
             .collect();
         let find = find.map(str::to_lowercase).filter(|f| !f.is_empty());

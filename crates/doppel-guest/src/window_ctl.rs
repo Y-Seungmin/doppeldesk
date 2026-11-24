@@ -9,10 +9,10 @@ use doppel_proto::WindowOp;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
+    CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
     MF_GRAYED, PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WS_EX_TOPMOST,
+    WS_EX_TOPMOST, WS_SYSMENU,
 };
 
 const WM_SYSCOMMAND: u32 = 0x0112;
@@ -113,13 +113,20 @@ fn close_refused(h: HWND, name: &str) -> Option<String> {
                     .unwrap_or_else(|| format!("not closed: \"{name}\" is disabled (a modal window holds the input)")),
             );
         }
-        let no_close = GetClassLongPtrW(h, GCL_STYLE) as u32 & CS_NOCLOSE.0 != 0;
+        // No window menu (WS_SYSMENU) means no close button on its title bar either.
+        let no_close = GetClassLongPtrW(h, GCL_STYLE) as u32 & CS_NOCLOSE.0 != 0
+            || GetWindowLongW(h, GWL_STYLE) as u32 & WS_SYSMENU.0 == 0;
         let menu = GetSystemMenu(h, false);
         let greyed = !menu.is_invalid() && {
             let st = GetMenuState(menu, SC_CLOSE as u32, MF_BYCOMMAND);
             st != u32::MAX && st & (MF_GRAYED.0 | MF_DISABLED.0) != 0
         };
-        (no_close || greyed).then(|| format!("not closed: \"{name}\" has its Close turned off (the app does not let it be closed now)"))
+        (no_close || greyed).then(|| {
+            format!(
+                "not closed: \"{name}\" has no close button or has it turned off; close it the app's own way (its own \
+                 button or menu, or the key alt+f4 if it takes it)"
+            )
+        })
     }
 }
 

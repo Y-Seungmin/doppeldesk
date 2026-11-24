@@ -138,6 +138,10 @@ pub fn stop() -> Result<(), String> {
 }
 
 pub fn kill() {
+    // The server pid beside the mailbox: a guest started by hand afterwards must not count as this server's session.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let _ = std::fs::remove_file(PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME));
+    }
     for p in SANDBOX_PROCESSES {
         let _ = Command::new("taskkill").args(["/F", "/IM", p]).output(); // fails for the ones not running
     }

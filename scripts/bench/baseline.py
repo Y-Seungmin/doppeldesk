@@ -140,7 +140,7 @@ def run(b):
     b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s" % (
         before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges")))
 
-    b.task("T7", "DPI 125%: coordinate click from ui_tree rect and ref click both hit the button")
+    b.task("T7", "DPI scaling (125% on the test PC): coordinate click from ui_tree rect and ref click both hit the button")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
     r = rect_of(tree, r'Button "Go"')
     go = ref_of(tree, r'Button "Go"')
@@ -151,7 +151,11 @@ def run(b):
     if go:
         b.agent("click", ref=go)
     ref_ok = wait(lambda: state(st).get("clicks", 0) == c0 + 2, 5)
-    b.done(coord_ok and ref_ok, None, "coord=%s ref=%s rect=%s" % (bool(coord_ok), bool(ref_ok), r))
+    # The form asks for a 120 px wide button: its width on screen is the scale. At 100 % nothing is tested.
+    scale = r[2] / 120 if r else 0
+    scaled = scale > 1.05
+    b.done(coord_ok and ref_ok and scaled, None, "coord=%s ref=%s rect=%s scale=%.2f%s" % (
+        bool(coord_ok), bool(ref_ok), r, scale, "" if scaled else " (not scaled: DPI not tested)"))
 
     b.task("T9", "split button: open the drop-down part and pick an item (not the default action)")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Borders")
@@ -209,6 +213,12 @@ def run(b):
     if grey:
         rr, _ = b.c.call("click", ref=grey)
         refused = bool(rr.get("isError")) and "disabled" in rr["content"][0]["text"]
+        # The same item by coordinates: the menu takes the click and runs nothing, and the reply must say so.
+        gt = " ".join(c.get("text", "") for c in gr["content"])
+        g = rect_of(gt, r'MenuItem "(?:삭제|Delete)[^"]*"')
+        if g:
+            cr, _ = b.c.call("click", x=g[0] + g[2] // 2, y=g[1] + g[3] // 2)
+            refused = refused and "greyed" in cr["content"][0]["text"]
     if item:
         b.agent("click", ref=item)
         time.sleep(0.5)  # an agent's next call comes later than this script's; give the menu time to close

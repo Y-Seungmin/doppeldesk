@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_FLAGS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
+    CWP_FLAGS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
     GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     PostMessageW, WS_EX_TRANSPARENT,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
@@ -60,7 +60,19 @@ fn make_lparam(x: i32, y: i32) -> isize {
 /// Click-through windows (WS_EX_TRANSPARENT overlays) are passed over, and a disabled child hands its mouse input to
 /// its parent, as the real hit test does.
 fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
-    at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED)
+    // Not CWP_SKIPDISABLED: it can pick an enabled sibling lying under the disabled control instead of its parent.
+    let (mut h, _) = at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)?;
+    unsafe {
+        while !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() && GetAncestor(h, GA_ROOT) != h {
+            match windows::Win32::UI::WindowsAndMessaging::GetParent(h) {
+                Ok(p) if !p.is_invalid() => h = p,
+                _ => break,
+            }
+        }
+        let mut p = POINT { x, y };
+        let _ = ScreenToClient(h, &mut p);
+        Some((h, p))
+    }
 }
 
 /// The disabled control under (x, y), if one is there: its clicks go to its parent, so it does nothing itself.
@@ -70,14 +82,41 @@ fn disabled_at(x: i32, y: i32) -> Option<HWND> {
     (disabled && unsafe { GetAncestor(h, GA_ROOT) } != h).then_some(h)
 }
 
-/// What a click at (x, y) on a disabled control did, for the reply: nothing to the control itself.
+/// What a click at (x, y) on a disabled control or a greyed-out menu item did, for the reply: nothing.
 pub fn disabled_note(x: i32, y: i32) -> Option<String> {
+    if let Some(n) = greyed_menu_item_at(x, y) {
+        return Some(n);
+    }
     let h = disabled_at(x, y)?;
     let mut buf = [0u16; 128];
     let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf) }.max(0) as usize;
     let name = String::from_utf16_lossy(&buf[..n]);
     let name = if name.is_empty() { String::new() } else { format!(" \"{name}\"") };
     Some(format!("the control there{name} is disabled (greyed out): Windows gives the click to its window, so the control itself did nothing"))
+}
+
+/// A greyed-out item of an open Win32 menu at (x, y): the menu takes the click and runs nothing. Menu items have no
+/// window of their own, so the menu is asked (MN_GETHMENU, MenuItemFromPoint).
+fn greyed_menu_item_at(x: i32, y: i32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuState, HMENU, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MenuItemFromPoint};
+    const MN_GETHMENU: u32 = 0x01E1;
+    let (h, _) = at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)?;
+    if !is_menu_window(h) {
+        return None;
+    }
+    let mut out = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(h, MN_GETHMENU, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut out)) };
+    if ok.0 == 0 || out == 0 {
+        return None;
+    }
+    let menu = HMENU(out as *mut _);
+    let i = unsafe { MenuItemFromPoint(Some(h), menu, POINT { x, y }) };
+    if i < 0 {
+        return None;
+    }
+    let st = unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) };
+    (st != u32::MAX && st & (MF_GRAYED.0 | MF_DISABLED.0) != 0)
+        .then(|| "that menu item is greyed out: the menu took the click and ran nothing".to_string())
 }
 
 fn at_point_with(x: i32, y: i32, flags: CWP_FLAGS) -> Option<(HWND, POINT)> {
