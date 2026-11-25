@@ -563,6 +563,16 @@ fn done(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(with_notes(msg.into()))])
 }
 
+/// A JSON result keeps its text block pure JSON (callers parse it); notes about earlier calls go in a block of their own.
+fn done_json(json: String) -> CallToolResult {
+    let notes = crate::mailbox::take_notes();
+    let mut blocks = vec![ContentBlock::text(json)];
+    if !notes.is_empty() {
+        blocks.push(ContentBlock::text(format!("Note: {}.", notes.join("; "))));
+    }
+    CallToolResult::success(blocks)
+}
+
 /// The result text, then what became of earlier calls that timed out (see `Mailbox::collect_late`).
 /// What an action changed (windows opened, closed, renamed, the front one), as the guest reported it.
 fn changes(r: &doppel_proto::Response) -> String {
@@ -785,7 +795,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     )]
     async fn list_windows(&self) -> CallToolResult {
         match self.windows().await {
-            Ok(w) => done(w.to_string()),
+            Ok(w) => done_json(w.to_string()),
             Err(e) => fail(e),
         }
     }

@@ -97,7 +97,9 @@ impl Mailbox {
             let _ = std::fs::remove_file(&path);
             let note = match serde_json::from_str::<Response>(&text) {
                 Ok(r) if r.ok => format!("the earlier {what} that timed out did run, late"),
-                Ok(r) => format!("the earlier {what} that timed out did not run: {}", r.error.unwrap_or_default()),
+                // An error that comes late may follow input that was already sent (a box that took the text and then
+                // held something else): it says how it ended, not that nothing happened.
+                Ok(r) => format!("the earlier {what} that timed out ended late with an error (look before doing it again): {}", r.error.unwrap_or_default()),
                 Err(_) => format!("the earlier {what} that timed out sent an unreadable reply"),
             };
             push_note(note);
