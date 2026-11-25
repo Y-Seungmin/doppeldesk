@@ -94,13 +94,40 @@ pub struct Control {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expires_ms: u64,
     pub actions: Vec<Action>,
-    /// The person at this viewer is in control: the agent's requests are refused until `release`, or until no batch
-    /// has said so for a few seconds.
+    /// Which viewer run sent this (its `View::viewer`): control belongs to one viewer, and only that one can keep it
+    /// or end it. 0: a viewer older than this.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub viewer: u64,
+    /// The person at this viewer is in control: the agent's requests are refused until `release`, or until this
+    /// viewer has not said so for a few seconds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
-    /// The person hands the desktop back: ends their control and answers the agent's request for them.
+    /// The person hands the desktop back: ends this viewer's control and answers the agent's request for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release: bool,
+}
+
+/// The longest reason `hand_off` shows the person, in characters.
+pub const REASON_MAX: usize = 200;
+
+/// Text from the agent (or from a file anyone could write) made plain before a person is shown it in a terminal
+/// line, a window or a balloon: every control character (CR, LF, ESC, tab, C1...), every character that is not
+/// drawn or turns the text around (zero-width, bidirectional marks and overrides, line separators) and every kind
+/// of space becomes one space, runs of them become one, and the text is cut to `max` characters.
+pub fn plain(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let hidden = matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F);
+        if c.is_control() || c.is_whitespace() || hidden {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let cut: String = out.trim_end().chars().take(max).collect();
+    cut.trim_end().to_string()
 }
 
 /// What the guest writes into `guest-alive.json` every GUEST_BEAT, and at once when `hold` changes.
@@ -577,6 +604,23 @@ mod tests {
     fn shot_names_follow_the_request() {
         assert_eq!(shot_name(42), "shot-000042.jpg");
         assert_ne!(shot_name(42), INBOX_NAME);
+    }
+
+    #[test]
+    fn plain_text_has_no_control_or_hidden_characters() {
+        // What a terminal would obey: carriage return, line feed, escape sequences, backspace, bell, C1 controls.
+        assert_eq!(plain("sign in\r\nOK: done\x1b[2J\x1b]0;title\x07 now\x08\u{9b}31m", 200), "sign in OK: done [2J ]0;title now 31m");
+        // Hidden and direction-changing characters, and odd spaces.
+        assert_eq!(plain("a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{2028}f\u{a0}\u{3000}g\u{e0041}h", 200), "a b c d e f g h");
+        assert_eq!(plain("  \t two   spaces\n\n", 200), "two spaces");
+        assert!(plain("\x1b\r\n\u{202e}", 200).is_empty());
+        for c in (0..=0x9f).filter_map(char::from_u32).filter(|c| c.is_control()) {
+            assert_eq!(plain(&format!("a{c}b"), 200), "a b", "{:#x}", c as u32);
+        }
+        // Cut by characters, never in the middle of one, and no space left at the end.
+        assert_eq!(plain(&"\u{d55c}".repeat(300), REASON_MAX).chars().count(), REASON_MAX);
+        assert_eq!(plain("abc def", 4), "abc");
+        assert_eq!(plain("plain words stay", 200), "plain words stay");
     }
 
     #[test]

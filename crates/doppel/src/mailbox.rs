@@ -49,7 +49,13 @@ impl Mailbox {
         // Only actions that change something are worth a late note; a look that came too late is just dropped.
         let looks = matches!(
             action,
-            Action::Ping | Action::Screenshot { .. } | Action::ListWindows | Action::UiTree { .. } | Action::ClipboardGet | Action::WaitIdle { .. }
+            Action::Ping
+                | Action::Screenshot { .. }
+                | Action::ListWindows
+                | Action::UiTree { .. }
+                | Action::ClipboardGet
+                | Action::WaitIdle { .. }
+                | Action::HandOff { reason: None, cancel: false }
         );
         let what = serde_json::to_value(&action).ok().and_then(|v| v.get("action")?.as_str().map(str::to_string)).unwrap_or_default();
         self.seq += 1;
@@ -64,13 +70,14 @@ impl Mailbox {
                 if r.seq != self.seq {
                     return Err(format!("reply {} does not match request {}", r.seq, self.seq));
                 }
+                // What the person did while they had the desktop (the guest repeats it until the agent acted). Also
+                // from a reply that came too late: the guest may have counted that request as the agent acting.
+                if let Some(n) = r.data.get("person").and_then(|n| n.as_str()) {
+                    push_note_once(n.to_string());
+                }
                 if Instant::now() > deadline {
                     let how = if r.ok { "it did run".to_string() } else { format!("it failed: {}", r.error.unwrap_or_default()) };
                     return Err(format!("late reply: the answer came after the time limit; {how}"));
-                }
-                // What the person did while they had the desktop (the guest repeats it until the agent acted).
-                if let Some(n) = r.data.get("person").and_then(|n| n.as_str()) {
-                    push_note_once(n.to_string());
                 }
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
@@ -99,7 +106,13 @@ impl Mailbox {
             let path = dir.join(response_name(*seq));
             let Ok(text) = std::fs::read_to_string(&path) else { return true };
             let _ = std::fs::remove_file(&path);
-            let note = match serde_json::from_str::<Response>(&text) {
+            let reply = serde_json::from_str::<Response>(&text);
+            // The note about the person's turn came with this reply and with no other (the guest stops repeating
+            // it once the agent acted): it is passed on with the late notice.
+            if let Some(n) = reply.as_ref().ok().and_then(|r| r.data.get("person")).and_then(|n| n.as_str()) {
+                push_note_once(n.to_string());
+            }
+            let note = match reply {
                 Ok(r) if r.ok => format!("the earlier {what} that timed out did run, late"),
                 // An error that comes late may follow input that was already sent (a box that took the text and then
                 // held something else): it says how it ended, not that nothing happened.
@@ -167,8 +180,15 @@ mod tests {
         std::fs::write(dir.join(response_name(1)), r#"{"seq":1,"ok":true}"#).unwrap();
         let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
         assert_eq!(take_notes(), vec!["the earlier click that timed out did run, late".to_string()]);
+        // The note about the person's turn that came with a late reply is not lost.
+        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false };
+        let _ = mb.request(click, Instant::now() + Duration::from_millis(30)).await;
+        let _ = take_notes();
+        std::fs::write(dir.join(response_name(3)), r#"{"seq":3,"ok":true,"data":{"person":"the person had control"}}"#).unwrap();
+        let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
+        assert_eq!(take_notes(), vec!["the person had control".to_string(), "the earlier click that timed out did run, late".to_string()]);
         // A look that timed out is not reported later.
-        std::fs::write(dir.join(response_name(2)), r#"{"seq":2,"ok":true}"#).unwrap();
+        std::fs::write(dir.join(response_name(4)), r#"{"seq":4,"ok":true}"#).unwrap();
         let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
         assert!(take_notes().is_empty());
         let _ = std::fs::remove_dir_all(&dir);

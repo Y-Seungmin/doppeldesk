@@ -37,11 +37,34 @@ const HOLD_BEAT: Duration = Duration::from_secs(1);
 /// What a viewer says about its person's control with the batches it sends.
 #[derive(Default)]
 pub(crate) struct Say {
-    /// In control: said with every batch, and with an empty one when none went out for HOLD_BEAT.
+    /// This viewer run (`View::viewer`): control is its own, no other viewer's.
+    pub(crate) viewer: u64,
+    /// Wants control: said with every batch, and with an empty one when none went out for HOLD_BEAT.
     pub(crate) hold: bool,
     /// Hand the desktop back to the agent: said once, then cleared.
     pub(crate) release: bool,
+    /// The guest answered a batch that said `hold` without an error: this viewer is in control. Until then it only
+    /// asked for it, and shows no control and passes no input on.
+    pub(crate) acked: bool,
+    /// The batch in flight said `hold`.
+    sent_hold: bool,
     last: Option<Instant>,
+}
+
+impl Say {
+    pub(crate) fn of(viewer: u64) -> Self {
+        Say { viewer, ..Default::default() }
+    }
+
+    /// Back to watching, saying nothing more.
+    pub(crate) fn clear(&mut self) {
+        *self = Say::of(self.viewer);
+    }
+
+    /// The person asks for control (true) or hands back (false).
+    pub(crate) fn turn(&mut self, on: bool) {
+        *self = Say { hold: on, release: !on, ..Say::of(self.viewer) };
+    }
 }
 
 /// Whose turn it is in a session when not the agent's (`guest-alive.json`). None also for another session's file.
@@ -50,9 +73,14 @@ pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_pr
     alive.hold.filter(|_| alive.session == session)
 }
 
-/// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced.
+/// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced. The reason in it is
+/// shown to the person (a status line, a window, a balloon) and the file is only a file: it is made plain again.
 pub(crate) fn read_alive(dir: &std::path::Path) -> Option<doppel_proto::Alive> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?).ok()
+    let mut alive: doppel_proto::Alive = serde_json::from_str(&std::fs::read_to_string(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?).ok()?;
+    if let Some(r) = alive.hold.as_mut().and_then(|h| h.reason.as_mut()) {
+        *r = doppel_proto::plain(r, doppel_proto::REASON_MAX);
+    }
+    Some(alive)
 }
 
 struct Console {
@@ -214,10 +242,10 @@ pub fn run() -> Result<(), String> {
     let mut outstanding: Option<(u64, Instant)> = None;
     let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     let mut problem: Option<String> = None;
-    let mut say = Say::default();
+    let viewer_id = doppel_proto::fresh_id();
+    let mut say = Say::of(viewer_id);
     // Whose turn it is in the session on screen, when not the agent's.
     let mut hold: Option<doppel_proto::Hold> = None;
-    let viewer_id = doppel_proto::fresh_id();
     let mut pressed = None;
     loop {
         let (events, rest) = view_input::parse(&(std::mem::take(&mut carry) + &con.read_chars()));
@@ -235,7 +263,7 @@ pub fn run() -> Result<(), String> {
                     }
                     control = !control;
                     // In control the agent is stopped; leaving control hands the desktop back to it.
-                    (say.hold, say.release) = (control, !control);
+                    say.turn(control);
                     con.write(if control { MOUSE_ON } else { MOUSE_OFF });
                     // Whatever was typed before ctrl+] in this same read, and anything not sent yet, is dropped.
                     forward.clear();
@@ -246,7 +274,8 @@ pub fn run() -> Result<(), String> {
                 }
                 Event::Text('q' | 'Q') if !control => return Ok(()),
                 Event::Key(k) if !control && k == "ctrl+c" => return Ok(()),
-                e if control => forward.push(e),
+                // Until the guest said this viewer has control, nothing typed is passed on.
+                e if control && say.acked => forward.push(e),
                 _ => {}
             }
         }
@@ -274,7 +303,7 @@ pub fn run() -> Result<(), String> {
         // person look and take control again.
         if control && problem.is_some() {
             control = false;
-            say = Say::default(); // lost, not handed back: the guest notices the silence
+            say.clear(); // lost, not handed back: the guest notices the silence
             con.write(MOUSE_OFF);
             pending.clear();
             pressed = None;
@@ -306,7 +335,7 @@ pub fn run() -> Result<(), String> {
             // The controlled session went away: drop what was still to be sent to it and go back to watching, so the
             // next key cannot reach whatever session shows up next.
             control = false;
-            say = Say::default();
+            say.clear();
             con.write(MOUSE_OFF);
             problem = Some("the session you controlled went away; back to watching".into());
             pending.clear();
@@ -339,7 +368,7 @@ pub fn run() -> Result<(), String> {
             // Same folder, new session (stopped and started again): what the person was controlling is gone.
             if control && shown_live.as_ref().is_some_and(|(d, old)| *d == dir && old.session != l.session) {
                 control = false;
-                say = Say::default();
+                say.clear();
                 con.write(MOUSE_OFF);
                 problem = Some("the session you controlled was restarted; back to watching".into());
                 pending.clear();
@@ -362,13 +391,15 @@ pub fn run() -> Result<(), String> {
                 let quiet = sources.iter().filter_map(|s| s.seen).max().map_or(0, |t| t.elapsed().as_secs());
                 let still = if quiet >= 5 { format!(", no change for {quiet} s") } else { String::new() };
                 let lost = problem.as_ref().map_or(String::new(), |p| format!(" ({p})"));
-                if control {
-                    format!("doppeldesk view: CONTROL of the {name}, the agent is stopped: your clicks and keys go to it{lost}.  ctrl+]: hand back to the agent")
+                if control && !say.acked {
+                    format!("doppeldesk view: taking control of the {name}...{lost}")
+                } else if control {
+                    format!("doppeldesk view: CONTROL of the {name}, the agent is stopped: your clicks and keys go to it{lost}.  ctrl+]: end control and hand back to the agent")
                 } else if let Some(h) = &hold {
                     match (h.person, &h.reason) {
                         (true, _) => format!("doppeldesk view: {name}: a person at another viewer has control, the agent is stopped{lost}.  q: quit"),
                         (false, reason) => format!(
-                            "doppeldesk view: the agent asks for you: {}{lost}.  ctrl+]: take control (again: hand back)  q: quit",
+                            "doppeldesk view: the agent asks for you: {}{lost}.  ctrl+]: take control (ctrl+] again ends it and hands back)  q: quit",
                             reason.as_deref().unwrap_or("(no reason given)")
                         ),
                     }
@@ -409,6 +440,8 @@ pub(crate) fn send_control(
                 pending.clear(); // typed while that one failed: it would land somewhere unexpected
                 return;
             }
+            // The guest took a batch that said hold: from now on this viewer is in control.
+            say.acked |= say.hold && say.sent_hold;
         } else if t.elapsed() > CONTROL_TIMEOUT {
             *outstanding = None;
             *problem = Some("some input got no answer".into());
@@ -429,15 +462,24 @@ pub(crate) fn send_control(
         let expires_ms = doppel_proto::now_ms() + CONTROL_TIMEOUT.as_millis() as u64;
         // The hand-back goes with the last of the input, so nothing typed before it runs after it.
         let release = say.release && n == pending.len();
-        let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec(), hold: say.hold, release };
+        let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec(), viewer: say.viewer, hold: say.hold, release };
         match encode_control(&batch) {
             Ok(raw) => {
-                if write_in_place(&dir.join(CTL_NAME), &raw).is_ok() {
-                    *seq += 1;
-                    *outstanding = Some((*seq, Instant::now()));
-                    pending.drain(..n);
-                    say.last = Some(Instant::now());
-                    say.release &= !release;
+                match write_in_place(&dir.join(CTL_NAME), &raw) {
+                    Ok(()) => {
+                        *seq += 1;
+                        *outstanding = Some((*seq, Instant::now()));
+                        pending.drain(..n);
+                        say.last = Some(Instant::now());
+                        say.sent_hold = say.hold;
+                        say.release &= !release;
+                    }
+                    // Nothing reached the guest: the agent is not stopped and no input went. Say so; the caller
+                    // goes back to watching (a hand-back that could not be written is tried again).
+                    Err(e) => {
+                        *problem = Some(format!("could not write to the agent desktop's input file ({CTL_NAME}): {e}"));
+                        pending.clear();
+                    }
                 }
                 return;
             }
@@ -554,6 +596,50 @@ pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
 mod tests {
     use super::{SlotSeen, View, choose_slot, parse_cell_reply, start_slot};
     use std::time::Duration;
+
+    /// A viewer is in control only once the guest answered its hold; a batch that cannot be written, or that the
+    /// guest refuses, is a problem to show and leaves it watching.
+    #[test]
+    fn control_starts_only_when_the_guest_answered_the_hold() {
+        use super::{Say, send_control};
+        use doppel_proto::{CTL_ACK_NAME, CTL_NAME, Control, ControlAck, decode_control};
+        let dir = std::env::temp_dir().join(format!("doppel-say-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut pending, mut outstanding, mut seq, mut problem) = (Vec::new(), None, 100u64, None);
+        // No input file to write to: nothing reached the guest, and it says so.
+        let mut say = Say::of(7);
+        say.turn(true);
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(problem.as_deref().is_some_and(|p| p.starts_with("could not write to the agent desktop's input file")), "{problem:?}");
+        assert!(!say.acked && outstanding.is_none() && seq == 100);
+        // Written: asked for, not in control yet.
+        std::fs::write(dir.join(CTL_NAME), vec![b' '; doppel_proto::INBOX_LEN]).unwrap();
+        problem = None;
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        let sent: Control = decode_control(&std::fs::read(dir.join(CTL_NAME)).unwrap(), 0).unwrap();
+        assert_eq!((sent.seq, sent.viewer, sent.hold, sent.release), (101, 7, true, false));
+        assert!(!say.acked && problem.is_none());
+        // The guest refuses (another viewer is in control): a problem, no control.
+        let ack = |seq, error: Option<&str>| std::fs::write(dir.join(CTL_ACK_NAME), serde_json::to_string(&ControlAck { seq, error: error.map(str::to_string) }).unwrap()).unwrap();
+        ack(101, Some("another viewer is in control of this agent desktop; nothing was run"));
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(!say.acked && problem.as_deref().is_some_and(|p| p.starts_with("another viewer")));
+        // The guest takes it: in control from then on.
+        problem = None;
+        say.turn(true);
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(!say.acked);
+        ack(102, None);
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(say.acked && problem.is_none());
+        // Handing back says release once, under the same viewer id.
+        say.turn(false);
+        send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        let sent: Control = decode_control(&std::fs::read(dir.join(CTL_NAME)).unwrap(), 0).unwrap();
+        assert_eq!((sent.seq, sent.viewer, sent.hold, sent.release), (103, 7, false, true));
+        assert!(!say.acked && !say.release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn heartbeat_slots() {

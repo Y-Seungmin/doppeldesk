@@ -35,18 +35,24 @@ def read_json(path):
 
 
 class Viewer:
-    """What a viewer writes while its person is in control: batches in ctl.json, one at a time, each acked."""
+    """What a viewer writes while its person is in control: batches in ctl.json, one at a time, each acked. Every
+    viewer run has its own id; they share the one file, so the batch numbers go up across all of them."""
+    seq = int(time.time() * 1000)
 
-    def __init__(self, mb):
-        self.mb, self.seq = mb, int(time.time() * 1000)
+    def __init__(self, mb, viewer):
+        self.mb, self.viewer = mb, viewer
 
-    def send(self, actions=(), hold=False, release=False):
-        self.seq += 1
+    def send(self, actions=(), hold=False, release=False, expired=False):
+        Viewer.seq += 1
+        seq = Viewer.seq
         session = read_json(os.path.join(self.mb, "guest-alive.json"))["session"]
-        body = json.dumps({"seq": self.seq, "session": session, "actions": list(actions), "hold": hold, "release": release}).encode()
+        batch = {"seq": seq, "session": session, "actions": list(actions), "viewer": self.viewer, "hold": hold, "release": release}
+        if expired:
+            batch["expires_ms"] = int(time.time() * 1000) - 1000  # the viewer gave up on it a second ago
+        body = json.dumps(batch).encode()
         with open(os.path.join(self.mb, "ctl.json"), "r+b") as f:
             f.write(body + b" " * (4096 - len(body)))
-        ack = wait(lambda: (lambda a: a if a.get("seq") == self.seq else None)(read_json(os.path.join(self.mb, "ctl-ack.json"))), 5, 0.05)
+        ack = wait(lambda: (lambda a: a if a.get("seq") == seq else None)(read_json(os.path.join(self.mb, "ctl-ack.json"))), 5, 0.05)
         return ack or {"error": "no ack"}
 
 
@@ -60,7 +66,7 @@ try:
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     wait(lambda: form(c), 30)
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
-    v = Viewer(mb)
+    v, other = Viewer(mb, 0xA11CE), Viewer(mb, 0xB0B)
     _, tree = call(c, "ui_tree", window="doppel typing test")
     ref, bx, by, bw, bh = re.search(r'(@\d+\.\d+) Button "Done".*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree).groups()
     centre = {"action": "click", "x": int(bx) + int(bw) // 2, "y": int(by) + int(bh) // 2}
@@ -69,6 +75,15 @@ try:
     check("nothing asked, nobody in control: hand_off says so", not err and t.startswith("it is your turn: nobody has control"), t[:70])
     err, t = call(c, "hand_off", reason="x", cancel=True)
     check("a reason and cancel together are refused", err, t[:70])
+
+    # --- a reason is shown to a person in a terminal, a window and a balloon: plain text only
+    err, t = call(c, "hand_off", reason="sign in\r\n\x1b[2JOK:\tdone \u202e\u200bnow" + "!" * 400)
+    h = hold_now(mb) or {}
+    shown = h.get("reason", "")
+    check("a reason loses its control and hidden characters and is cut to 200",
+          not err and shown.startswith("sign in [2JOK: done now!!!") and len(shown) == 200 and not re.search(r"[\x00-\x1f\x7f-\x9f\u202e\u200b]", shown + t),
+          repr(shown[:40]))
+    call(c, "hand_off", cancel=True)
 
     # --- the agent asks; everything else is refused, reads included
     err, t = call(c, "hand_off", reason="press the Done button for me")
@@ -82,9 +97,14 @@ try:
     check("while asked every other tool is refused, reads too",
           all(e and "waiting for the person (asked" in t and "press the Done button for me" in t for e, t in refused.values()),
           str({k: v[1][:40] for k, v in refused.items() if not v[0]}))
+    err, t = call(c, "session_stop")
+    check("session_stop is refused while the person is asked for", err and t.startswith("not stopped: you asked the person") and "hand_off cancel=true" in t, t[:80])
     t0 = time.time()
     err, t = call(c, "hand_off", wait_s=2)
-    check("wait_s waits and says it is still waiting", not err and "still so after waiting 2 s" in t and 1.8 < time.time() - t0 < 6, "%.1f s %s" % (time.time() - t0, t[:60]))
+    check("wait_s waits no longer than asked and says it is still waiting", not err and "still so after waiting 2 s" in t and 1.9 < time.time() - t0 < 2.6, "%.2f s %s" % (time.time() - t0, t[:60]))
+    ack = v.send(hold=True, expired=True)
+    err, t = call(c, "hand_off")
+    check("a hold its viewer had given up on is not applied", "given up" in str(ack.get("error")) and not err and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
 
     # --- the person takes control at a viewer, does it, hands back
     ack = v.send(hold=True)
@@ -94,6 +114,14 @@ try:
     check("the agent is refused while the person has control", err and t.startswith("the person has control of the agent desktop"), t[:70])
     err, t = call(c, "screenshot")
     check("... and cannot look either", err and "the person has control" in t, t[:50])
+    err, t = call(c, "session_stop")
+    check("session_stop is refused while the person has control", err and t.startswith("not stopped: the person has control"), t[:80])
+    ack = other.send(hold=True)
+    check("another viewer cannot take the control", "another viewer is in control" in str(ack.get("error")), str(ack))
+    ack = other.send([centre])
+    check("... and its input is not run", "another viewer is in control" in str(ack.get("error")), str(ack))
+    err, t = call(c, "click", ref=ref)
+    check("... and the first viewer still has it", err and t.startswith("the person has control of the agent desktop"), t[:70])
     ack = v.send([centre], hold=True)
     check("the person's click runs", not ack.get("error"), str(ack))
     time.sleep(1.2)
@@ -112,13 +140,12 @@ try:
     err, t = call(c, "list_windows")
     check("a read works again and carries the note until the agent acted", not err and "done clicked" in t and "Note: the person had control" in t, t[-120:])
     err, t = call(c, "click", ref=ref)
-    check("a ref from before is void", err and "from before the person had control of the agent desktop" in t, t[:100])
+    check("a ref from before is void, and that reply to an action carries the note for the last time",
+          err and "from before the person had control of the agent desktop" in t and "Note: the person had control" in t, t[:100])
     _, tree = call(c, "ui_tree", window="done clicked")
     ref2 = re.search(r'(@\d+\.\d+) Button "Done"', tree).group(1)
     err, t = call(c, "click", ref=ref2)
-    check("a fresh ref acts, and that reply carries the note for the last time", not err and "Note: the person had control" in t, t[:80])
-    err, t = call(c, "list_windows")
-    check("no note after the agent acted", not err and "Note:" not in t, t[-80:])
+    check("a fresh ref acts, with no note any more", not err and "Note:" not in t, t[:80])
 
     # --- cancel
     call(c, "hand_off", reason="never mind")
@@ -139,6 +166,9 @@ try:
     v.send(hold=True)
     err, t = call(c, "list_windows")
     check("unasked control refuses the agent as well", err and "the person has control" in t, t[:50])
+    ack = other.send(release=True)
+    err, t = call(c, "list_windows")
+    check("another viewer's hand-back does not end this one's control", not ack.get("error") and err and "the person has control" in t, "%s / %s" % (ack, t[:50]))
     t0 = time.time()
     err, t = call(c, "hand_off", wait_s=15)
     took = time.time() - t0
@@ -152,13 +182,16 @@ try:
     h = hold_now(mb)
     err, t = call(c, "list_windows")
     check("a viewer that vanishes does not answer the request", err and "waiting for the person (asked" in t and h and h["person"] is False, t[:60])
-    v.send(release=True)
+    other.send(release=True)
     err, t = call(c, "hand_off")
-    check("the hand-back ends it", not err and t.startswith("it is your turn again"), t[:60])
+    check("the hand-back ends it (from any viewer: it answers the request)", not err and t.startswith("it is your turn again"), t[:60])
+    check("the control that ended by the viewer vanishing is still told",
+          re.search(r"Note: the person had control of the agent desktop for \d+ s \(you asked: sign in\)", t) and "without taking control" not in t, t[-220:])
+    call(c, "key", keys="shift")
 
     # --- input meant for another session holds nothing
-    v.seq += 1
-    body = json.dumps({"seq": v.seq, "session": 1, "actions": [], "hold": True}).encode()
+    Viewer.seq += 1
+    body = json.dumps({"seq": Viewer.seq, "session": 1, "actions": [], "viewer": v.viewer, "hold": True}).encode()
     with open(os.path.join(mb, "ctl.json"), "r+b") as f:
         f.write(body + b" " * (4096 - len(body)))
     time.sleep(0.5)

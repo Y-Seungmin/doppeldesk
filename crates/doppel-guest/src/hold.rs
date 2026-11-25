@@ -12,67 +12,148 @@ pub const LAPSE_MS: u64 = 5000;
 pub struct Turns {
     /// The agent's request for the person: the reason, and since when (Unix ms).
     asked: Option<(String, u64)>,
-    /// A viewer in control: since when, and when it last said so.
-    person: Option<(u64, u64)>,
-    /// For the agent now that it may act again; kept until one of its actions ran.
+    /// The viewer in control (its id) and when it last said so. One at a time: viewers share one input file, and
+    /// two people driving one desktop would undo each other.
+    holders: Vec<(u64, u64)>,
+    /// Since when a viewer has been in control without a gap.
+    held_since: Option<u64>,
+    /// What happened since it stopped being the agent's turn.
+    story: Option<Story>,
+    /// For the agent now that it may act again; kept until one of its actions was started.
     note: Option<String>,
 }
 
-/// How a person's turn ended.
+#[derive(Default)]
+struct Story {
+    /// Viewers were in control for this long in all; None: never.
+    held_ms: Option<u64>,
+    /// What the agent asked for last, and when it first asked.
+    asked: Option<(String, u64)>,
+    /// The person answered the request (a release from a viewer).
+    answered: bool,
+    /// The last control ended because the viewer fell silent.
+    lapsed: bool,
+}
+
+/// What an event did.
+#[derive(Debug, PartialEq, Default)]
+pub struct Change {
+    /// The last viewer's control ended: refs from before are void.
+    pub control_ended: bool,
+    /// It is the agent's turn again, and this is what happened meanwhile (None: nothing to tell).
+    pub back: Option<Back>,
+}
+
+/// How a turn of the person's went, told when it is the agent's again.
 #[derive(Debug, PartialEq)]
 pub struct Back {
-    /// How long a viewer was in control; None: the person answered the request without taking control.
+    /// How long viewers were in control in all; None: the person answered the request without taking control.
     pub held_ms: Option<u64>,
     /// What the agent had asked for, and how long ago.
     pub asked: Option<(String, u64)>,
-    /// The viewer went away instead of handing back.
+    /// The last control ended with the viewer going away, not with a hand-back.
     pub lapsed: bool,
-    /// The agent's request is still open (a viewer that went away does not answer it).
-    pub waiting: bool,
 }
 
 impl Turns {
+    fn story(&mut self) -> &mut Story {
+        self.story.get_or_insert_with(Story::default)
+    }
+
     /// The agent asks for the person. Asking again keeps the first time.
     pub fn ask(&mut self, reason: &str, now: u64) {
         let since = self.asked.as_ref().map_or(now, |a| a.1);
         self.asked = Some((reason.to_string(), since));
+        self.story().asked = Some((reason.to_string(), since));
     }
 
-    /// The agent takes its request back; false when there was none.
-    pub fn cancel(&mut self) -> bool {
-        self.asked.take().is_some()
-    }
-
-    /// A viewer says its person is in control. True when that starts now.
-    pub fn hold(&mut self, now: u64) -> bool {
-        let start = self.person.is_none();
-        self.person = Some((self.person.map_or(now, |p| p.0), now));
-        start
-    }
-
-    /// The person hands back from a viewer: ends their control and answers the agent's request. None when it was
-    /// the agent's turn already.
-    pub fn release(&mut self, now: u64) -> Option<Back> {
-        let held_ms = self.person.take().map(|p| now.saturating_sub(p.0));
-        let asked = self.asked.take().map(|(r, t)| (r, now.saturating_sub(t)));
-        (held_ms.is_some() || asked.is_some()).then_some(Back { held_ms, asked, lapsed: false, waiting: false })
-    }
-
-    /// A viewer in control that has not said so for LAPSE_MS is gone: its control ends, a request stays open.
-    pub fn tick(&mut self, now: u64) -> Option<Back> {
-        let (since, heard) = self.person?;
-        if now.saturating_sub(heard) < LAPSE_MS {
-            return None;
+    /// The agent takes its request back.
+    pub fn cancel(&mut self, now: u64) -> Change {
+        self.asked = None;
+        if let Some(s) = self.story.as_mut().filter(|_| !self.holders.is_empty()) {
+            s.asked = None; // taken back: a control that goes on is told later without it
         }
-        self.person = None;
-        let asked = self.asked.clone().map(|(r, t)| (r, now.saturating_sub(t)));
-        Some(Back { held_ms: Some(heard.saturating_sub(since)), waiting: asked.is_some(), asked, lapsed: true })
+        self.settle(now, false)
+    }
+
+    /// A viewer says its person is in control. Ok(true) when that starts now; an error while another viewer is.
+    pub fn hold(&mut self, viewer: u64, now: u64) -> Result<bool, String> {
+        if let Some(h) = self.holders.iter_mut().find(|h| h.0 == viewer) {
+            h.1 = now;
+        } else if self.holders.is_empty() {
+            self.holders.push((viewer, now));
+        } else {
+            return Err("another viewer is in control of this agent desktop; nothing was run".into());
+        }
+        let start = self.held_since.is_none();
+        if start {
+            self.held_since = Some(now);
+            self.story().held_ms.get_or_insert(0);
+        }
+        Ok(start)
+    }
+
+    /// Whether a viewer is in control.
+    pub fn held(&self) -> bool {
+        !self.holders.is_empty()
+    }
+
+    /// Whether this viewer is the one in control.
+    pub fn holds(&self, viewer: u64) -> bool {
+        self.holders.iter().any(|h| h.0 == viewer)
+    }
+
+    /// The person hands back from a viewer: ends that viewer's control (nobody else's) and answers the agent's
+    /// request.
+    pub fn release(&mut self, viewer: u64, now: u64) -> Change {
+        let held = self.holders.len();
+        self.holders.retain(|h| h.0 != viewer);
+        let control_ended = self.close_span(held, now, false);
+        if self.asked.take().is_some() {
+            self.story().answered = true;
+        }
+        self.settle(now, control_ended)
+    }
+
+    /// Viewers in control that have not said so for LAPSE_MS are gone: their control ends, a request stays open.
+    pub fn tick(&mut self, now: u64) -> Change {
+        let held = self.holders.len();
+        let last_heard = self.holders.iter().map(|h| h.1).max().unwrap_or(now);
+        self.holders.retain(|h| now.saturating_sub(h.1) < LAPSE_MS);
+        // The control lasted until the viewer was last heard from, not until its silence was noticed.
+        let control_ended = self.close_span(held, last_heard, true);
+        self.settle(now, control_ended)
+    }
+
+    /// The last holder went (there were `held` before): the time in control is added up. True when that happened.
+    fn close_span(&mut self, held: usize, until: u64, lapsed: bool) -> bool {
+        if held == 0 || !self.holders.is_empty() {
+            return false;
+        }
+        let since = self.held_since.take().unwrap_or(until);
+        let story = self.story();
+        story.held_ms = Some(story.held_ms.unwrap_or(0) + until.saturating_sub(since));
+        story.lapsed = lapsed;
+        true
+    }
+
+    /// When it is the agent's turn again, the story of the person's turn ends and is told.
+    fn settle(&mut self, now: u64, control_ended: bool) -> Change {
+        if self.asked.is_some() || !self.holders.is_empty() {
+            return Change { control_ended, back: None };
+        }
+        let back = self.story.take().filter(|s| s.held_ms.is_some() || s.answered).map(|s| Back {
+            held_ms: s.held_ms,
+            asked: s.asked.map(|(r, t)| (r, now.saturating_sub(t))),
+            lapsed: s.lapsed,
+        });
+        Change { control_ended, back }
     }
 
     /// Why a request of the agent's is refused now; None: it is the agent's turn.
     pub fn refusal(&self, now: u64) -> Option<String> {
         let secs = |t: u64| now.saturating_sub(t) / 1000;
-        if let Some((since, _)) = self.person {
+        if let Some(since) = self.held_since {
             return Some(format!(
                 "the person has control of the agent desktop (for {} s); nothing was done and nothing can be read meanwhile. \
                  Wait for them to hand it back: hand_off with wait_s waits",
@@ -91,12 +172,12 @@ impl Turns {
         self.note = Some(note);
     }
 
-    /// What the agent is told with each reply until one of its actions ran.
+    /// What the agent is told with each reply until one of its actions was started.
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
 
-    /// An action of the agent's ran: it has had the note.
+    /// An action of the agent's was started on the desktop: it has had the note.
     pub fn acted(&mut self) {
         self.note = None;
     }
@@ -104,15 +185,15 @@ impl Turns {
     /// The state, for the tray and the viewers (None: the agent's turn).
     pub fn info(&self) -> Option<doppel_proto::Hold> {
         let reason = self.asked.as_ref().map(|a| a.0.clone());
-        match (self.person, &self.asked) {
-            (Some((since, _)), _) => Some(doppel_proto::Hold { person: true, reason, since_ms: since }),
+        match (self.held_since, &self.asked) {
+            (Some(since), _) => Some(doppel_proto::Hold { person: true, reason, since_ms: since }),
             (None, Some((_, since))) => Some(doppel_proto::Hold { person: false, reason, since_ms: *since }),
             (None, None) => None,
         }
     }
 }
 
-/// Whether a request does something on the desktop (the note for the agent is kept until one of these ran).
+/// Whether a request does something on the desktop (the note for the agent is kept until one of these started).
 pub fn acts(a: &Action) -> bool {
     matches!(
         a,
@@ -129,8 +210,7 @@ pub fn acts(a: &Action) -> bool {
     )
 }
 
-/// The note for the agent when a person's turn ended and it may act again. One phrase, no full stop (the host
-/// joins notes into one sentence).
+/// The note for the agent when it may act again. One phrase, no full stop (the host joins notes into a sentence).
 pub fn note(back: &Back, changes: &[String]) -> String {
     let secs = |ms: u64| ms / 1000;
     let asked = back.asked.as_ref().map(|(r, _)| format!(" (you asked: {r})")).unwrap_or_default();
@@ -158,6 +238,17 @@ pub fn note(back: &Back, changes: &[String]) -> String {
 mod tests {
     use super::*;
 
+    const A: u64 = 11;
+    const B: u64 = 22;
+
+    fn hold(t: &mut Turns, viewer: u64, now: u64) -> bool {
+        t.hold(viewer, now).expect("nobody else is in control")
+    }
+
+    fn back(c: Change) -> Back {
+        c.back.expect("the agent's turn again, with a story")
+    }
+
     #[test]
     fn asked_refuses_until_the_person_hands_back() {
         let mut t = Turns::default();
@@ -170,11 +261,13 @@ mod tests {
         t.ask("sign in, then come back", 30_000);
         assert!(t.refusal(52_000).unwrap().contains("asked 42 s ago: sign in, then come back"));
         // Done without taking control answers it.
-        let back = t.release(70_000).unwrap();
-        assert_eq!(back, Back { held_ms: None, asked: Some(("sign in, then come back".into(), 60_000)), lapsed: false, waiting: false });
+        let c = t.release(A, 70_000);
+        assert!(!c.control_ended, "nobody was in control: refs stay");
+        let b = back(c);
+        assert_eq!(b, Back { held_ms: None, asked: Some(("sign in, then come back".into(), 60_000)), lapsed: false });
         assert!(t.refusal(70_000).is_none() && t.info().is_none());
         assert_eq!(
-            note(&back, &[]),
+            note(&b, &[]),
             "the person answered your request (you asked: sign in, then come back) after 60 s without taking control; \
              look again before acting, and leave what they did as it is"
         );
@@ -184,65 +277,122 @@ mod tests {
     fn a_person_in_control_refuses_the_agent_and_hands_back() {
         let mut t = Turns::default();
         t.ask("solve the robot check", 0);
-        assert!(t.hold(5_000), "control starts");
-        assert!(!t.hold(6_000) && !t.hold(7_000), "the same control goes on");
+        assert!(hold(&mut t, A, 5_000), "control starts");
+        assert!(!hold(&mut t, A, 6_000) && !hold(&mut t, A, 7_000), "the same control goes on");
         let why = t.refusal(9_000).unwrap();
         assert!(why.starts_with("the person has control of the agent desktop (for 4 s)"), "{why}");
         assert_eq!(t.info(), Some(doppel_proto::Hold { person: true, reason: Some("solve the robot check".into()), since_ms: 5_000 }));
-        assert!(t.tick(9_000).is_none(), "heard 2 s ago");
-        let back = t.release(47_000).unwrap();
-        assert_eq!(back, Back { held_ms: Some(42_000), asked: Some(("solve the robot check".into(), 47_000)), lapsed: false, waiting: false });
+        assert_eq!(t.tick(9_000), Change::default(), "heard 2 s ago");
+        let c = t.release(A, 47_000);
+        assert!(c.control_ended);
+        let b = back(c);
+        assert_eq!(b, Back { held_ms: Some(42_000), asked: Some(("solve the robot check".into(), 47_000)), lapsed: false });
         assert!(t.refusal(47_000).is_none());
         assert_eq!(
-            note(&back, &["closed \"Sign in\"".into(), "front: \"Inbox\"".into()]),
+            note(&b, &["closed \"Sign in\"".into(), "front: \"Inbox\"".into()]),
             "the person had control of the agent desktop for 42 s (you asked: solve the robot check) and handed it back; \
              meanwhile: closed \"Sign in\", front: \"Inbox\"; refs from before are void; look again before acting, and leave \
              what they did as it is"
         );
         // Nothing to release now.
-        assert!(t.release(48_000).is_none());
+        assert_eq!(t.release(A, 48_000), Change::default());
+    }
+
+    #[test]
+    fn control_belongs_to_one_viewer() {
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 1_000));
+        // Another viewer cannot take it, hand it back, or keep it alive.
+        assert!(t.hold(B, 2_000).unwrap_err().starts_with("another viewer is in control"));
+        assert!(t.holds(A) && !t.holds(B));
+        assert_eq!(t.release(B, 3_000), Change::default(), "A still has control");
+        assert!(t.refusal(3_500).unwrap().starts_with("the person has control"));
+        assert_eq!(t.tick(1_000 + LAPSE_MS - 1), Change::default());
+        assert!(t.tick(1_000 + LAPSE_MS).control_ended, "B's attempts did not count as A saying so");
+        // Now B may.
+        assert!(hold(&mut t, B, 9_000));
+        let c = t.release(B, 10_000);
+        assert!(c.control_ended);
+        assert_eq!(back(c).held_ms, Some(1_000));
+    }
+
+    #[test]
+    fn done_at_one_viewer_answers_the_request_but_leaves_anothers_control() {
+        let mut t = Turns::default();
+        t.ask("sign in", 0);
+        hold(&mut t, A, 1_000);
+        // "Done" pressed in viewer B, which is not in control: the request is answered, A keeps control.
+        let c = t.release(B, 2_000);
+        assert_eq!(c, Change::default());
+        assert_eq!(t.info(), Some(doppel_proto::Hold { person: true, reason: None, since_ms: 1_000 }));
+        let b = back(t.release(A, 5_000));
+        assert_eq!(b, Back { held_ms: Some(4_000), asked: Some(("sign in".into(), 5_000)), lapsed: false });
     }
 
     #[test]
     fn a_viewer_that_goes_away_ends_control_but_does_not_answer_a_request() {
         // Unasked: the agent may act again, and is told how it ended.
         let mut t = Turns::default();
-        t.hold(1_000);
-        t.hold(2_000);
-        assert!(t.tick(2_000 + LAPSE_MS - 1).is_none());
-        let back = t.tick(2_000 + LAPSE_MS).unwrap();
-        assert_eq!(back, Back { held_ms: Some(1_000), asked: None, lapsed: true, waiting: false });
+        hold(&mut t, A, 1_000);
+        hold(&mut t, A, 2_000);
+        assert_eq!(t.tick(2_000 + LAPSE_MS - 1), Change::default());
+        let c = t.tick(2_000 + LAPSE_MS);
+        assert!(c.control_ended);
+        let b = back(c);
+        assert_eq!(b, Back { held_ms: Some(1_000), asked: None, lapsed: true });
         assert!(t.refusal(9_000).is_none());
-        assert!(note(&back, &[]).contains("their viewer went away without handing back; refs from before are void"));
-        // Asked: back to waiting.
+        assert!(note(&b, &[]).contains("their viewer went away without handing back; refs from before are void"));
+        // Asked: back to waiting, refs void, nothing told yet.
         let mut t = Turns::default();
         t.ask("sign in", 0);
-        t.hold(1_000);
-        let back = t.tick(1_000 + LAPSE_MS).unwrap();
-        assert!(back.lapsed && back.waiting);
+        hold(&mut t, A, 1_000);
+        hold(&mut t, A, 3_000);
+        let c = t.tick(3_000 + LAPSE_MS);
+        assert_eq!(c, Change { control_ended: true, back: None });
         assert!(t.refusal(10_000).unwrap().starts_with("waiting for the person (asked 10 s ago: sign in)"));
         assert_eq!(t.info().map(|h| h.person), Some(false));
+        // The person comes back and presses done: the control that was is part of the story.
+        let b = back(t.release(B, 20_000));
+        assert_eq!(b, Back { held_ms: Some(2_000), asked: Some(("sign in".into(), 20_000)), lapsed: true });
+        // ... and control taken again and handed back properly is added, and ends the story as handed back.
+        let mut t = Turns::default();
+        t.ask("sign in", 0);
+        hold(&mut t, A, 1_000);
+        hold(&mut t, A, 3_000);
+        t.tick(3_000 + LAPSE_MS);
+        hold(&mut t, B, 20_000);
+        let b = back(t.release(B, 23_000));
+        assert_eq!(b, Back { held_ms: Some(5_000), asked: Some(("sign in".into(), 23_000)), lapsed: false });
     }
 
     #[test]
     fn cancel_takes_the_request_back_but_not_a_persons_control() {
         let mut t = Turns::default();
-        assert!(!t.cancel());
+        assert_eq!(t.cancel(0), Change::default());
         t.ask("sign in", 0);
-        assert!(t.cancel() && t.refusal(1).is_none());
+        assert_eq!(t.cancel(1), Change::default(), "nothing happened meanwhile: nothing to tell");
+        assert!(t.refusal(1).is_none());
         t.ask("sign in", 0);
-        t.hold(1_000);
-        assert!(t.cancel());
+        hold(&mut t, A, 1_000);
+        assert_eq!(t.cancel(1_500), Change::default());
         assert!(t.refusal(2_000).unwrap().starts_with("the person has control"));
         assert_eq!(t.info(), Some(doppel_proto::Hold { person: true, reason: None, since_ms: 1_000 }));
+        assert_eq!(back(t.release(A, 3_000)), Back { held_ms: Some(2_000), asked: None, lapsed: false }, "told without the request taken back");
+        // Control that came and went while the agent waited is told when it takes the request back.
+        let mut t = Turns::default();
+        t.ask("sign in", 0);
+        hold(&mut t, A, 1_000);
+        t.tick(1_000 + LAPSE_MS);
+        let b = back(t.cancel(9_000));
+        assert_eq!(b, Back { held_ms: Some(0), asked: Some(("sign in".into(), 9_000)), lapsed: true });
     }
 
     #[test]
-    fn the_note_stays_until_an_action_ran() {
+    fn the_note_stays_until_an_action_started() {
         let mut t = Turns::default();
-        t.hold(0);
-        let back = t.release(3_000).unwrap();
-        t.set_note(note(&back, &[]));
+        hold(&mut t, A, 0);
+        let b = back(t.release(A, 3_000));
+        t.set_note(note(&b, &[]));
         assert!(t.note().is_some());
         assert!(t.note().is_some(), "reading it does not use it up");
         t.acted();
@@ -251,10 +401,10 @@ mod tests {
         // the next hand-back brings a new one).
         t.set_note("first".into());
         t.ask("again", 10_000);
-        t.hold(11_000);
+        hold(&mut t, A, 11_000);
         assert_eq!(t.note(), Some("first"));
-        let back = t.release(12_000).unwrap();
-        t.set_note(note(&back, &[]));
+        let b = back(t.release(A, 12_000));
+        t.set_note(note(&b, &[]));
         assert!(t.note().unwrap().starts_with("the person had control of the agent desktop for 1 s (you asked: again)"));
     }
 

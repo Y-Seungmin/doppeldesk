@@ -31,7 +31,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
     SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
     WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
@@ -166,12 +166,13 @@ pub fn run() -> Result<(), String> {
         let mut sources = Vec::new();
         refresh(&mut sources, &local, true);
         let now = Instant::now();
+        let viewer = doppel_proto::fresh_id();
         STATE.with_borrow_mut(|s| {
             *s = Some(State {
                 local,
                 sources,
                 beat: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()),
-                viewer: doppel_proto::fresh_id(),
+                viewer,
                 last_beat: now - Duration::from_secs(10),
                 shown: None,
                 frame: None,
@@ -183,7 +184,7 @@ pub fn run() -> Result<(), String> {
                 lock: None,
                 agent: agent_style(""),
                 agent_dir: None,
-                ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), ..Default::default() },
+                ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
                 wic,
             })
         });
@@ -347,7 +348,8 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             // The agent starts asking for the person: make the taskbar button flash (the window may be behind others).
             let asks = |h: &Option<doppel_proto::Hold>| h.as_ref().is_some_and(|h| !h.person);
             if asks(&hold) && !asks(&s.ctl.hold) {
-                let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
+                // Three times, then the button stays lit until the window comes to the front (FLASHW_TRAY with a count).
+                let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_TRAY, uCount: 3, dwTimeout: 0 };
                 let _ = unsafe { FlashWindowEx(&info) };
             }
             s.ctl.hold = hold;
@@ -393,13 +395,13 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         if s.ctl.on {
             // Leaving control hands the desktop back to the agent.
             s.ctl.on = false;
-            (s.ctl.say.hold, s.ctl.say.release) = (false, true);
+            s.ctl.say.turn(false);
             s.ctl.pending.clear();
             s.ctl.press = None;
             s.ctl.problem = None;
         } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
             s.ctl.on = true;
-            (s.ctl.say.hold, s.ctl.say.release) = (true, false);
+            s.ctl.say.turn(true);
             s.ctl.problem = None;
             s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
         } else {
@@ -421,6 +423,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         return false;
     }
     let ctl = |s: &mut State, a: Action| {
+        // Asked for control, not given it yet (the guest has not answered): nothing is passed on.
+        if !s.ctl.say.acked {
+            return;
+        }
         // Typed characters in a row become one type_text.
         if let (Action::TypeText { text }, Some(Action::TypeText { text: last })) = (&a, s.ctl.pending.last_mut()) {
             last.push_str(text);
@@ -486,11 +492,11 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
 
 /// Send what the person did; end control when its session went away or restarted, or when an input failed.
 fn control_tick(s: &mut State) -> bool {
-    let before = (s.ctl.on, s.ctl.problem.clone());
+    let before = (s.ctl.on, s.ctl.say.acked, s.ctl.problem.clone());
     let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
     if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
         s.ctl.on = false;
-        s.ctl.say = Say::default();
+        s.ctl.say.clear();
         s.ctl.problem = Some("조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴".into());
     }
     if s.ctl.pending_for != here {
@@ -511,11 +517,11 @@ fn control_tick(s: &mut State) -> bool {
         // An input failed or got no answer: what came after it would land somewhere unexpected. Control is lost,
         // not handed back: the guest notices the silence.
         s.ctl.on = false;
-        s.ctl.say = Say::default();
+        s.ctl.say.clear();
         s.ctl.pending.clear();
         s.ctl.press = None;
     }
-    before != (s.ctl.on, s.ctl.problem.clone())
+    before != (s.ctl.on, s.ctl.say.acked, s.ctl.problem.clone())
 }
 
 fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
@@ -583,7 +589,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
             let map = |p: (f64, f64)| (near(pr.left as f64 + p.0 * sx), near(pr.top as f64 + p.1 * sy));
             let colour = s.agent.1;
-            if s.ctl.on {
+            if s.ctl.on && s.ctl.say.acked {
                 // A frame round the picture: what you click and type now goes to the agent desktop.
                 let pen = CreatePen(PS_SOLID, 4, rgb(colour));
                 let op = SelectObject(dc, pen.into());
@@ -678,9 +684,10 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         }
         let line = match (&s.shown, &s.action) {
             (None, _) => "연결된 에이전트 화면 없음".to_string(),
-            _ if s.ctl.on => "조작 중 · 에이전트는 멈춰 있음 · 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 에이전트에게 돌려주기".to_string(),
+            _ if s.ctl.on && !s.ctl.say.acked => "조작 넘겨받는 중… (에이전트 화면의 답을 기다림)".to_string(),
+            _ if s.ctl.on => "조작 중 · 에이전트는 멈춰 있음 · 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 조작 끝내고 에이전트에게 돌려주기".to_string(),
             _ if asking.is_some() => format!(
-                "에이전트가 부름: {} · Ctrl+]: 조작 (다시 누르면 돌려줌)",
+                "에이전트가 부름: {} · Ctrl+]: 조작 시작 (Ctrl+] 다시: 조작 끝내고 돌려주기)",
                 asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)")
             ),
             _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => "다른 보기 창에서 사람이 조작 중 · 에이전트는 멈춰 있음".to_string(),

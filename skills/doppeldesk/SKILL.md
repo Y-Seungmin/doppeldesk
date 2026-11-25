@@ -150,6 +150,8 @@ you cannot look either (they may be typing a password).
 - The user can also take control unasked. You then get "the person has control of the agent desktop": wait with
   `hand_off` and `wait_s`, do not retry the refused call in a loop.
 - `hand_off` with `cancel: true` takes your request back when you no longer need them.
+- `session_stop` is refused while it is their turn (it would throw away what they are doing): wait for the
+  hand-back, or take your request back first.
 - Do not hand off what you can do yourself, and do not hand off because a dialog appeared: read it first.
 
 ## Never
@@ -171,6 +173,7 @@ you cannot look either (they may be typing a password).
 | `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
 | `the person has control of the agent desktop` / `waiting for the person` | It is the user's turn: `hand_off` with `wait_s` waits for the hand-back; nothing else works meanwhile. |
 | `stale ref ...: it is from before the person had control` | The user used the desktop since: `ui_tree` again. |
+| `not stopped: the person has control` / `not stopped: you asked the person` | `session_stop` waits for the user's turn to end: `hand_off` with `wait_s`, or `hand_off` with `cancel: true` if you asked. |
 | `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |
 | `an earlier Windows Sandbox is still shutting down or stuck` | Wait a minute and retry once; if it stays, tell the user (a restart clears it) and offer `backend: "hidden"`. |
 

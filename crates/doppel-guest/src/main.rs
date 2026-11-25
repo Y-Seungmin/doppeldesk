@@ -37,49 +37,51 @@ use doppel_proto::{
 /// Whose turn it is when not the agent's, as last published in `guest-alive.json` (the beat thread repeats it).
 static HOLD: std::sync::Mutex<Option<doppel_proto::Hold>> = std::sync::Mutex::new(None);
 
+/// The beat thread and the main loop both write `guest-alive.json`: under this one lock from reading the state to
+/// the file being in place, so an older state is never written over a newer one.
 fn beat(dir: &Path, session: u64) {
-    let hold = HOLD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    put(dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::to_value(doppel_proto::Alive { session, hold }).unwrap_or_default());
+    let hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    put(dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::to_value(doppel_proto::Alive { session, hold: hold.clone() }).unwrap_or_default());
 }
 
 /// Tell the tray and the viewers at once when the turn changes (they would see it up to a beat late otherwise).
 fn publish(dir: &Path, session: u64, turns: &hold::Turns) {
     let now = turns.info();
-    let changed = {
-        let mut last = HOLD.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = *last != now;
+    let mut last = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != now {
         *last = now;
-        changed
-    };
-    if changed {
-        beat(dir, session);
+        put(dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::to_value(doppel_proto::Alive { session, hold: last.clone() }).unwrap_or_default());
     }
 }
 
-/// A person's turn ended. Refs from before their control are void; when the agent may act again, it gets a note
+/// The turn changed. Refs from before a person's control are void; when the agent may act again, it gets a note
 /// with what changed meanwhile.
-fn person_back(turns: &mut hold::Turns, before: &mut Option<changes::Snap>, back: hold::Back) {
-    if back.held_ms.is_some() {
+fn turn_changed(turns: &mut hold::Turns, before: &mut Option<changes::Snap>, change: hold::Change) {
+    if change.control_ended {
         refs::void_all();
     }
-    if back.waiting {
-        return; // the agent's request is still open: the story is told when that ends
+    if let Some(back) = change.back {
+        let changed = before.take().map(|b| changes::diff(&b, &changes::snap())).unwrap_or_default();
+        turns.set_note(hold::note(&back, &changed));
     }
-    let changed = before.take().map(|b| changes::diff(&b, &changes::snap())).unwrap_or_default();
-    turns.set_note(hold::note(&back, &changed));
+    if turns.info().is_none() {
+        *before = None; // the agent's turn: the next person's turn is compared with the windows as they are then
+    }
 }
+
+/// What a request that could not start in time is told; nothing of it ran.
+const EXPIRED: &str = "expired before it could run (the agent desktop was busy); nothing was done";
 
 /// One request of the agent's: hand_off is answered whatever the turn, the rest only when it is the agent's.
 fn agent(dir: &Path, req: Request, hidden: bool, turns: &mut hold::Turns, before: &mut Option<changes::Snap>) -> Response {
     let now = doppel_proto::now_ms();
     if let Action::HandOff { reason, cancel } = &req.action {
         if *cancel {
-            turns.cancel();
-            if turns.info().is_none() {
-                *before = None;
-            }
+            let change = turns.cancel(now);
+            turn_changed(turns, before, change);
         } else if let Some(r) = reason {
-            turns.ask(r, now);
+            // The host made it plain already; a reason is shown to a person, so it is not taken on trust.
+            turns.ask(&doppel_proto::plain(r, doppel_proto::REASON_MAX), now);
             before.get_or_insert_with(changes::snap);
         }
         let mut res = Response { seq: req.seq, ok: true, ..Default::default() };
@@ -109,7 +111,9 @@ fn agent(dir: &Path, req: Request, hidden: bool, turns: &mut hold::Turns, before
     if let Some(n) = turns.note() {
         res.data.insert("person".into(), n.into());
     }
-    if acting && res.ok {
+    // The desktop took the request up (it ran, failed part of the way, or was turned down, such as a void ref): the
+    // agent has had the note with the reply to an action. One that expired before anything ran does not count.
+    if acting && res.error.as_deref() != Some(EXPIRED) {
         turns.acted();
     }
     res
@@ -161,9 +165,8 @@ fn main() {
     let mut turns = hold::Turns::default();
     let mut before: Option<changes::Snap> = None;
     loop {
-        if let Some(back) = turns.tick(doppel_proto::now_ms()) {
-            person_back(&mut turns, &mut before, back);
-        }
+        let change = turns.tick(doppel_proto::now_ms());
+        turn_changed(&mut turns, &mut before, change);
         publish(&dir, session, &turns);
         if let Some(res) = unsent.take()
             && !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default())
@@ -182,8 +185,7 @@ fn main() {
                     unsent = None; // the host gave up waiting for that reply and sent this request
                     if req.expires_ms != 0 && doppel_proto::now_ms() > req.expires_ms {
                         // The host has stopped waiting and told its caller it timed out: doing it now would surprise.
-                        let error = Some("expired before it could run (the agent desktop was busy); nothing was done".to_string());
-                        Some(Response { seq: req.seq, ok: false, error, ..Default::default() })
+                        Some(Response { seq: req.seq, ok: false, error: Some(EXPIRED.to_string()), ..Default::default() })
                     } else {
                         Some(agent(&dir, req, hidden, &mut turns, &mut before))
                     }
@@ -201,15 +203,33 @@ fn main() {
         }
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
         if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, ctl_done)) {
-            // Stop at the first failure: later keys or clicks would land somewhere the person did not expect.
+            let now = doppel_proto::now_ms();
             let total = c.actions.len();
-            let mut error = None;
-            if c.session != session {
-                error = Some("that input was meant for an earlier session; nothing was run".to_string());
-            } else if c.hold && turns.hold(doppel_proto::now_ms()) {
-                before.get_or_insert_with(changes::snap);
-            }
-            for (i, a) in c.actions.into_iter().enumerate().filter(|_| c.session == session) {
+            // Nothing of a batch is applied when it is for another session, when its viewer has given up on it (a
+            // hold applied then would stop the agent for a person who was told it did not work), or when another
+            // viewer is in control.
+            let mut error = if c.session != session {
+                Some("that input was meant for an earlier session; nothing was run".to_string())
+            } else if c.expires_ms != 0 && now > c.expires_ms {
+                Some("the viewer had already given up on it (the agent desktop was busy); nothing was run".to_string())
+            } else if c.hold {
+                match turns.hold(c.viewer, now) {
+                    Ok(started) => {
+                        if started {
+                            before.get_or_insert_with(changes::snap);
+                        }
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            } else if !c.actions.is_empty() && turns.held() && !turns.holds(c.viewer) {
+                Some("another viewer is in control of this agent desktop; nothing was run".to_string())
+            } else {
+                None
+            };
+            let refused = error.is_some();
+            // Stop at the first failure: later keys or clicks would land somewhere the person did not expect.
+            for (i, a) in c.actions.into_iter().enumerate().filter(|_| !refused) {
                 let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
                     Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
                 } else if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
@@ -222,11 +242,10 @@ fn main() {
                     break;
                 }
             }
-            if c.session == session
-                && c.release
-                && let Some(back) = turns.release(doppel_proto::now_ms())
-            {
-                person_back(&mut turns, &mut before, back);
+            // The hand-back is the person's word, not input: it counts also after an input before it failed.
+            if !refused && c.release {
+                let change = turns.release(c.viewer, doppel_proto::now_ms());
+                turn_changed(&mut turns, &mut before, change);
             }
             publish(&dir, session, &turns);
             ctl_done = c.seq;
@@ -257,7 +276,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
     // stopped waiting meanwhile, acting now would surprise; do nothing, as for a request that expired in the inbox.
     if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
         res.ok = false;
-        res.error = Some("expired before it could run (the agent desktop was busy); nothing was done".into());
+        res.error = Some(EXPIRED.into());
         return res;
     }
     match &action {

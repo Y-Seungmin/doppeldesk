@@ -462,8 +462,27 @@ pub struct HandOffArgs {
     pub wait_s: Option<u32>,
 }
 
-/// The longest reason passed on (it has to fit a tray balloon and a status line).
-const REASON_MAX: usize = 200;
+/// Why session_stop does not stop now, from whose turn it is ("asked", "person"; anything else: the agent's).
+/// Stopping would throw away what the person is doing, or the desktop they were asked to come to.
+fn stop_refusal(state: &str) -> Option<&'static str> {
+    match state {
+        "person" => Some(
+            "not stopped: the person has control of the agent desktop, and stopping it would throw away what they are \
+             doing. Wait for them to hand it back (hand_off with wait_s waits)",
+        ),
+        "asked" => Some(
+            "not stopped: you asked the person to come to this agent desktop and they have not answered. Take the \
+             request back first (hand_off cancel=true), or wait for them (hand_off with wait_s)",
+        ),
+        _ => None,
+    }
+}
+
+/// How long session_stop waits for the guest to say whose turn it is, and how old its beat may be to count.
+const STOP_ASK: Duration = Duration::from_secs(5);
+
+/// How long one hand_off request to the guest may take; hand_off returns within wait_s plus this.
+const HAND_OFF_ASK: Duration = Duration::from_secs(10);
 
 /// What hand_off answers, from the guest's last word on whose turn it is.
 fn hand_off_text(d: &serde_json::Map<String, serde_json::Value>, cancel: bool, waited_s: u64) -> String {
@@ -721,6 +740,22 @@ impl Doppel {
     async fn session_stop(&self) -> CallToolResult {
         let mut guard = self.session.lock().await;
         let Some(s) = guard.as_mut() else { return done("no session was running") };
+        // Not while it is the person's turn. The guest says whose it is; when it does not answer (hung, or busy), its
+        // beat does, as long as it is fresh: a person in control is never stopped under. A guest that says nothing
+        // at all is stopped, so a dead session can always be ended.
+        let mb = s.mailbox();
+        let state = match mb.request(Action::HandOff { reason: None, cancel: false }, Instant::now() + STOP_ASK).await {
+            Ok(r) => r.data.get("state").and_then(|s| s.as_str()).unwrap_or("agent").to_string(),
+            Err(_) => {
+                let beat = mb.dir().join(doppel_proto::GUEST_ALIVE_NAME);
+                let fresh = std::fs::metadata(&beat).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d < STOP_ASK);
+                let person = crate::view::read_alive(mb.dir()).and_then(|a| a.hold).is_some_and(|h| h.person);
+                if fresh && person { "person" } else { "agent" }.to_string()
+            }
+        };
+        if let Some(why) = stop_refusal(&state) {
+            return fail(why);
+        }
         // Keep the session while it is not really gone, so session_stop can be called again.
         match s.stop() {
             Ok(()) => {
@@ -885,24 +920,27 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
         description = "Hand the agent desktop to the person at the computer for what is theirs to do (a sign-in, a robot check, a choice only they can make), or wait for a person who took control. With reason: asks and answers at once; the reason shows in doppel watch and the tray. While it is the person's turn every other tool is refused and nothing can be read (they may be typing a password): tell the user what you need and end your turn, or call hand_off again with wait_s (up to 50) to wait. When they hand back, the reply says what changed: look again before acting and leave what they did as it is. cancel=true takes the request back. Do not use it for what you can do yourself."
     )]
     async fn hand_off(&self, Parameters(a): Parameters<HandOffArgs>) -> CallToolResult {
-        let reason = a.reason.map(|r| r.trim().chars().take(REASON_MAX).collect::<String>()).filter(|r| !r.is_empty());
+        // Shown to a person in a terminal line, a window and a balloon: plain text only, and not too long.
+        let reason = a.reason.map(|r| doppel_proto::plain(&r, doppel_proto::REASON_MAX)).filter(|r| !r.is_empty());
         let cancel = a.cancel.unwrap_or(false);
         if cancel && reason.is_some() {
             return fail("give a reason to ask, or cancel=true to take the request back, not both");
         }
         let wait = Duration::from_secs(a.wait_s.unwrap_or(0).min(50) as u64);
-        let t0 = Instant::now();
+        let until = Instant::now() + wait;
         let mut action = Action::HandOff { reason, cancel };
         loop {
-            let r = match self.ask(action, Duration::from_secs(20)).await {
+            let r = match self.ask(action, HAND_OFF_ASK).await {
                 Ok((r, _)) => r,
                 Err(e) => return fail(e),
             };
             let mine = r.data.get("state").and_then(|s| s.as_str()).is_none_or(|s| s == "agent");
-            if mine || t0.elapsed() >= wait {
+            // The last look starts no later than wait_s after the call: it answers within wait_s plus one request.
+            let left = until.saturating_duration_since(Instant::now());
+            if mine || left.is_zero() {
                 return done(hand_off_text(&r.data, cancel, wait.as_secs()));
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(left.min(Duration::from_millis(400))).await;
             action = Action::HandOff { reason: None, cancel: false };
         }
     }
@@ -1034,6 +1072,14 @@ impl ServerHandler for Doppel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_stop_is_refused_while_it_is_the_persons_turn() {
+        assert!(stop_refusal("person").unwrap().contains("the person has control"));
+        assert!(stop_refusal("asked").unwrap().contains("hand_off cancel=true"));
+        assert_eq!(stop_refusal("agent"), None);
+        assert_eq!(stop_refusal(""), None);
+    }
 
     #[test]
     fn hand_off_answers_by_state() {

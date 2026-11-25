@@ -317,11 +317,22 @@ impl UiaSource {
 
     /// The first raw-view child of a menu that lists none in the control view; none in either: a blind menu.
     fn raw_menu_child(&self, el: &IUIAutomationElement) -> Option<UEl> {
+        if self.live_spent() {
+            return None;
+        }
         let raw = unsafe { self.raw.GetFirstChildElement(el) }.ok().map(|c| UEl::Live(c, true));
         if raw.is_none() {
             self.blind_menu.set(true);
         }
         raw.filter(|_| self.live_one())
+    }
+
+    /// Nothing more may be read live: UI Automation is not even asked (each such call can be slow, and there may be
+    /// thousands of menus left). The reply is marked as cut, since what was not looked at may have held something.
+    fn live_spent(&self) -> bool {
+        let spent = self.live_left.get() == 0;
+        self.live_cut.set(self.live_cut.get() || spent);
+        spent
     }
 
     /// Whether one more control may be read live; past the limit the reply is marked as cut.
@@ -386,6 +397,9 @@ impl TreeSource for UiaSource {
                 self.raw_menu_child(e)
             }
             UEl::Live(e, _) => {
+                if self.live_spent() {
+                    return None;
+                }
                 if let Ok(c) = unsafe { self.walker.GetFirstChildElement(e) } {
                     return self.live_one().then_some(UEl::Live(c, false));
                 }
@@ -408,6 +422,9 @@ impl TreeSource for UiaSource {
             }
             UEl::Cached(_, None) => None,
             UEl::Live(e, raw) => {
+                if self.live_spent() {
+                    return None;
+                }
                 let w = if *raw { &self.raw } else { &self.walker };
                 unsafe { w.GetNextSiblingElement(e) }.ok().map(|c| UEl::Live(c, *raw)).filter(|_| self.live_one())
             }

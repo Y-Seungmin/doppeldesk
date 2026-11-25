@@ -237,6 +237,9 @@ fn tick(hwnd: HWND) {
         // An agent asking for the person is announced whatever the setting for new sessions: it is a request, and
         // it comes before the news.
         let calls: Vec<&Session> = s.sessions.iter().filter(|x| x.asks().is_some() && !s.asking.contains(&x.key())).collect();
+        // One balloon per scan. The news the call pushes out is not lost: those sessions stay unknown and are
+        // announced by the next scan.
+        let wait: Vec<(PathBuf, SystemTime)> = if held_back(notice.is_some(), !calls.is_empty()) { std::mem::take(&mut announced) } else { Vec::new() };
         if !calls.is_empty() {
             notice = Some(call_notice(&calls));
             called = calls.iter().map(|x| x.key()).collect();
@@ -246,7 +249,7 @@ fn tick(hwnd: HWND) {
         // session started again in the same folder has a new start. One without a name yet is announced once it has one.
         let mut known: Vec<(PathBuf, SystemTime)> = s.known.iter().filter(|(d, t)| modified(&d.join(doppel_proto::READY_NAME)) == Some(*t)).cloned().collect();
         for x in s.sessions.iter().filter(|x| x.named) {
-            if !known.contains(&x.key()) {
+            if !known.contains(&x.key()) && !wait.contains(&x.key()) {
                 known.push(x.key());
             }
         }
@@ -308,6 +311,11 @@ fn announce(fresh: &[&Session]) -> (String, String) {
         [one] => (format!("{}가 자기 데스크탑을 열었음", one.agent), format!("{} · 눌러서 보기 창 열기", one.backend)),
         _ => (format!("에이전트 {}개가 자기 데스크탑을 열었음", fresh.len()), "눌러서 보기 창 열기".into()),
     }
+}
+
+/// Whether the news of new sessions waits for the next scan: when a call for the person takes this scan's balloon.
+fn held_back(news: bool, call: bool) -> bool {
+    news && call
 }
 
 /// The notice for agents that just started asking for the person.
@@ -681,6 +689,9 @@ mod tests {
         assert_eq!(look(&[busy.clone(), a.clone()]), (a.colour, true), "the one that waits for the person wins the icon");
         assert_eq!(tip(&[busy.clone(), a.clone()]), "doppeldesk · 세션 2개, 사람을 기다리는 세션 1개");
         assert_eq!(call_notice(&[&a, &a]).0, "에이전트 2개가 부름");
+        // A call in the same scan as news of a new session: the news waits, it is not dropped.
+        assert!(held_back(true, true));
+        assert!(!held_back(true, false) && !held_back(false, true) && !held_back(false, false));
         // A person in control: no call any more, and the line says who drives.
         a.hold = Some(doppel_proto::Hold { person: true, reason: None, since_ms: 0 });
         assert_eq!(session_line(&a), "Codex · 숨은 데스크탑 · 사람이 조작 중 (에이전트는 멈춤)");
