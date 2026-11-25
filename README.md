@@ -9,7 +9,7 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 | Windows edition | Backend | What it is |
 |---|---|---|
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (`doppel-guest`) runs inside it and talks to the host through a mapped folder. |
-| Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games). Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
+| Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
 ## Watching the agent
 

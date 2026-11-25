@@ -137,8 +137,20 @@ def run(b):
     time.sleep(0.5)  # a second event would come right after the first
     once = (state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
             and state(st).get("richChanges", 0) - rich0 == 1)
-    b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s" % (
-        before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges")))
+    # The values themselves, not only the event counts.
+    once = once and state(st).get("line") == "한 줄" and state(st).get("rich") == "서식 있는"
+    # Too long for a 4-character box, and a greyed-out box: refused, old text kept (harness checks).
+    kept = True
+    for name, old, new in (("limitText", "keep", "replacement"), ("offText", "same", "changed")):
+        tr, _ = b.c.call("ui_tree", window="dd-bench", find=name)
+        ref = ref_of(" ".join(c.get("text", "") for c in tr["content"]), r'Edit')
+        vr, _ = b.c.call("set_value", ref=ref, value=new) if ref else ({"isError": False}, None)
+        time.sleep(0.3)
+        now = state(st).get("limit" if name == "limitText" else "offText")
+        kept = kept and bool(ref) and bool(vr.get("isError")) and now == old
+    once = once and kept
+    b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s, refused+kept=%s" % (
+        before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges"), kept))
 
     b.task("T7", "DPI scaling (125% on the test PC): coordinate click from ui_tree rect and ref click both hit the button")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")

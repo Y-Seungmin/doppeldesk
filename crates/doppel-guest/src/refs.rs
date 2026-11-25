@@ -271,8 +271,21 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     };
     const WM_SETTEXT: u32 = 0x000C;
     const ES_MULTILINE: u32 = 0x0004;
+    const EM_GETLIMITTEXT: u32 = 0x00D5;
+    /// Longest text read back; an app answering more is not believed (the buffer is ours to allocate).
+    const MAX_READ: usize = 1 << 22;
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let busy = || format!("{r}: the app did not answer within 2 s; nothing is known to have changed, look before going on");
+    // A disabled box takes no typing; these messages would still change it.
+    if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(edit).as_bool() } {
+        return Err(format!("{r} is disabled (greyed out); nothing was changed"));
+    }
+    // A text longer than the box takes would be cut, after the old text is gone: refuse before touching it.
+    let limit = send(EM_GETLIMITTEXT, 0, 0).ok_or_else(busy)?;
+    let want = wide.len() - 1;
+    if limit > 0 && want > limit {
+        return Err(format!("{r} takes at most {limit} characters and the value has {want}; nothing was changed"));
+    }
     // A multi-line box sends EN_CHANGE twice for a replaced selection (the removal and the insertion, seen
     // 2026-11-25), but none for WM_SETTEXT: empty it that way first, then insert. A single-line box sends one
     // either way, and an empty value is one removal.
@@ -289,6 +302,9 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     }
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(busy)?; // 1: can be undone, as typing can
     let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(busy)?;
+    if len > MAX_READ {
+        return Err(format!("{r}: the value was put in, but the box reports {len} characters, too many to read back; check it"));
+    }
     let mut buf = vec![0u16; len + 1];
     let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(busy)?;
     let now = String::from_utf16_lossy(&buf[..n.min(len)]);

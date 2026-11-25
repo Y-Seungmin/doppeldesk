@@ -2,9 +2,9 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0 }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same' }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
-$f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 820; $f.Height = 560
+$f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 1250; $f.Height = 560
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
 if ($Minimized) { $f.WindowState = 'Minimized' }
 
@@ -38,7 +38,12 @@ $rt = New-Object Windows.Forms.RichTextBox; $rt.Name = 'richText'; $rt.Width = 2
 $rt.Add_TextChanged({ $s.rich = $rt.Text; $s.richChanges++; Save-State })
 $off = New-Object Windows.Forms.Button; $off.Text = 'Off'; $off.Name = 'offButton'; $off.Width = 80; $off.Height = 36
 $off.Enabled = $false; $off.Add_Click({ $s.offClicks++; Save-State })  # greyed out: a click must do nothing
-$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off))
+# A multi-line box that takes 4 characters, and a greyed-out box: set_value must refuse both and keep their text.
+$lim = New-Object Windows.Forms.TextBox; $lim.Name = 'limitText'; $lim.Multiline = $true; $lim.MaxLength = 4
+$lim.Width = 120; $lim.Height = 36; $lim.Text = 'keep'; $lim.Add_TextChanged({ $s.limit = $lim.Text; Save-State })
+$ot = New-Object Windows.Forms.TextBox; $ot.Name = 'offText'; $ot.Width = 120; $ot.Text = 'same'; $ot.Enabled = $false
+$ot.Add_TextChanged({ $s.offText = $ot.Text; Save-State })
+$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
 if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
   # Its Close is greyed out in the window menu, as some apps do while busy: the window tool must not close it.
