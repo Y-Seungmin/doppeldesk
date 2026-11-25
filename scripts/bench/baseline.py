@@ -135,7 +135,9 @@ def run(b):
         r3, _, _ = b.agent("set_value", ref=rich, value="서식 있는")
     wait(lambda: state(st).get("rich") == "서식 있는", 5)
     time.sleep(0.5)  # a second event would come right after the first
-    once = (state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
+    # A multi-line box reports a replaced selection as two changes (removal, insertion), like typing over a
+    # selection; the single-line and rich boxes report one.
+    once = (1 <= state(st).get("changes", 0) - before <= 2 and state(st).get("lineChanges", 0) - line0 == 1
             and state(st).get("richChanges", 0) - rich0 == 1)
     # The values themselves, not only the event counts, and each call reported as done.
     said_ok = all(not x.get("isError") for x in (r1, r2 if line else {"isError": True}, r3 if rich else {"isError": True}))
@@ -202,7 +204,15 @@ def run(b):
         _, txt, _ = b.agent("click", x=r[0] + r[2] // 2, y=r[1] + r[3] // 2)
     time.sleep(0.5)
     fired = state(st).get("offClicks", 0) != o0
-    b.done(bool(r) and not fired, "disabled" in txt, "fired=%s reply=%r" % (fired, txt[:120]))
+    # An enabled button inside a disabled panel, by ref: refused, and its click handler does not run (harness check).
+    ir, _ = b.c.call("ui_tree", window="dd-bench", find="Inner")
+    iref = ref_of(" ".join(c.get("text", "") for c in ir["content"]), r'Button "Inner"')
+    i0 = state(st).get("innerClicks", 0)
+    cr, _ = b.c.call("click", ref=iref) if iref else ({"isError": False}, None)
+    time.sleep(0.5)
+    inner_ok = bool(iref) and bool(cr.get("isError")) and state(st).get("innerClicks", 0) == i0
+    b.done(bool(r) and not fired and inner_ok, "disabled" in txt and inner_ok, "fired=%s inner refused=%s reply=%r" % (
+        fired, inner_ok, txt[:100]))
 
     b.task("T17", "a native context menu (right click in a text box): find its item without naming a window, click it;"
                   " it is not listed under another window of the same program")

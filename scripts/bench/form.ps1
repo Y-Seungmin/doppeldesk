@@ -2,7 +2,7 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same' }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0 }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 1250; $f.Height = 560
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -43,7 +43,11 @@ $lim = New-Object Windows.Forms.TextBox; $lim.Name = 'limitText'; $lim.Multiline
 $lim.Width = 120; $lim.Height = 36; $lim.Text = 'keep'; $lim.Add_TextChanged({ $s.limit = $lim.Text; Save-State })
 $ot = New-Object Windows.Forms.TextBox; $ot.Name = 'offText'; $ot.Width = 120; $ot.Text = 'same'; $ot.Enabled = $false
 $ot.Add_TextChanged({ $s.offText = $ot.Text; Save-State })
-$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot))
+# A disabled panel with a button that is itself enabled: Windows gives it no input, so neither may a click.
+$pn = New-Object Windows.Forms.Panel; $pn.Name = 'offPanel'; $pn.Width = 100; $pn.Height = 40
+$inner = New-Object Windows.Forms.Button; $inner.Text = 'Inner'; $inner.Name = 'innerButton'; $inner.Width = 90; $inner.Height = 34
+$inner.Add_Click({ $s.innerClicks++; Save-State }); $pn.Controls.Add($inner); $pn.Enabled = $false
+$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot, $pn))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
 if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
   # Its Close is greyed out in the window menu, as some apps do while busy: the window tool must not close it.

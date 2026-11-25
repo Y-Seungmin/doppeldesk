@@ -308,9 +308,10 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     if limit > 0 && want > limit {
         return Err(format!("{r} takes at most {limit} characters and the value has {want}; nothing was changed"));
     }
-    // A multi-line box sends EN_CHANGE twice for a replaced selection (the removal and the insertion, seen
-    // 2026-11-25), but none for WM_SETTEXT: empty it that way first, then insert. A single-line box sends one
-    // either way, and an empty value is one removal.
+    // Select all and replace, as typing over a selection does: undo and the length limit then behave as they do for
+    // typing. A multi-line box reports this as two changes (the removal and the insertion, seen 2026-11-25); an
+    // earlier "empty it with WM_SETTEXT first" kept that to one but lost the old text and the undo record when
+    // anything went wrong, so two it is (the user's choice, 2026-11-25).
     let multiline = unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(edit, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE)
     } as u32
@@ -328,22 +329,28 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     };
     // Kept to put back if the new text does not come out as given.
     let old = read()?;
-    if multiline && !value.is_empty() {
-        let empty = [0u16];
-        send(WM_SETTEXT, 0, empty.as_ptr() as isize).ok_or_else(busy)?;
-    } else {
-        send(EM_SETSEL, 0, -1).ok_or_else(busy)?;
-    }
+    send(EM_SETSEL, 0, -1).ok_or_else(busy)?;
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(busy)?; // 1: can be undone, as typing can
     let now = String::from_utf16_lossy(&read()?);
     if now == value {
         return Ok("value set and read back".into());
     }
-    // Not what was asked: put the old text back the same way (the app hears of it), then say what happened.
+    // Not what was asked: put the old text back with WM_SETTEXT, which the length limit does not cut (the app may
+    // have put in a longer text itself), tell the app as a typed change would (a multi-line box does not report
+    // WM_SETTEXT), then say what happened.
     let back: Vec<u16> = old.iter().copied().chain(std::iter::once(0)).collect();
-    let restored = send(EM_SETSEL, 0, -1).is_some()
-        && send(EM_REPLACESEL, 1, back.as_ptr() as isize).is_some()
-        && read().is_ok_and(|t| t == old);
+    let mut restored = send(WM_SETTEXT, 0, back.as_ptr() as isize).is_some() && read().is_ok_and(|t| t == old);
+    if restored && multiline {
+        use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent};
+        const WM_COMMAND: u32 = 0x0111;
+        const EN_CHANGE: usize = 0x0300;
+        if let Ok(parent) = unsafe { GetParent(edit) } {
+            let id = unsafe { GetDlgCtrlID(edit) } as usize & 0xFFFF;
+            let mut out = 0usize;
+            let w = WPARAM((EN_CHANGE << 16) | id);
+            restored = unsafe { SendMessageTimeoutW(parent, WM_COMMAND, w, LPARAM(edit.0 as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) }.0 != 0;
+        }
+    }
     Err(if restored {
         format!("{r}: the box would hold {now:?}, not the value given (it may limit what it takes); its old text was put back")
     } else {

@@ -90,6 +90,8 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
 - Where a click lands is worked out from window rectangles, not the real hit test: a see-through part of a layered
   overlay window (a click-through effect, a shaped window) still takes the click there, while on a real screen it
   would reach the window below. If a click on such a spot does nothing, use the control's ref or the keyboard.
+  The Sandbox has the same rule before it clicks: a spot inside a disabled window's rectangle is refused as blocked
+  even where that window is see-through.
 - Only the primary monitor is shown and clicked; windows on another monitor are out of reach.
 - The clipboard is the user's own: `ctrl+c` would replace what they copied, `ctrl+v` paste it into your app. So
   `key` refuses the copy, cut and paste chords (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`) and

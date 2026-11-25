@@ -165,6 +165,20 @@ pub fn click_blocked(h: HWND) -> Option<String> {
         if h != root && !IsWindowEnabled(h).as_bool() {
             return Some("nothing was clicked: that control is disabled (greyed out)".into());
         }
+        // A disabled panel (or any window between the control and its top-level window) takes the input away from
+        // everything inside it, enabled or not.
+        let mut w = h;
+        while w != root {
+            match windows::Win32::UI::WindowsAndMessaging::GetParent(w) {
+                Ok(p) if !p.is_invalid() && p != root => {
+                    if !IsWindowEnabled(p).as_bool() {
+                        return Some("nothing was clicked: that control is inside a disabled part of its window".into());
+                    }
+                    w = p;
+                }
+                _ => break,
+            }
+        }
         None
     }
 }
