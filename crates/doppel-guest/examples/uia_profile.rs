@@ -55,6 +55,9 @@ unsafe fn live(w: &IUIAutomationTreeWalker, el: &IUIAutomationElement, full: boo
     s.nav_ms += t.elapsed().as_secs_f64() * 1000.0;
     while let Some(x) = c {
         unsafe { live(w, &x, full, s, cap) };
+        if s.nodes >= cap {
+            return;
+        }
         let t = Instant::now();
         c = unsafe { w.GetNextSiblingElement(&x) }.ok();
         s.nav_ms += t.elapsed().as_secs_f64() * 1000.0;

@@ -33,7 +33,6 @@ const POPUP_CHECKS: usize = 32;
 /// Controls tree mode looks at: offscreen ones left out still cost a look, so this is apart from the line limit
 /// (800 hidden controls ahead of a visible one must not use it up).
 const WALK_NODES: usize = 3000;
-const FIND_DEPTH: u32 = 60;
 const MAX_MATCHES: usize = 50;
 /// Folded layers do not count towards depth; this bounds the real nesting.
 const HARD_DEPTH: u32 = 100;
@@ -302,6 +301,11 @@ struct UiaSource {
     blind_menu: std::cell::Cell<bool>,
     /// The properties a line shows, for the whole control view under an element; None: read live.
     request: Option<IUIAutomationCacheRequest>,
+    /// Controls a cached try may still read live, under a menu read from the raw view (a live try is bound by its
+    /// walk's own limit).
+    live_left: std::cell::Cell<usize>,
+    /// There were more than that: the rest were not read.
+    live_cut: std::cell::Cell<bool>,
 }
 
 impl UiaSource {
@@ -317,7 +321,15 @@ impl UiaSource {
         if raw.is_none() {
             self.blind_menu.set(true);
         }
-        raw
+        raw.filter(|_| self.live_one())
+    }
+
+    /// Whether one more control may be read live; past the limit the reply is marked as cut.
+    fn live_one(&self) -> bool {
+        let left = self.live_left.get();
+        self.live_cut.set(self.live_cut.get() || left == 0);
+        self.live_left.set(left.saturating_sub(1));
+        left > 0
     }
 }
 
@@ -375,7 +387,7 @@ impl TreeSource for UiaSource {
             }
             UEl::Live(e, _) => {
                 if let Ok(c) = unsafe { self.walker.GetFirstChildElement(e) } {
-                    return Some(UEl::Live(c, false));
+                    return self.live_one().then_some(UEl::Live(c, false));
                 }
                 if !unsafe { e.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
                     return None;
@@ -397,7 +409,7 @@ impl TreeSource for UiaSource {
             UEl::Cached(_, None) => None,
             UEl::Live(e, raw) => {
                 let w = if *raw { &self.raw } else { &self.walker };
-                unsafe { w.GetNextSiblingElement(e) }.ok().map(|c| UEl::Live(c, *raw))
+                unsafe { w.GetNextSiblingElement(e) }.ok().map(|c| UEl::Live(c, *raw)).filter(|_| self.live_one())
             }
         }
     }
@@ -632,7 +644,15 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let view = uia.ControlViewCondition().map_err(|e| e.to_string())?;
-        let src = UiaSource { walker, raw, snap: 0, blind_menu: std::cell::Cell::new(false), request: cache_request(&uia, &view) };
+        let src = UiaSource {
+            walker,
+            raw,
+            snap: 0,
+            blind_menu: std::cell::Cell::new(false),
+            request: cache_request(&uia, &view),
+            live_left: std::cell::Cell::new(0),
+            live_cut: std::cell::Cell::new(false),
+        };
         let mut tries = 0;
         // The limits are per request: every try takes what the earlier ones looked at off its own limit.
         let live = if find.is_some() { FIND_NODES } else { WALK_NODES };
@@ -645,12 +665,16 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
             // One try reads the window and its popups the same way: all from cached copies, or (when one of the
             // requests fails) all live, under the live limit.
             let cached = src.cached(&root).and_then(|top| Some((top, popups.iter().map(|p| src.cached(p)).collect::<Option<Vec<_>>>()?)));
+            let from_cache = cached.is_some();
             let (top, tops, limit) = match cached {
                 Some((top, tops)) => (top, tops, CACHED_NODES),
                 None => (UEl::Live(root.clone(), false), popups.iter().map(|p| UEl::Live(p.clone(), false)).collect(), live),
             };
             let pops = Popups { tops, unread };
             let (left, popup_left) = spent.left(limit);
+            // Controls read live inside a cached try (under a raw-view menu): no more than a live try could read.
+            src.live_left.set(if from_cache { live.saturating_sub(spent.all) } else { usize::MAX });
+            src.live_cut.set(false);
             tries += 1;
             let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
             // A try that ran into a limit is the last, and so is one after which the next might read live past the
@@ -663,21 +687,23 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 (w.max_nodes, w.max_popup_nodes) = (left, popup_left);
                 w.window(&src, &pops, &top);
                 spent = Spent { all: spent.all + w.nodes, popups: spent.popups + w.popup_nodes };
-                if last(w.saw_document, w.truncated, &spent) {
+                let truncated = w.truncated || src.live_cut.get();
+                if last(w.saw_document, truncated, &spent) {
                     let blind_menu = src.blind_menu.get();
-                    return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu, left_out: 0, too_deep: false });
+                    return Ok(Tree { text: w.out, nodes: w.nodes, truncated, minimized, blind_menu, left_out: 0, too_deep: w.too_deep });
                 }
             } else {
                 let mut t = TreeWalk::new(depth, offscreen);
                 (t.max_nodes, t.max_popup_nodes) = (left, popup_left);
                 t.window(&src, &pops, &top);
                 spent = Spent { all: spent.all + t.nodes, popups: spent.popups + t.popup_nodes };
-                if last(t.saw_document, t.truncated, &spent) {
+                let truncated = t.truncated || src.live_cut.get();
+                if last(t.saw_document, truncated, &spent) {
                     let blind_menu = src.blind_menu.get();
                     return Ok(Tree {
                         text: t.out,
                         nodes: t.nodes,
-                        truncated: t.truncated,
+                        truncated,
                         minimized,
                         blind_menu,
                         left_out: t.left_out,
@@ -704,6 +730,8 @@ struct FindWalk {
     popup_nodes: usize,
     matches: usize,
     truncated: bool,
+    /// Stopped going down at the nesting limit (HARD_DEPTH) somewhere.
+    too_deep: bool,
     path: Vec<String>,
     saw_document: bool,
 }
@@ -720,6 +748,7 @@ impl FindWalk {
             popup_nodes: 0,
             matches: 0,
             truncated: false,
+            too_deep: false,
             path: Vec::new(),
             saw_document: false,
         }
@@ -749,7 +778,7 @@ impl FindWalk {
     }
 
     fn search<S: TreeSource>(&mut self, s: &S, el: &S::El, real: u32) {
-        if self.nodes >= self.max_nodes || self.matches >= self.max_matches {
+        if self.nodes >= self.max_nodes {
             self.truncated = true;
             return;
         }
@@ -757,6 +786,11 @@ impl FindWalk {
         let n = s.brief(el);
         self.saw_document |= n.role == "Document";
         if n.matches(&self.find) {
+            // The match limit stops the search at a match there is no room for, not at whatever comes next.
+            if self.matches >= self.max_matches {
+                self.truncated = true;
+                return;
+            }
             let full = s.read(el);
             let r = s.add_ref(el);
             let _ = write!(self.out, "{r} {}", full.line());
@@ -767,7 +801,8 @@ impl FindWalk {
             self.out.push('\n');
             self.matches += 1;
         }
-        if real >= FIND_DEPTH {
+        if real >= HARD_DEPTH {
+            self.too_deep |= s.first_child(el).is_some();
             return;
         }
         let named = !n.name.is_empty();
@@ -1145,13 +1180,14 @@ mod tests {
         assert_eq!(w.out.matches("MenuItem").count(), super::popup_share(super::MAX_MATCHES));
         assert_eq!(w.matches, super::popup_share(super::MAX_MATCHES) + 1);
         assert!(w.out.ends_with("@1.1 Button \"Save document\"  in Window \"W\"\n"), "{}", w.out);
-        // A popup whose matches all fit is not cut.
+        // A popup whose matches all fit is not cut, whatever follows them.
         let mut g = Fake::new(node("Window", "W", ""));
         g.add(0, node("Button", "Save document", ""));
         let p = popup(&mut g, "Menu", "Recent");
         for i in 0..super::popup_share(super::MAX_MATCHES) {
             g.add(p, node("MenuItem", &format!("Save {i}"), ""));
         }
+        g.add(p, node("MenuItem", "Cancel", ""));
         let mut w = super::FindWalk::new("save".into());
         w.window(&g, &pops(&[p]), &0);
         assert!(!w.truncated && w.matches == super::popup_share(super::MAX_MATCHES) + 1);
@@ -1170,5 +1206,43 @@ mod tests {
         assert_eq!(super::Spent { all: 4_000, popups: 0 }.left(super::WALK_NODES), (0, 0));
         // The window asked for is never left with nothing while the try has anything.
         assert_eq!(super::Spent { all: super::WALK_NODES - 1, popups: 0 }.left(super::WALK_NODES), (1, 0));
+    }
+
+    #[test]
+    fn find_says_when_it_did_not_go_all_the_way_down() {
+        // Save sits `groups` named groups under the window.
+        let chain = |groups: usize| {
+            let mut f = Fake::new(node("Window", "W", ""));
+            let mut at = 0;
+            for i in 0..groups {
+                at = f.add(at, node("Group", &format!("g{i}"), ""));
+            }
+            f.add(at, node("Button", "Save", ""));
+            f
+        };
+        // At the last level searched: found, nothing below it.
+        let mut w = super::FindWalk::new("save".into());
+        w.search(&chain(super::HARD_DEPTH as usize - 1), &0, 0);
+        assert!(w.matches == 1 && !w.too_deep && !w.truncated);
+        // One level deeper: not reached, and the walk says so instead of a plain "no control".
+        let mut w = super::FindWalk::new("save".into());
+        w.search(&chain(super::HARD_DEPTH as usize), &0, 0);
+        assert!(w.matches == 0 && w.too_deep);
+    }
+
+    #[test]
+    fn the_match_limit_stops_only_at_a_further_match() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        for i in 0..super::MAX_MATCHES {
+            f.add(0, node("Button", &format!("Save {i}"), ""));
+        }
+        f.add(0, node("Button", "Cancel", ""));
+        let mut w = super::FindWalk::new("save".into());
+        w.search(&f, &0, 0);
+        assert!(w.matches == super::MAX_MATCHES && !w.truncated, "all the matches are in the reply");
+        f.add(0, node("Button", "Save more", ""));
+        let mut w = super::FindWalk::new("save".into());
+        w.search(&f, &0, 0);
+        assert!(w.matches == super::MAX_MATCHES && w.truncated && !w.out.contains("Save more"));
     }
 }

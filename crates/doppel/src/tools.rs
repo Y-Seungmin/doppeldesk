@@ -855,6 +855,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
             Ok((r, _)) => {
                 let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default();
                 let mut text = tree.to_string();
+                let searching = find.is_some();
                 if let Some(f) = find.filter(|_| tree.is_empty()) {
                     let n = r.data.get("nodes").cloned().unwrap_or_default();
                     text = format!("no control whose name or id contains {f:?} ({n} controls searched)\n");
@@ -869,7 +870,11 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                     text.push_str("(stopped at the node limit; ask for a smaller depth, a more specific window, or use find)\n");
                 }
                 if r.data.get("too_deep").and_then(|t| t.as_bool()) == Some(true) {
-                    text.push_str("(controls nested more than 100 deep are not listed: a `...` line marks where)\n");
+                    text.push_str(if searching {
+                        "(controls nested more than 100 deep were not searched)\n"
+                    } else {
+                        "(controls nested more than 100 deep are not listed: a `...` line marks where)\n"
+                    });
                 }
                 if let Some(n) = r.data.get("left_out").and_then(|n| n.as_u64()).filter(|n| *n > 0) {
                     text.push_str(&format!("({n} offscreen controls left out; offscreen: true lists them, find searches them)\n"));

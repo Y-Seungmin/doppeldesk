@@ -518,7 +518,8 @@ def run(b):
     # Searched to the end: no limit note, more controls than the page has links (each is one) and than the live
     # limit, and the last link on the page is found (the walk goes in page order, so a walk cut short misses it).
     _, lt, _ = b.agent("ui_tree", window="dd-bench huge page", find="zz-last-link-on-the-page")
-    last = len(re.findall(r'^@\S+ Hyperlink "zz-last-link-on-the-page"', lt, re.M)) == 1 and "stopped at the node limit" not in lt
+    found = [l for l in lt.splitlines() if l.strip()]
+    last = len(found) == 1 and re.match(r'@\S+ Hyperlink "zz-last-link-on-the-page"', found[0]) is not None
     whole = "stopped at the node limit" not in ft and searched > max(5000, links) and last
     good = whole and find_s < 2.0 and tree_s < 2.0 and 'Edit "Search the big page"' in tt
     b.done(good, None, "find %.2f s over %d controls (%d links, last found=%s, whole=%s), tree %.2f s, %d chars" % (
