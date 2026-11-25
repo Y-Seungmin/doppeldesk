@@ -153,7 +153,8 @@ def run(b):
     b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s, refused+kept=%s" % (
         before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges"), kept))
 
-    b.task("T7", "DPI scaling (125% on the test PC): coordinate click from ui_tree rect and ref click both hit the button")
+    b.task("T7", "DPI scaling (125% on the test PC) of a DPI-unaware window (Windows PowerShell's WinForms): coordinate"
+                 " click from ui_tree rect and ref click both hit the button")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Go")
     r = rect_of(tree, r'Button "Go"')
     go = ref_of(tree, r'Button "Go"')
@@ -167,8 +168,9 @@ def run(b):
     # The form asks for a 120 px wide button: its width on screen is the scale. At 100 % nothing is tested.
     scale = r[2] / 120 if r else 0
     scaled = scale > 1.05
-    b.done(coord_ok and ref_ok and scaled, None, "coord=%s ref=%s rect=%s scale=%.2f%s" % (
-        bool(coord_ok), bool(ref_ok), r, scale, "" if scaled else " (not scaled: DPI not tested)"))
+    aw = state(st).get("awareness")  # 0 = unaware: Windows scales it as a picture, the case worth testing
+    b.done(coord_ok and ref_ok and scaled and aw == 0, None, "coord=%s ref=%s rect=%s scale=%.2f awareness=%s%s" % (
+        bool(coord_ok), bool(ref_ok), r, scale, aw, "" if scaled else " (not scaled: DPI not tested)"))
 
     b.task("T9", "split button: open the drop-down part and pick an item (not the default action)")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Borders")

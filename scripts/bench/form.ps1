@@ -55,5 +55,13 @@ if ($Second) {  # a second window of the same program, not owned by the first (T
     $f2.Location = New-Object Drawing.Point(950, 80); $f2.Width = 400; $f2.Height = 300; $f2.Show()
     [void][DdBench.SysMenu]::EnableMenuItem([DdBench.SysMenu]::GetSystemMenu($f2.Handle, $false), 0xF060, 0x1) })
 }
+# The window's DPI awareness as Windows sees it (0 unaware, 1 system, 2 per monitor), for the DPI tasks.
+Add-Type -Namespace DdBench -Name Aw -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+[DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+'@
+$f.Add_Shown({ $s.awareness = [DdBench.Aw]::GetAwarenessFromDpiAwarenessContext([DdBench.Aw]::GetWindowDpiAwarenessContext($f.Handle))
+  $s.dpi = [DdBench.Aw]::GetDpiForWindow($f.Handle); Save-State })
 Save-State
 [void]$f.ShowDialog()
