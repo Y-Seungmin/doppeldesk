@@ -254,8 +254,11 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                 res.data.insert("waited_ms".into(), ms.into());
             })
         }
-        Action::UiTree { window, depth, find } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref()).map(|t| {
+        Action::UiTree { window, depth, find, offscreen } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref(), offscreen).map(|t| {
             res.data.insert("tree".into(), t.text.into());
+            if t.left_out > 0 {
+                res.data.insert("left_out".into(), t.left_out.into());
+            }
             res.data.insert("nodes".into(), t.nodes.into());
             res.data.insert("truncated".into(), t.truncated.into());
             if t.minimized {

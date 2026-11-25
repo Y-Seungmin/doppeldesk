@@ -283,6 +283,9 @@ pub enum Action {
         depth: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         find: Option<String>,
+        /// Tree mode: also list controls UI Automation reports as offscreen (left out by default).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        offscreen: bool,
     },
     /// Restore, minimize, maximize, raise, close or move a top-level window found by title substring; `rect`
     /// (x, y, w, h) only for `move`. The guest reads the window back and fails when it did not change.

@@ -271,7 +271,7 @@ impl Doppel {
                     (met.then(|| hit.unwrap_or_default()), titles(&ws))
                 }
                 Wait::Control(c) => {
-                    let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()) };
+                    let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()), offscreen: false };
                     match self.ask_until(action, deadline).await {
                         Ok((r, _)) => {
                             let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default().to_string();
@@ -483,6 +483,9 @@ pub struct UiTreeArgs {
     /// Only the controls whose name or automation id contains this (case-insensitive), from the whole window,
     /// each with its named ancestors. Use it for deep or huge trees (web pages, editors).
     pub find: Option<String>,
+    /// Tree mode leaves out controls that are offscreen (scrolled away, hidden) and says how many; true lists them
+    /// too. find always searches them.
+    pub offscreen: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -801,12 +804,13 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     }
 
     #[tool(
-        description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded. With find=\"text\" it lists only matching controls from the whole window. Prefer it over guessing coordinates from a screenshot.",
+        description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded; offscreen controls (scrolled away) are left out and counted unless offscreen=true; links show no URL. With find=\"text\" it lists only matching controls from the whole window, offscreen ones too. Prefer it over guessing coordinates from a screenshot.",
         annotations(read_only_hint = true)
     )]
     async fn ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> CallToolResult {
         let find = a.find.clone();
-        match self.ask(Action::UiTree { window: a.window, depth: a.depth, find: a.find }, Duration::from_secs(60)).await {
+        let offscreen = a.offscreen.unwrap_or(false);
+        match self.ask(Action::UiTree { window: a.window, depth: a.depth, find: a.find, offscreen }, Duration::from_secs(60)).await {
             Ok((r, _)) => {
                 let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default();
                 let mut text = tree.to_string();
@@ -822,6 +826,9 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                 }
                 if r.data.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
                     text.push_str("(stopped at the node limit; ask for a smaller depth, a more specific window, or use find)\n");
+                }
+                if let Some(n) = r.data.get("left_out").and_then(|n| n.as_u64()).filter(|n| *n > 0) {
+                    text.push_str(&format!("({n} offscreen controls left out; offscreen: true lists them, find searches them)\n"));
                 }
                 done(text)
             }

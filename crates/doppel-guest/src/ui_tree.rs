@@ -123,6 +123,8 @@ pub struct Tree {
     pub minimized: bool,
     /// An open menu lists no items to UI Automation: the agent has to read it on a screenshot and use the keys.
     pub blind_menu: bool,
+    /// Offscreen controls left out of the tree (tree mode, unless asked for).
+    pub left_out: usize,
 }
 
 #[derive(Default)]
@@ -216,11 +218,17 @@ struct Walk {
     saw_document: bool,
     /// Saw a menu that lists no items to UI Automation (legacy WinForms tool strip drop-downs).
     blind_menu: bool,
+    /// Tree mode: list offscreen controls too.
+    offscreen: bool,
+    /// Tree mode: offscreen controls that would have had a line and were left out.
+    left_out: usize,
     snap: u32,
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
-pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree, String> {
+/// `offscreen`: tree mode also lists controls UI Automation reports as offscreen (by default they are left out and
+/// counted; their children are still walked, so an onscreen child shows).
+pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: bool) -> Result<Tree, String> {
     let hwnd = match window {
         Some(t) => crate::windows_list::find(t)?,
         None => crate::windows_list::foreground().ok_or("no window on the agent desktop; pass window=<title>")?,
@@ -264,6 +272,8 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
                 path: Vec::new(),
                 saw_document: false,
                 blind_menu: false,
+                offscreen,
+                left_out: 0,
                 snap,
             };
             // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
@@ -283,7 +293,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>) -> Result<Tree
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
                 let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu });
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: w.left_out });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -322,9 +332,19 @@ impl Walk {
             return;
         }
         self.nodes += 1;
-        let n = unsafe { Node::read(el, true) };
+        let mut n = unsafe { Node::read(el, true) };
         self.saw_document |= n.role == "Document";
-        let fold = real > 0 && n.is_empty_container();
+        // A link's value is its URL: long, and rarely what the agent needs from a whole tree (find still shows it).
+        if n.role == "Hyperlink" {
+            n.value = None;
+        }
+        // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
+        // window itself always shows.
+        let hide = real > 0 && n.offscreen && !self.offscreen && !n.is_empty_container();
+        if hide {
+            self.left_out += 1;
+        }
+        let fold = real > 0 && (n.is_empty_container() || hide);
         if !fold {
             let r = crate::refs::add(self.snap, el);
             let _ = writeln!(self.out, "{}{r} {}", "  ".repeat(depth as usize), n.line());

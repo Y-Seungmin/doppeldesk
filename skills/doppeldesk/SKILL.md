@@ -26,7 +26,9 @@ Tell the user which backend you got (the `session_start` reply says), because it
    just reports the running session.
 2. **Find what to act on, by name first.** `ui_tree` lists a window's controls, each line starting with a ref such
    as `@4.12`, then its rectangle in the same pixels `click` takes. Use `ui_tree` with `find: "Save"` to search a
-   whole window, which is the quickest way into deep or huge trees (web pages, editors). Guessing a point from a
+   whole window, which is the quickest way into deep or huge trees (web pages, editors). The tree leaves out what is
+   scrolled away (offscreen) and says how many; `offscreen: true` lists them, `find` searches them anyway. Links show
+   no URL in the tree (`find` shows it). Guessing a point from a
    screenshot is the fallback, for things UI Automation cannot see (canvases, games, custom drawing).
 3. **Act**, by ref when you have one: `click` with `ref: "@4.12"` invokes, toggles, selects or expands the control
    itself (no pointer, so it also works where pointer clicks are ignored), and `set_value` with a `ref` replaces a
