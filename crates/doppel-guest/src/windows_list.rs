@@ -96,7 +96,12 @@ pub fn popups_of(h: HWND) -> Vec<HWND> {
             }
             let mut r = RECT::default();
             let sized = GetWindowRect(w, &mut r).is_ok() && r.right - r.left > 4 && r.bottom - r.top > 4;
-            if sized && !IsIconic(w).as_bool() && !is_noise(w) {
+            // A click-through window (transparent and layered: a browser's link-address bubble, an overlay) is not
+            // something to act on.
+            let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(w, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) as u32;
+            let click_through = ex & windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT.0 != 0
+                && ex & windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0 != 0;
+            if sized && !IsIconic(w).as_bool() && !is_noise(w) && !click_through {
                 out.push((w, popup_owner(w)));
             }
         }

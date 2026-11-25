@@ -39,23 +39,6 @@ const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
 pub static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// This run's session id (`Live::session`); viewer input is run only when it names this one.
 pub static SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// When the host stops waiting for the request being handled (ms, 0 = no limit). UI Automation reads before an
-/// input can be slow; input sent after this would arrive after the host told its caller it timed out.
-pub static DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Err when the host has stopped waiting for this request: send no input then.
-pub fn before_deadline() -> Result<(), String> {
-    before(DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// The same for a deadline taken earlier (a helper thread keeps its own request's, which the next request replaces).
-pub fn before(d: u64) -> Result<(), String> {
-    if d != 0 && doppel_proto::now_ms() > d {
-        Err("expired before it could run (the agent desktop was busy); nothing was done".into())
-    } else {
-        Ok(())
-    }
-}
 
 fn main() {
     // Physical pixels for capture and clicks, and COM for WIC.
@@ -155,7 +138,6 @@ fn main() {
 }
 
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -> Response {
-    DEADLINE_MS.store(expires_ms, std::sync::atomic::Ordering::Relaxed);
     let mut res = Response { seq, ok: true, ..Default::default() };
     // For the agent's input: what it changed (windows opened, closed, renamed, the front one), so it need not look
     // again. A click, key or launch may take a moment to show its window; look a little longer for those.

@@ -5,10 +5,11 @@
 <h1>dd bench page</h1>
 <button id="alertBtn">Show alert</button>
 <input id="field" aria-label="Field" value="old text here">
+<a id="one" href="#one">First link</a> <a id="two" href="#two">Second link</a>
 <canvas id="cv" width="600" height="300" aria-label="drawing canvas"></canvas>
 <script>
 // State goes into the title as JSON, the benchmark reads it with list_windows.
-const st = {alert: "", hit: null, field: "old text here"};
+const st = {alert: "", hit: null, field: "old text here", focused: ""};
 const show = () => document.title = "dd-bench " + JSON.stringify(st);
 const cv = document.getElementById("cv"), g = cv.getContext("2d");
 const DOT = {x: 430, y: 190};
@@ -20,5 +21,7 @@ cv.addEventListener("click", e => {
 });
 document.getElementById("alertBtn").onclick = () => { st.alert = "open"; show(); alert("bench alert"); st.alert = "closed"; show(); };
 document.getElementById("field").addEventListener("input", e => { st.field = e.target.value; show(); });
+// Which element has the keyboard focus, for the in-window focus task (T22).
+for (const id of ["field", "one", "two"]) document.getElementById(id).addEventListener("focus", () => { st.focused = id; show(); });
 show();
 </script></body></html>

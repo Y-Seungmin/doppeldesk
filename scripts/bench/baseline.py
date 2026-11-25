@@ -438,6 +438,12 @@ def run(b):
     got = wait(lambda: (page_state(b) or {}).get("field") == "X", 5)
     b.done(got, None, "field=%r" % (page_state(b) or {}).get("field"))
 
+    b.task("T22", "effect: tab from the field to a link moves the focus inside the browser window, and the reply says so")
+    _, t4, _ = b.agent("key", keys="tab")
+    moved = wait(lambda: (page_state(b) or {}).get("focused") == "one", 3)  # the page's own record
+    said = "changed:" in t4 and "focus moved to" in t4 and "First link" in t4
+    b.done(bool(moved) and said, said and bool(moved), "page focus=%r reply=%r" % ((page_state(b) or {}).get("focused"), t4[-120:]))
+
     b.task("T13", "a JS alert opens; close it and continue")
     _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="Show alert")
     btn = ref_of(tree, r'Button "Show alert"')

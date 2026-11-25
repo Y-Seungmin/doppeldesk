@@ -47,6 +47,9 @@ pub struct Before {
     /// The front window's open menus and drop-downs (untitled windows, which `snap` leaves out).
     popups: Vec<usize>,
     focus: usize,
+    /// For keys and typing: the element holding the keyboard focus inside the focused window (a link or field of a
+    /// web page shares one window with the rest of the page).
+    focus_el: Option<IUIAutomationElement>,
     target: Option<(IUIAutomationElement, State)>,
     /// For a click at coordinates: the point and the picture around it.
     pixels: Option<(i32, i32, Vec<u8>)>,
@@ -71,7 +74,8 @@ pub fn before(action: &Action, hidden: bool) -> Before {
         _ => None,
     };
     let shown = crate::windows_list::visible(false).into_iter().map(|h| h.0 as usize).collect();
-    Before { snap: changes::snap(), shown, popups: popups(), focus: focus(), target, pixels, hidden }
+    let focus_el = matches!(action, Action::Key { .. } | Action::TypeText { .. }).then(|| focused_inner(hidden)).flatten();
+    Before { snap: changes::snap(), shown, popups: popups(), focus: focus(), focus_el, target, pixels, hidden }
 }
 
 /// Look after the action, for up to WAIT, and say what was seen: one line per grade, then a Next hint when nothing was.
@@ -111,10 +115,23 @@ pub fn after(b: &Before) -> Vec<String> {
         };
         if own.is_some() || !windows.is_empty() || moved.is_some() || menus.is_some() || pixels.is_some() || t0.elapsed() >= WAIT {
             let mut out = Vec::new();
+            let confirmed = own.is_some();
             if let Some(c) = own {
                 out.push(format!("confirmed: {c}"));
             }
-            let seen: Vec<String> = windows.into_iter().chain(menus).chain(moved).collect();
+            // Focus moving inside one window (Tab between two links of a page): looked at once, at the end, when the
+            // focused window stayed the same; an element that cannot be found or compared is unknown, not moved.
+            let inner = if !confirmed && moved.is_none()
+                && let Some(before) = &b.focus_el
+                && let Some(now) = focused_inner(b.hidden)
+                && let Some(uia) = crate::ui_tree::uia()
+                && unsafe { uia.CompareElements(before, &now) }.is_ok_and(|same| !same.as_bool())
+            {
+                Some(format!("focus moved to {}", crate::ui_tree::short_label(&now)))
+            } else {
+                None
+            };
+            let seen: Vec<String> = windows.into_iter().chain(menus).chain(moved).chain(inner).collect();
             if !seen.is_empty() {
                 out.push(format!("changed: {}", seen.join("; ")));
             }
@@ -160,6 +177,22 @@ fn focused_control(hidden: bool) -> Option<IUIAutomationElement> {
         }
         let cond = uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).ok()?;
         el.FindFirst(TreeScope_Descendants, &cond).ok().or(Some(el))
+    }
+}
+
+/// The element with the keyboard focus inside the window keys go to, found by UI Automation's HasKeyboardFocus in that
+/// window's subtree. Not GetFocusedElement: on the hidden desktop it could follow the user's own desktop. None when
+/// the window or the element cannot be found (no stand-in: a window element would look like a focus move).
+fn focused_inner(hidden: bool) -> Option<IUIAutomationElement> {
+    let f = if hidden { crate::hidden_input::typing_target().map_or(0, |h| h.0 as usize) } else { focus() };
+    if f == 0 {
+        return None;
+    }
+    let uia = crate::ui_tree::uia()?;
+    unsafe {
+        let el = uia.ElementFromHandle(HWND(f as *mut _)).ok()?;
+        let cond = uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).ok()?;
+        el.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Subtree, &cond).ok()
     }
 }
 
