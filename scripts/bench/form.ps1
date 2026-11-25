@@ -2,7 +2,7 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc'; combo = ''; dark = $false; lineFocus = 0; vanished = $false }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc'; combo = ''; dark = $false; lineFocus = 0 }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 1250; $f.Height = 608
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -58,10 +58,7 @@ $cb.Add_TextChanged({ $s.combo = $cb.Text; Save-State })
 $chk = New-Object Windows.Forms.CheckBox; $chk.Text = 'Dark mode'; $chk.Name = 'darkMode'; $chk.Width = 100
 $chk.Add_CheckedChanged({ $s.dark = $chk.Checked; Save-State })
 $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'Just text'; $lbl.Name = 'plainLabel'; $lbl.Width = 80
-# A button that hides itself when clicked (T24: a control that goes away; its old ref must be refused).
-$van = New-Object Windows.Forms.Button; $van.Text = 'Vanish'; $van.Name = 'vanishButton'; $van.Width = 80; $van.Height = 36
-$van.Add_Click({ $van.Visible = $false; $s.vanished = $true; Save-State })
-$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot, $pn, $up, $cb, $chk, $lbl, $van))
+$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot, $pn, $up, $cb, $chk, $lbl))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
 if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
   # Its Close is greyed out in the window menu, as some apps do while busy: the window tool must not close it.

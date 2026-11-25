@@ -21,6 +21,9 @@ use windows::Win32::UI::Accessibility::{
 const MAX_NODES: usize = 800;
 /// Find mode prints little, so it may look at far more of the tree.
 const FIND_NODES: usize = 5000;
+/// Controls tree mode looks at: offscreen ones left out still cost a look, so this is apart from the line limit
+/// (800 hidden controls ahead of a visible one must not use it up).
+const WALK_NODES: usize = 3000;
 const FIND_DEPTH: u32 = 60;
 const MAX_MATCHES: usize = 50;
 /// Folded layers do not count towards depth; this bounds the real nesting.
@@ -229,148 +232,15 @@ struct Walk {
     offscreen: bool,
     /// Tree mode: offscreen controls that would have had a line and were left out.
     left_out: usize,
-    /// Tree mode: every printed line, for a later `since` tree.
-    entries: Vec<Entry>,
-    /// Tree mode: who the lines above the current one are (their role, name and id), for each line's identity.
-    lineage: Vec<String>,
+    /// Tree mode: lines printed (`nodes` counts the controls looked at).
+    lines: usize,
     snap: u32,
-}
-
-/// One printed line of a tree: who it is (its printed ancestors' role/name/id, then its own), its text without the
-/// ref, the ref the agent was shown for it (snapshot, index), the control.
-struct Entry {
-    who: String,
-    text: String,
-    snap: u32,
-    idx: usize,
-    el: IUIAutomationElement,
-}
-
-/// The last tree of a window with given options, as the agent knows it: each line with the ref it was shown (a
-/// `since` reply mixes refs of the earlier tree, for unchanged lines, with its own, for new and changed ones).
-struct Base {
-    entries: Vec<Entry>,
-    /// Stopped at the node limit: lines past it were not seen, so they cannot be called gone.
-    truncated: bool,
-}
-
-/// (window handle, depth, offscreen) -> its last tree. Lives in this helper process, so it goes with the session.
-type BaseKey = (usize, u32, bool);
-
-thread_local! {
-    static BASES: std::cell::RefCell<Vec<(BaseKey, Base)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Keep the snapshots the base tree for `key` refers to from being pushed out by the snapshot about to start.
-fn hold_base(key: BaseKey) {
-    BASES.with_borrow(|bases| {
-        if let Some((_, base)) = bases.iter().find(|(k, _)| *k == key) {
-            let mut snaps: Vec<u32> = base.entries.iter().map(|e| e.snap).collect();
-            snaps.sort_unstable();
-            snaps.dedup();
-            for s in snaps {
-                crate::refs::renew(s, Vec::new());
-            }
-        }
-    });
-}
-
-/// Remember `entries` as the base tree for `key`, and drop bases whose refs are all gone.
-fn store_base(key: BaseKey, entries: Vec<Entry>, truncated: bool) {
-    BASES.with_borrow_mut(|b| {
-        b.retain(|(k, base)| *k != key && base.entries.iter().any(|e| crate::refs::kept(e.snap)));
-        b.push((key, Base { entries, truncated }));
-    });
-}
-
-/// The lines of `now` (snapshot `snap`) that appeared (+), went (-) or changed (~) since the base tree for `key`,
-/// matched by who they are (their printed ancestors and their own role, name and id) and, among equal ones, by order;
-/// lines left unmatched are paired when UI Automation says they are the same element. Renews the refs the agent was
-/// shown: unchanged and changed controls keep theirs (now pointing at the control as found), gone ones are refused.
-/// Returns the text and the new base (the refs the agent now knows). None when there is no base, a ref it needs is no
-/// longer kept, or either tree stopped at the node limit (then the caller shows the whole tree).
-fn diff_since(key: BaseKey, snap: u32, now: Vec<Entry>, now_truncated: bool) -> Result<(String, Vec<Entry>), Vec<Entry>> {
-    let base = BASES.with_borrow_mut(|b| b.iter().position(|(k, _)| *k == key).map(|i| b.remove(i).1));
-    let Some(base) = base else { return Err(now) };
-    if now_truncated || base.truncated || base.entries.iter().any(|e| !crate::refs::kept(e.snap)) {
-        return Err(now);
-    }
-    // Each line's identity: who it is plus how many equal ones came before it.
-    let ident = |list: &[Entry]| -> Vec<(String, usize)> {
-        let mut seen: Vec<String> = Vec::new();
-        list.iter()
-            .map(|e| {
-                let n = seen.iter().filter(|w| **w == e.who).count();
-                seen.push(e.who.clone());
-                (e.who.clone(), n)
-            })
-            .collect()
-    };
-    let (old_ids, new_ids) = (ident(&base.entries), ident(&now));
-    // Old line each new line matches: by identity first; for the rest, the same control by UI Automation's own
-    // comparison (a control whose name changed, as a WinForms tool strip's does, is one changed line).
-    let mut pair: Vec<Option<usize>> = new_ids.iter().map(|id| old_ids.iter().position(|o| o == id)).collect();
-    let uia = UIA.with(|u| u.clone());
-    for i in 0..now.len() {
-        if pair[i].is_some() {
-            continue;
-        }
-        let taken: Vec<usize> = pair.iter().flatten().copied().collect();
-        pair[i] = (0..base.entries.len()).find(|&j| {
-            !taken.contains(&j)
-                && !new_ids.contains(&old_ids[j])
-                && uia.as_ref().is_some_and(|u| unsafe { u.CompareElements(&base.entries[j].el, &now[i].el) }.is_ok_and(|b| b.as_bool()))
-        });
-    }
-    let mut out = String::new();
-    let mut updates: Vec<(u32, usize, Option<IUIAutomationElement>)> = Vec::new();
-    let mut merged = Vec::new();
-    for (i, e) in now.into_iter().enumerate() {
-        match pair[i] {
-            None => {
-                let _ = writeln!(out, "+ @{snap}.{} {}", e.idx, e.text);
-                merged.push(e);
-            }
-            Some(j) => {
-                let old = &base.entries[j];
-                // The ref the agent holds keeps working, pointing at the control as found now.
-                updates.push((old.snap, old.idx, Some(e.el.clone())));
-                if old.text != e.text {
-                    let _ = writeln!(out, "~ @{snap}.{} {}", e.idx, e.text);
-                    merged.push(e); // the agent was just shown this line's new ref
-                } else {
-                    merged.push(Entry { snap: old.snap, idx: old.idx, ..e });
-                }
-            }
-        }
-    }
-    for (j, e) in base.entries.iter().enumerate() {
-        if !pair.contains(&Some(j)) {
-            let _ = writeln!(out, "- @{}.{} {}", e.snap, e.idx, e.text);
-            updates.push((e.snap, e.idx, None));
-        }
-    }
-    let mut snaps: Vec<u32> = updates.iter().map(|u| u.0).collect();
-    snaps.sort_unstable();
-    snaps.dedup();
-    for s in snaps {
-        let mine = updates.iter().filter(|u| u.0 == s).map(|u| (u.1, u.2.clone())).collect();
-        crate::refs::renew(s, mine);
-    }
-    let text = if out.is_empty() {
-        "no change since the last tree of this window\n".to_string()
-    } else {
-        format!("(since the last tree; unchanged left out, their refs still work)\n{out}")
-    };
-    Ok((text, merged))
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
 /// `offscreen`: tree mode also lists controls UI Automation reports as offscreen (by default they are left out and
 /// counted; their children are still walked, so an onscreen child shows).
-/// `since`: only the lines that changed since the previous tree of this window with the same options (see
-/// `diff_since`).
-pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: bool, since: bool) -> Result<Tree, String> {
+pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: bool) -> Result<Tree, String> {
     let hwnd = match window {
         Some(t) => crate::windows_list::find(t)?,
         None => crate::windows_list::foreground().ok_or("no window on the agent desktop; pass window=<title>")?,
@@ -399,9 +269,6 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let mut tries = 0;
-        if since && find.is_none() {
-            hold_base((hwnd.0 as usize, depth, offscreen)); // before a new snapshot pushes the oldest one out
-        }
         let snap = crate::refs::begin();
         loop {
             crate::refs::clear(snap);
@@ -419,8 +286,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 blind_menu: false,
                 offscreen,
                 left_out: 0,
-                entries: Vec::new(),
-                lineage: Vec::new(),
+                lines: 0,
                 snap,
             };
             // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
@@ -440,28 +306,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
                 let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                let mut text = w.out;
-                if w.find.is_none() {
-                    let key = (hwnd.0 as usize, depth, offscreen);
-                    let entries = std::mem::take(&mut w.entries);
-                    if since {
-                        match diff_since(key, snap, entries, w.truncated) {
-                            Ok((diff, merged)) => {
-                                text = diff;
-                                store_base(key, merged, false);
-                            }
-                            Err(entries) => {
-                                text = format!(
-                                    "(no earlier whole tree of this window with these options to compare: whole tree)\n{text}"
-                                );
-                                store_base(key, entries, w.truncated);
-                            }
-                        }
-                    } else {
-                        store_base(key, entries, w.truncated);
-                    }
-                }
-                return Ok(Tree { text, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: w.left_out });
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: w.left_out });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -495,7 +340,7 @@ impl Walk {
 
     /// Tree mode. `depth` is the shown depth (folded layers do not add to it), `real` the actual nesting.
     unsafe fn visit(&mut self, el: &IUIAutomationElement, depth: u32, real: u32) {
-        if self.nodes >= MAX_NODES {
+        if self.lines >= MAX_NODES || self.nodes >= WALK_NODES {
             self.truncated = true;
             return;
         }
@@ -513,15 +358,10 @@ impl Walk {
             self.left_out += 1;
         }
         let fold = real > 0 && n.is_empty_container();
-        let me = format!("{} {:?} {}", n.role, n.name, n.id);
         if !fold && !hide {
             let r = crate::refs::add(self.snap, el);
-            let text = n.line();
-            let _ = writeln!(self.out, "{}{r} {text}", "  ".repeat(depth as usize));
-            if let Some((_, idx)) = crate::refs::parse(&r) {
-                let who = format!("{} > {me}", self.lineage.join(" > "));
-                self.entries.push(Entry { who, text, snap: self.snap, idx, el: el.clone() });
-            }
+            self.lines += 1;
+            let _ = writeln!(self.out, "{}{r} {}", "  ".repeat(depth as usize), n.line());
         }
         if real >= HARD_DEPTH {
             return;
@@ -536,17 +376,11 @@ impl Walk {
         }
         let kids = unsafe { self.children(el) };
         unsafe { self.note_blind_menu(el, &kids) };
-        if !fold {
-            self.lineage.push(me);
-        }
         for c in kids {
             unsafe { self.visit(&c, child_depth, real + 1) };
             if self.truncated {
-                break;
+                return;
             }
-        }
-        if !fold {
-            self.lineage.pop();
         }
     }
 

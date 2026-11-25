@@ -46,6 +46,16 @@ pub fn find(title: &str) -> Result<HWND, String> {
         .ok_or_else(|| format!("no window title contains {title:?} (see list_windows)"))
 }
 
+/// Whether a top-level window titled exactly `title` (case-insensitive) is on this desktop but not shown (hidden or
+/// cloaked). `find` never sees such a window and may take one whose title only contains `title` instead.
+pub fn hidden_exact(title: &str) -> bool {
+    let want = title.to_lowercase();
+    let mut all: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) };
+    let shown = visible(false);
+    all.into_iter().any(|h| !shown.contains(&h) && title_of(h).to_lowercase() == want)
+}
+
 /// Visible, uncloaked top-level windows on this thread's desktop, front to back (EnumWindows gives Z order).
 /// `titled` also drops untitled ones (menus, tooltips), which a screenshot still needs.
 pub fn visible(titled: bool) -> Vec<HWND> {

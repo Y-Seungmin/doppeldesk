@@ -162,7 +162,9 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
     let mut origin = (0, 0);
     if let Some(t) = window {
         let h = crate::windows_list::find(t)?;
-        if unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
+        // The window asked for is hidden; another whose title only contains the words is not it.
+        let partial = crate::windows_list::title_of(h).to_lowercase() != t.to_lowercase();
+        if (partial && crate::windows_list::hidden_exact(t)) || unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
             return Err(format!("nothing captured: the window {t:?} is minimized or hidden (window action=restore first)"));
         }
         let mut r = RECT::default();

@@ -243,50 +243,6 @@ def run(b):
     real = wait(lambda: state(st).get("lineFocus", 0) > f0, 3)  # the box got focus from this click (app's own count)
     b.done(bool(real) and said, said and bool(real), "box focused %s->%s reply=%r" % (f0, state(st).get("lineFocus"), t3[-120:]))
 
-    b.task("T24", "ui_tree since: only what changed, small; new refs work, unchanged controls keep their refs, gone ones are stale")
-    _, full, _ = b.agent("ui_tree", window="dd-bench")
-    van = ref_of(full, r'Button "Vanish"')
-    go_old = ref_of(full, r'Button "Go"')
-    line_old = ref_of(full, r'Edit "[^"]*" id="lineText"')
-    if van:
-        b.agent("click", ref=van)  # the button hides itself
-    if line_old:
-        b.agent("set_value", ref=line_old, value="since one")
-    time.sleep(0.5)
-    sr, diff, _ = b.agent("ui_tree", window="dd-bench", since=True)
-    # Only what changed: no line for a control that did not change, and few lines (a whole-tree size share means
-    # little on a small form, where one changed line is already a tenth of it).
-    lines = [l for l in diff.splitlines() if l[:2] in ("+ ", "- ", "~ ")]
-    small = (len(lines) <= 4 and not any(re.search(r'"Go"|id="bodyText"|"Save as', l) for l in lines)
-             and len(diff) < len(full) / 2)
-    changed = bool(re.search(r'(?m)^~.*id="lineText".*since one', diff)) and bool(re.search(r'(?m)^-.*"Vanish"', diff))
-    new_line = ref_of(diff, r'Edit "[^"]*" id="lineText"')
-    ok_new = ok_old = stale = False
-    if new_line:
-        vr, _ = b.c.call("set_value", ref=new_line, value="since two")
-        ok_new = not vr.get("isError") and wait(lambda: state(st).get("line") == "since two", 3)
-    c0 = state(st).get("clicks", 0)
-    if go_old:
-        gr, _ = b.c.call("click", ref=go_old)
-        ok_old = not gr.get("isError") and wait(lambda: state(st).get("clicks", 0) == c0 + 1, 3)
-    if van:
-        xr, _ = b.c.call("click", ref=van)
-        stale = bool(xr.get("isError")) and "stale" in xr["content"][0]["text"]
-    # A second since in a row compares with what the agent was shown: the box changed again, the first tree's ref of
-    # an unchanged control still works.
-    time.sleep(0.5)
-    _, diff2, _ = b.agent("ui_tree", window="dd-bench", since=True)
-    lines2 = [l for l in diff2.splitlines() if l[:2] in ("+ ", "- ", "~ ")]
-    chain = (bool(re.search(r'(?m)^~.*id="lineText".*since two', diff2)) and len(lines2) <= 3
-             and not any(re.search(r'"Go"|"Vanish"', l) for l in lines2))
-    c1 = state(st).get("clicks", 0)
-    if go_old:
-        gr, _ = b.c.call("click", ref=go_old)
-        chain = chain and not gr.get("isError") and wait(lambda: state(st).get("clicks", 0) == c1 + 1, 3)
-    good = bool(small and changed and ok_new and ok_old and stale and chain)
-    b.done(good, good, "full=%d since=%d changed=%s new=%s old=%s stale=%s chain=%s diff=%r diff2=%r" % (
-        len(full), len(diff), changed, bool(ok_new), bool(ok_old), stale, bool(chain), diff[:120], diff2[:120]))
-
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")
     r = rect_of(tree, r'Button "Off"')
@@ -452,6 +408,12 @@ def run(b):
     wb = next((w for w in b.windows() if w["title"] == "dd-bench"), None)
     wr, wtxt, wimg = b.agent("screenshot", window="dd-bench", region=[0, 0, 200, 100])
     win_ok = bool(wb) and bool(wimg) and Image.open(io.BytesIO(wimg[0])).size == (200, 100) and "%d,%d,200,100" % (wb["x"], wb["y"]) in wtxt
+    if win_ok and full_im:
+        # The pixels too: the window's corner, not the screen's (the window sits away from the screen's corner).
+        wpart = Image.open(io.BytesIO(wimg[0])).convert("RGB")
+        near = lambda box: sum(ImageStat.Stat(ImageChops.difference(wpart, full_im.crop(box))).mean) / 3
+        at_win, at_origin = near((wb["x"], wb["y"], wb["x"] + 200, wb["y"] + 100)), near((0, 0, 200, 100))
+        win_ok = at_win < 12 and at_win < at_origin
     b.c.call("window", window="dd-bench-min", action="minimize")
     bad.append(b.c.call("screenshot", window="dd-bench-min")[0])
     refused = all(x.get("isError") for x in bad)
@@ -576,14 +538,19 @@ def run(b):
     b.agent("key", keys="enter")  # the form goes to page two, which is French: Edge offers a translation
     two = wait(lambda: any(w["title"].startswith("dd-bench page two") for w in b.windows()), 10)
     time.sleep(1)
+    # F1 only shows once Edge has offered a translation: its button in the address bar (Korean or English UI).
+    offer = None
+    for word in ("번역", "ranslat"):
+        _, ftxt, _ = b.agent("ui_tree", window="dd-bench page two", find=word)
+        offer = offer or next((l for l in ftxt.splitlines() if l.startswith("@") and "Hyperlink" not in l), None)
     b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
     _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
     home = ref_of(tree, r'Hyperlink "Back home"')
     _, txt, _ = b.agent("click", ref=home) if home else (None, "no ref", None)
     # Only a click from page two counts: staying on page one (form not sent) or finding no link is a failure.
-    back = bool(two and home) and wait(lambda: page_state(b) is not None, 8)
+    back = bool(two and home and offer) and wait(lambda: page_state(b) is not None, 8)
     b.done(bool(back), "disabled" not in txt,
-           "page two=%s home ref=%s followed=%s reply=%r" % (bool(two), home, bool(back), txt[:120]))
+           "page two=%s offer=%r home ref=%s followed=%s reply=%r" % (bool(two), (offer or "")[:60], home, bool(back), txt[:120]))
     b.agent("key", keys="ctrl+w")
 
     # ---------------- VS Code (Electron) Save As ----------------

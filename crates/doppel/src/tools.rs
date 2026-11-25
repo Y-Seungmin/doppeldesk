@@ -271,7 +271,7 @@ impl Doppel {
                     (met.then(|| hit.unwrap_or_default()), titles(&ws))
                 }
                 Wait::Control(c) => {
-                    let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()), offscreen: false, since: false };
+                    let action = Action::UiTree { window: a.window.clone(), depth: None, find: Some(c.clone()), offscreen: false };
                     match self.ask_until(action, deadline).await {
                         Ok((r, _)) => {
                             let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default().to_string();
@@ -491,9 +491,6 @@ pub struct UiTreeArgs {
     /// Tree mode leaves out controls that are offscreen (scrolled away, hidden) and says how many; true lists them
     /// too. find always searches them.
     pub offscreen: Option<bool>,
-    /// Only what changed since the previous tree of this window taken with the same depth and offscreen: lines that
-    /// appeared (+), went (-) or changed (~). Unchanged controls keep their refs from that earlier tree.
-    pub since: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -834,11 +831,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     async fn ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> CallToolResult {
         let find = a.find.clone();
         let offscreen = a.offscreen.unwrap_or(false);
-        let since = a.since.unwrap_or(false);
-        if since && a.find.is_some() {
-            return fail("since compares whole trees; leave out find");
-        }
-        match self.ask(Action::UiTree { window: a.window, depth: a.depth, find: a.find, offscreen, since }, Duration::from_secs(60)).await {
+        match self.ask(Action::UiTree { window: a.window, depth: a.depth, find: a.find, offscreen }, Duration::from_secs(60)).await {
             Ok((r, _)) => {
                 let tree = r.data.get("tree").and_then(|t| t.as_str()).unwrap_or_default();
                 let mut text = tree.to_string();
