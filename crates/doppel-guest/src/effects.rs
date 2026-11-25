@@ -28,7 +28,7 @@ const QUOTE: usize = 60;
 /// The state of a control that its own patterns report.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct State {
-    name: String,
+    name: Option<String>,
     value: Option<String>,
     toggle: Option<i32>,
     selected: Option<bool>,
@@ -38,6 +38,9 @@ struct State {
 
 pub struct Before {
     snap: Snap,
+    /// Every untitled window showing before (menus of other windows too), so one that comes back to the front is
+    /// not taken for a new one.
+    shown: Vec<usize>,
     /// The front window's open menus and drop-downs (untitled windows, which `snap` leaves out).
     popups: Vec<usize>,
     focus: usize,
@@ -64,7 +67,8 @@ pub fn before(action: &Action, hidden: bool) -> Before {
         Action::Click { x, y, .. } => around(*x, *y, hidden).map(|px| (*x, *y, px)),
         _ => None,
     };
-    Before { snap: changes::snap(), popups: popups(), focus: focus(), target, pixels, hidden }
+    let shown = crate::windows_list::visible(false).into_iter().map(|h| h.0 as usize).collect();
+    Before { snap: changes::snap(), shown, popups: popups(), focus: focus(), target, pixels, hidden }
 }
 
 /// Look after the action, for up to WAIT, and say what was seen: one line per grade, then a Next hint when nothing was.
@@ -76,7 +80,7 @@ pub fn after(b: &Before) -> Vec<String> {
         let f = focus();
         let moved = (f != 0 && f != b.focus).then(|| format!("focus moved to {}", label_of_window(f)));
         let now = popups();
-        let menus = if now.iter().any(|p| !b.popups.contains(p)) {
+        let menus = if now.iter().any(|p| !b.popups.contains(p) && !b.shown.contains(p)) {
             Some("a menu or drop-down opened (ui_tree lists it first)".to_string())
         } else if b.popups.iter().any(|&p| {
             let p = HWND(p as *mut _);
@@ -90,7 +94,13 @@ pub fn after(b: &Before) -> Vec<String> {
         // Pixels near a coordinate click, now and then during the wait (a short flash would be gone by the end).
         let tick = t0.elapsed().as_millis() / 100;
         let pixels = match &b.pixels {
-            Some((x, y, px)) if own.is_none() && (tick != last_tick || t0.elapsed() >= WAIT) => {
+            Some((x, y, px))
+                if own.is_none()
+                    && windows.is_empty()
+                    && moved.is_none()
+                    && menus.is_none()
+                    && (tick != last_tick || t0.elapsed() >= WAIT) =>
+            {
                 last_tick = tick;
                 around(*x, *y, b.hidden).is_some_and(|now| differs(px, &now)).then_some((*x, *y))
             }
@@ -153,7 +163,15 @@ fn focused_control(hidden: bool) -> Option<IUIAutomationElement> {
 fn state(el: &IUIAutomationElement) -> Option<State> {
     unsafe {
         // An element that is gone answers nothing; its state is unknown, not changed.
-        let name = el.CurrentName().ok()?.to_string();
+        // An element that is gone answers nothing (every element has a control type); its state is unknown.
+        el.CurrentControlType().ok()?;
+        let given = |id| el.GetCurrentPropertyValueEx(id, true).ok();
+        use windows::Win32::System::Variant::{VT_BOOL, VT_BSTR};
+        use windows::Win32::UI::Accessibility::{UIA_IsEnabledPropertyId, UIA_NamePropertyId};
+        // Asked with "ignore default": a property the provider does not supply comes back as not supported instead of
+        // UI Automation's default (false, ""), which must not read as a change.
+        let name = given(UIA_NamePropertyId).filter(|v| v.vt() == VT_BSTR).and_then(|v| windows::core::BSTR::try_from(&v).ok()).map(|b| b.to_string());
+        let enabled = given(UIA_IsEnabledPropertyId).filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         Some(State {
             name,
             value: el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string()),
@@ -168,7 +186,7 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
                 .ok()
                 .and_then(|p| p.CurrentExpandCollapseState().ok())
                 .map(|s| s.0),
-            enabled: el.CurrentIsEnabled().ok().map(|b| b.as_bool()),
+            enabled,
         })
     }
 }
@@ -200,12 +218,14 @@ fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> Option<String> {
         };
         format!("{who} is now {s} (read back)")
     } else if moved(&a.value, &b.value) {
-        let v: String = b.value.clone().unwrap_or_default().chars().take(QUOTE).collect();
-        format!("{who} now reads {v:?} (read back)")
+        let full = b.value.clone().unwrap_or_default();
+        let v: String = full.chars().take(QUOTE).collect();
+        let more = if v.len() < full.len() { format!(" (first {QUOTE} of {} characters)", full.chars().count()) } else { String::new() };
+        format!("{who} now reads {v:?}{more} (read back)")
     } else if moved(&a.enabled, &b.enabled) {
         format!("{who} is now {} (read back)", if b.enabled == Some(true) { "enabled" } else { "disabled" })
-    } else if a.name != b.name {
-        format!("{who} is now named {:?} (read back)", b.name)
+    } else if moved(&a.name, &b.name) {
+        format!("{who} is now named {:?} (read back)", b.name.clone().unwrap_or_default())
     } else {
         return None;
     })
@@ -224,11 +244,21 @@ const GRAB: Duration = Duration::from_millis(150);
 
 /// The picture (BGRA) in a box around (x, y), from a capture of the agent desktop; None when the capture is slow.
 fn around(x: i32, y: i32, hidden: bool) -> Option<Vec<u8>> {
+    // One capture at a time: one that is still stuck on a slow window means no picture now, not another thread.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let started = std::thread::Builder::new().spawn(move || {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let _ = tx.send(crate::capture::grab_screen(hidden).ok());
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
     });
+    if started.is_err() {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+        return None;
+    }
     let (w, h, px) = rx.recv_timeout(GRAB).ok()??;
     let (w, h) = (w as i32, h as i32);
     let (x0, y0, x1, y1) = (x.saturating_sub(BOX).max(0), y.saturating_sub(BOX).max(0), x.saturating_add(BOX).min(w), y.saturating_add(BOX).min(h));

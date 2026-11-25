@@ -217,7 +217,8 @@ def run(b):
     lr = rect_of(tree, r'Text "Just text"')
     _, t2, _ = b.agent("click", x=lr[0] + lr[2] // 2, y=lr[1] + lr[3] // 2) if lr else (None, "", None)
     unverified = "unverified" in t2 and "Next:" in t2 and "confirmed" not in t2 and "changed:" not in t2
-    b.done(bool(on) and confirmed and unverified, confirmed and unverified, "checkbox=%r | text=%r" % (t1[-80:], t2[-120:]))
+    b.done(bool(on) and confirmed and unverified, (confirmed == bool(on)) and unverified, "checkbox=%r | text=%r" % (
+        t1[-80:], t2[-120:]))
     if state(st).get("dark"):
         b.c.call("click", ref=chk)  # back off, for a rerun
 

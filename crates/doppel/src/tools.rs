@@ -172,7 +172,11 @@ impl Doppel {
             let mut seen = String::new();
             for chunk in chars.chunks(500) {
                 let (r, _) = self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
-                seen = changes(&r);
+                let now = changes(&r);
+                // A later piece that showed nothing does not undo what an earlier piece showed.
+                if !(now.contains("→ unverified") && !seen.is_empty() && !seen.contains("→ unverified")) {
+                    seen = now;
+                }
             }
             Ok(format!("typed {} chars{seen}", chars.len()))
         })

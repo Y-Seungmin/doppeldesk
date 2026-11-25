@@ -142,7 +142,11 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
                 crate::before_deadline()?;
                 p.Toggle().map_err(|e| format!("Toggle failed: {e}"))?;
                 return Ok(match p.CurrentToggleState() {
-                    Ok(t) => format!("toggled, now {}", if t.0 == 1 { "on" } else { "off" }),
+                    Ok(t) => format!("toggled, now {}", match t.0 {
+                        1 => "on",
+                        2 => "mixed",
+                        _ => "off",
+                    }),
                     Err(_) => "toggled (its new state could not be read)".into(),
                 });
             }
