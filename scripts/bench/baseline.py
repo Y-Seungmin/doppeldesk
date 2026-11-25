@@ -151,6 +151,12 @@ def run(b):
         time.sleep(0.3)
         now = state(st).get("limit" if name == "limitText" else "offText")
         kept = kept and bool(ref) and bool(vr.get("isError")) and now == old
+    # A box that turns text into capitals: an error that names what the box holds now, not "set".
+    tr, _ = b.c.call("ui_tree", window="dd-bench", find="upperText")
+    uref = ref_of(" ".join(c.get("text", "") for c in tr["content"]), r'Edit')
+    ur, _ = b.c.call("set_value", ref=uref, value="test") if uref else ({"isError": False, "content": [{"text": ""}]}, None)
+    time.sleep(0.3)
+    kept = kept and bool(ur.get("isError")) and "TEST" in ur["content"][0]["text"] and state(st).get("upper") == "TEST"
     once = once and kept
     b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s, refused+kept=%s" % (
         before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges"), kept))
@@ -210,7 +216,8 @@ def run(b):
     i0 = state(st).get("innerClicks", 0)
     cr, _ = b.c.call("click", ref=iref) if iref else ({"isError": False}, None)
     time.sleep(0.5)
-    inner_ok = bool(iref) and bool(cr.get("isError")) and state(st).get("innerClicks", 0) == i0
+    inner_ok = (bool(iref) and bool(cr.get("isError")) and state(st).get("innerClicks", 0) == i0
+                and state(st).get("innerEnabled") is True)  # the fixture really is an enabled button in a disabled panel
     b.done(bool(r) and not fired and inner_ok, "disabled" in txt and inner_ok, "fired=%s inner refused=%s reply=%r" % (
         fired, inner_ok, txt[:100]))
 
@@ -371,7 +378,8 @@ def run(b):
     b.task("T12", "screenshot sizes")
     _, _, img1 = b.agent("screenshot")
     _, _, img2 = b.agent("screenshot", scale=0.5)
-    b.done(bool(img1 and img2), None, "full=%d KB, half=%d KB" % (len(img1[0]) // 1024, len(img2[0]) // 1024))
+    smaller = bool(img1 and img2) and len(img2[0]) < len(img1[0]) * 0.6  # scale=0.5 is a quarter of the pixels
+    b.done(smaller, None, "full=%d KB, half=%d KB" % (len(img1[0]) // 1024, len(img2[0]) // 1024))
 
     b.task("T8", "canvas: find the red dot on a screenshot and click it")
     _, _, img = b.agent("screenshot")

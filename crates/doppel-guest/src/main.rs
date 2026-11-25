@@ -199,13 +199,17 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
             // Real input: Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
             // Not WindowFromPoint: it passes over disabled windows, which are exactly the ones blocked by a modal.
             // A disabled control there hands the click to its window, as with real input: say so.
+            // The note is worked out before the click: a button that disables itself when pressed has done its work.
             match hidden_input::window_at(x, y).and_then(windows_list::click_blocked) {
                 Some(why) => Err(why),
-                None => input::click(x, y, button, double).map_err(|e| e.to_string()).map(|_| {
-                    if let Some(n) = hidden_input::disabled_note(x, y) {
-                        res.data.insert("note".into(), n.into());
-                    }
-                }),
+                None => {
+                    let note = hidden_input::disabled_note(x, y);
+                    input::click(x, y, button, double).map_err(|e| e.to_string()).map(|_| {
+                        if let Some(n) = note {
+                            res.data.insert("note".into(), n.into());
+                        }
+                    })
+                }
             }
         }
         Action::TypeText { text } => input::type_text(&text),

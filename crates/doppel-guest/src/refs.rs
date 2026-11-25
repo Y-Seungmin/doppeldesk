@@ -253,29 +253,33 @@ fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
     }
 }
 
-/// Replace a Win32 edit box's whole text the way typing does: select all (EM_SETSEL), then EM_REPLACESEL. The box
-/// sends one EN_CHANGE, so its app hears of it exactly once, whatever the box or its framework (UI Automation's
-/// SetValue uses WM_SETTEXT, after which a multi-line box sends nothing, a combo box hides its edit's notice, and
-/// .NET 10 WinForms raises TextChanged itself, seen 2026-11-24/25). Read back with WM_GETTEXT.
+/// Replace a Win32 edit box's whole text the way typing over a selection does: select all (EM_SETSEL), then
+/// EM_REPLACESEL, which the box reports with its own EN_CHANGE (a multi-line box reports the removal and the
+/// insertion, so two; UI Automation's SetValue uses WM_SETTEXT instead, after which a multi-line box reports nothing,
+/// a combo box hides its edit's notice and .NET 10 WinForms raises TextChanged itself). Undo and the length limit
+/// behave as with typing.
+///
+/// What it promises: what is refused is refused before the box is touched (disabled, behind a modal, NUL, longer than
+/// the box takes), and the reply quotes the last read of the box. It does not put an old text back when the result
+/// differs: a put-back can itself time out or be changed again by the app, so the reply says what the box holds.
 fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
     const EM_SETSEL: u32 = 0x00B1;
     const EM_REPLACESEL: u32 = 0x00C2;
     const WM_GETTEXT: u32 = 0x000D;
     const WM_GETTEXTLENGTH: u32 = 0x000E;
+    const EM_GETLIMITTEXT: u32 = 0x00D5;
+    const ES_PASSWORD: u32 = 0x0020;
+    /// Longest text read back; an app answering more is not believed (the buffer is ours to allocate).
+    const MAX_READ: usize = 1 << 22;
     let send = |msg: u32, w: usize, l: isize| -> Option<usize> {
         let mut out = 0usize;
         let ok = unsafe { SendMessageTimeoutW(edit, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) };
         (ok.0 != 0).then_some(out)
     };
-    const WM_SETTEXT: u32 = 0x000C;
-    const ES_MULTILINE: u32 = 0x0004;
-    const EM_GETLIMITTEXT: u32 = 0x00D5;
-    /// Longest text read back; an app answering more is not believed (the buffer is ours to allocate).
-    const MAX_READ: usize = 1 << 22;
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let busy = || format!("{r}: the app did not answer within 2 s; nothing is known to have changed, look before going on");
+    let before = || format!("{r}: the app did not answer within 2 s; nothing was changed");
     // A disabled box takes no typing, nor does one inside a disabled window (a modal dialog of its app holds the
     // input); these messages would still change it.
     let mut w = edit;
@@ -303,59 +307,37 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
         return Err(format!("{r}: the value contains a NUL character, which a text box cannot hold; nothing was changed"));
     }
     // A text longer than the box takes would be cut, after the old text is gone: refuse before touching it.
-    let limit = send(EM_GETLIMITTEXT, 0, 0).ok_or_else(busy)?;
+    let limit = send(EM_GETLIMITTEXT, 0, 0).ok_or_else(before)?;
     let want = wide.len() - 1;
     if limit > 0 && want > limit {
         return Err(format!("{r} takes at most {limit} characters and the value has {want}; nothing was changed"));
     }
-    // Select all and replace, as typing over a selection does: undo and the length limit then behave as they do for
-    // typing. A multi-line box reports this as two changes (the removal and the insertion, seen 2026-11-25); an
-    // earlier "empty it with WM_SETTEXT first" kept that to one but lost the old text and the undo record when
-    // anything went wrong, so two it is (the user's choice, 2026-11-25).
-    let multiline = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(edit, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE)
-    } as u32
-        & ES_MULTILINE
-        != 0;
-    let read = || -> Result<Vec<u16>, String> {
-        let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(busy)?;
-        if len > MAX_READ {
-            return Err(format!("{r}: the box reports {len} characters, too many to read back; check it"));
-        }
-        let mut buf = vec![0u16; len + 1];
-        let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(busy)?;
-        buf.truncate(n.min(len));
-        Ok(buf)
+    // From here the box may change: a timeout no longer means "nothing changed" (the message can still be handled).
+    let after = || {
+        format!(
+            "{r}: the app did not answer within 2 s; the new text may already be in, or may still go in; check it with \
+             ui_tree before going on"
+        )
     };
-    // Kept to put back if the new text does not come out as given.
-    let old = read()?;
-    send(EM_SETSEL, 0, -1).ok_or_else(busy)?;
-    send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(busy)?; // 1: can be undone, as typing can
-    let now = String::from_utf16_lossy(&read()?);
+    send(EM_SETSEL, 0, -1).ok_or_else(before)?;
+    send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can
+    // A password box does not give its text to another program: there is nothing to read back.
+    if unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {
+        return Ok("value set (a password box cannot be read back)".into());
+    }
+    let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(after)?;
+    if len > MAX_READ {
+        return Err(format!("{r}: the box reports {len} characters after the change, too many to read back; check it"));
+    }
+    let mut buf = vec![0u16; len + 1];
+    let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(after)?;
+    let now = String::from_utf16_lossy(&buf[..n.min(len)]);
     if now == value {
-        return Ok("value set and read back".into());
-    }
-    // Not what was asked: put the old text back with WM_SETTEXT, which the length limit does not cut (the app may
-    // have put in a longer text itself), tell the app as a typed change would (a multi-line box does not report
-    // WM_SETTEXT), then say what happened.
-    let back: Vec<u16> = old.iter().copied().chain(std::iter::once(0)).collect();
-    let mut restored = send(WM_SETTEXT, 0, back.as_ptr() as isize).is_some() && read().is_ok_and(|t| t == old);
-    if restored && multiline {
-        use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent};
-        const WM_COMMAND: u32 = 0x0111;
-        const EN_CHANGE: usize = 0x0300;
-        if let Ok(parent) = unsafe { GetParent(edit) } {
-            let id = unsafe { GetDlgCtrlID(edit) } as usize & 0xFFFF;
-            let mut out = 0usize;
-            let w = WPARAM((EN_CHANGE << 16) | id);
-            restored = unsafe { SendMessageTimeoutW(parent, WM_COMMAND, w, LPARAM(edit.0 as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) }.0 != 0;
-        }
-    }
-    Err(if restored {
-        format!("{r}: the box would hold {now:?}, not the value given (it may limit what it takes); its old text was put back")
+        Ok("value set and read back".into())
     } else {
-        format!("{r}: the box holds {now:?}, not the value given, and its old text could not be put back; look before going on")
-    })
+        // Not what was asked (the box or its app changed it, e.g. to capitals): say what it holds; nothing is undone.
+        Err(format!("{r}: the box now holds {now:?}, not the value given; it was not changed back"))
+    }
 }
 
 /// Tell the viewers where the control is and what it is called ("Save" clicked, "Search" set to ...).
