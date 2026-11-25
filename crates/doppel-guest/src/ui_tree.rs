@@ -76,23 +76,30 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
     unsafe {
         let walker = uia.RawViewWalker().ok()?;
         let mut cur = el.clone();
+        let mut first = None;
         for _ in 0..64 {
-            // Only a window that is part of a shown top-level window. Edge can leave a page's element pointing at a
+            // A window that is part of a shown top-level window first. Edge can leave a page's element pointing at a
             // render window it has parked in a hidden, disabled top-level window (after offering to translate the
             // page, 2026-11-25): taking that one made a ref click "blocked by a modal" with nothing modal open.
+            // When no such window is found, the first one (so a really disabled window still blocks the click).
             if let Ok(h) = cur.CurrentNativeWindowHandle()
                 && !h.is_invalid()
-                && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+            {
+                let root = windows::Win32::UI::WindowsAndMessaging::GetAncestor(
                     HWND(h.0),
                     windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
-                ))
-                .as_bool()
-            {
-                return Some(HWND(h.0));
+                );
+                if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(root).as_bool() {
+                    return Some(HWND(h.0));
+                }
+                first.get_or_insert(HWND(h.0));
             }
-            cur = walker.GetParentElement(&cur).ok()?;
+            match walker.GetParentElement(&cur) {
+                Ok(p) => cur = p,
+                Err(_) => break,
+            }
         }
-        None
+        first
     }
 }
 
@@ -224,21 +231,27 @@ struct Walk {
     left_out: usize,
     /// Tree mode: every printed line, for a later `since` tree.
     entries: Vec<Entry>,
+    /// Tree mode: who the lines above the current one are (their role, name and id), for each line's identity.
+    lineage: Vec<String>,
     snap: u32,
 }
 
-/// One printed line of a tree: who it is (role, name, id), its text without the ref, its ref's index, the control.
+/// One printed line of a tree: who it is (its printed ancestors' role/name/id, then its own), its text without the
+/// ref, the ref the agent was shown for it (snapshot, index), the control.
 struct Entry {
-    who: (String, String, String),
+    who: String,
     text: String,
+    snap: u32,
     idx: usize,
     el: IUIAutomationElement,
 }
 
-/// The last tree of a window with given options: its snapshot and lines.
+/// The last tree of a window with given options, as the agent knows it: each line with the ref it was shown (a
+/// `since` reply mixes refs of the earlier tree, for unchanged lines, with its own, for new and changed ones).
 struct Base {
-    snap: u32,
     entries: Vec<Entry>,
+    /// Stopped at the node limit: lines past it were not seen, so they cannot be called gone.
+    truncated: bool,
 }
 
 /// (window handle, depth, offscreen) -> its last tree. Lives in this helper process, so it goes with the session.
@@ -248,80 +261,108 @@ thread_local! {
     static BASES: std::cell::RefCell<Vec<(BaseKey, Base)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The lines of `now` that appeared (+), went (-) or changed (~) since the base tree for `key`, matched by role,
-/// name and id and, among equal ones, by order; lines left unmatched are paired when UI Automation says they are the
-/// same element. Renews the base snapshot so unchanged controls keep their refs and
-/// gone ones' refs are refused. None when there is no base, or its refs are no longer kept (then the caller shows
-/// the whole tree).
-fn diff_since(key: BaseKey, snap: u32, now: &[Entry]) -> Option<String> {
+/// Keep the snapshots the base tree for `key` refers to from being pushed out by the snapshot about to start.
+fn hold_base(key: BaseKey) {
     BASES.with_borrow(|bases| {
-        let (_, base) = bases.iter().find(|(k, _)| *k == key)?;
-        if !crate::refs::kept(base.snap) {
-            return None;
-        }
-        // Each line's identity: who it is plus how many equal ones came before it.
-        let ident = |list: &[Entry]| -> Vec<((String, String, String), usize)> {
-            let mut seen: Vec<((String, String, String), usize)> = Vec::new();
-            list.iter()
-                .map(|e| {
-                    let n = seen.iter().filter(|(w, _)| *w == e.who).count();
-                    seen.push((e.who.clone(), n));
-                    (e.who.clone(), n)
-                })
-                .collect()
-        };
-        let (old_ids, new_ids) = (ident(&base.entries), ident(now));
-        // Old line each new line matches: by identity first; for the rest, the same control by UI Automation's own
-        // comparison (a control whose name changed, as a WinForms tool strip's does, is one changed line, not one
-        // gone and one come).
-        let mut pair: Vec<Option<usize>> = new_ids.iter().map(|id| old_ids.iter().position(|o| o == id)).collect();
-        let uia = UIA.with(|u| u.clone());
-        for i in 0..now.len() {
-            if pair[i].is_some() {
-                continue;
+        if let Some((_, base)) = bases.iter().find(|(k, _)| *k == key) {
+            let mut snaps: Vec<u32> = base.entries.iter().map(|e| e.snap).collect();
+            snaps.sort_unstable();
+            snaps.dedup();
+            for s in snaps {
+                crate::refs::renew(s, Vec::new());
             }
-            let taken: Vec<usize> = pair.iter().flatten().copied().collect();
-            pair[i] = (0..base.entries.len()).find(|&j| {
-                !taken.contains(&j)
-                    && !new_ids.contains(&old_ids[j])
-                    && uia.as_ref().is_some_and(|u| unsafe { u.CompareElements(&base.entries[j].el, &now[i].el) }.is_ok_and(|b| b.as_bool()))
-            });
         }
-        let mut out = String::new();
-        let mut updates = Vec::new();
-        let mut changed = 0;
-        for (i, e) in now.iter().enumerate() {
-            match pair[i] {
-                None => {
-                    let _ = writeln!(out, "+ @{snap}.{} {}", e.idx, e.text);
-                    changed += 1;
+    });
+}
+
+/// Remember `entries` as the base tree for `key`, and drop bases whose refs are all gone.
+fn store_base(key: BaseKey, entries: Vec<Entry>, truncated: bool) {
+    BASES.with_borrow_mut(|b| {
+        b.retain(|(k, base)| *k != key && base.entries.iter().any(|e| crate::refs::kept(e.snap)));
+        b.push((key, Base { entries, truncated }));
+    });
+}
+
+/// The lines of `now` (snapshot `snap`) that appeared (+), went (-) or changed (~) since the base tree for `key`,
+/// matched by who they are (their printed ancestors and their own role, name and id) and, among equal ones, by order;
+/// lines left unmatched are paired when UI Automation says they are the same element. Renews the refs the agent was
+/// shown: unchanged and changed controls keep theirs (now pointing at the control as found), gone ones are refused.
+/// Returns the text and the new base (the refs the agent now knows). None when there is no base, a ref it needs is no
+/// longer kept, or either tree stopped at the node limit (then the caller shows the whole tree).
+fn diff_since(key: BaseKey, snap: u32, now: Vec<Entry>, now_truncated: bool) -> Result<(String, Vec<Entry>), Vec<Entry>> {
+    let base = BASES.with_borrow_mut(|b| b.iter().position(|(k, _)| *k == key).map(|i| b.remove(i).1));
+    let Some(base) = base else { return Err(now) };
+    if now_truncated || base.truncated || base.entries.iter().any(|e| !crate::refs::kept(e.snap)) {
+        return Err(now);
+    }
+    // Each line's identity: who it is plus how many equal ones came before it.
+    let ident = |list: &[Entry]| -> Vec<(String, usize)> {
+        let mut seen: Vec<String> = Vec::new();
+        list.iter()
+            .map(|e| {
+                let n = seen.iter().filter(|w| **w == e.who).count();
+                seen.push(e.who.clone());
+                (e.who.clone(), n)
+            })
+            .collect()
+    };
+    let (old_ids, new_ids) = (ident(&base.entries), ident(&now));
+    // Old line each new line matches: by identity first; for the rest, the same control by UI Automation's own
+    // comparison (a control whose name changed, as a WinForms tool strip's does, is one changed line).
+    let mut pair: Vec<Option<usize>> = new_ids.iter().map(|id| old_ids.iter().position(|o| o == id)).collect();
+    let uia = UIA.with(|u| u.clone());
+    for i in 0..now.len() {
+        if pair[i].is_some() {
+            continue;
+        }
+        let taken: Vec<usize> = pair.iter().flatten().copied().collect();
+        pair[i] = (0..base.entries.len()).find(|&j| {
+            !taken.contains(&j)
+                && !new_ids.contains(&old_ids[j])
+                && uia.as_ref().is_some_and(|u| unsafe { u.CompareElements(&base.entries[j].el, &now[i].el) }.is_ok_and(|b| b.as_bool()))
+        });
+    }
+    let mut out = String::new();
+    let mut updates: Vec<(u32, usize, Option<IUIAutomationElement>)> = Vec::new();
+    let mut merged = Vec::new();
+    for (i, e) in now.into_iter().enumerate() {
+        match pair[i] {
+            None => {
+                let _ = writeln!(out, "+ @{snap}.{} {}", e.idx, e.text);
+                merged.push(e);
+            }
+            Some(j) => {
+                let old = &base.entries[j];
+                // The ref the agent holds keeps working, pointing at the control as found now.
+                updates.push((old.snap, old.idx, Some(e.el.clone())));
+                if old.text != e.text {
+                    let _ = writeln!(out, "~ @{snap}.{} {}", e.idx, e.text);
+                    merged.push(e); // the agent was just shown this line's new ref
+                } else {
+                    merged.push(Entry { snap: old.snap, idx: old.idx, ..e });
                 }
-                Some(j) => {
-                    let old = &base.entries[j];
-                    updates.push((old.idx, Some(e.el.clone())));
-                    if old.text != e.text {
-                        let _ = writeln!(out, "~ @{snap}.{} {}", e.idx, e.text);
-                        changed += 1;
-                    }
-                }
             }
         }
-        for (j, e) in base.entries.iter().enumerate() {
-            if !pair.contains(&Some(j)) {
-                let _ = writeln!(out, "- @{}.{} {}", base.snap, e.idx, e.text);
-                updates.push((e.idx, None));
-                changed += 1;
-            }
+    }
+    for (j, e) in base.entries.iter().enumerate() {
+        if !pair.contains(&Some(j)) {
+            let _ = writeln!(out, "- @{}.{} {}", e.snap, e.idx, e.text);
+            updates.push((e.snap, e.idx, None));
         }
-        if !crate::refs::renew(base.snap, updates) {
-            return None;
-        }
-        Some(if changed == 0 {
-            format!("no change since @{}\n", base.snap)
-        } else {
-            format!("(since @{0}; unchanged left out, @{0} refs still work)\n{out}", base.snap)
-        })
-    })
+    }
+    let mut snaps: Vec<u32> = updates.iter().map(|u| u.0).collect();
+    snaps.sort_unstable();
+    snaps.dedup();
+    for s in snaps {
+        let mine = updates.iter().filter(|u| u.0 == s).map(|u| (u.1, u.2.clone())).collect();
+        crate::refs::renew(s, mine);
+    }
+    let text = if out.is_empty() {
+        "no change since the last tree of this window\n".to_string()
+    } else {
+        format!("(since the last tree; unchanged left out, their refs still work)\n{out}")
+    };
+    Ok((text, merged))
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
@@ -358,6 +399,9 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let mut tries = 0;
+        if since && find.is_none() {
+            hold_base((hwnd.0 as usize, depth, offscreen)); // before a new snapshot pushes the oldest one out
+        }
         let snap = crate::refs::begin();
         loop {
             crate::refs::clear(snap);
@@ -376,6 +420,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 offscreen,
                 left_out: 0,
                 entries: Vec::new(),
+                lineage: Vec::new(),
                 snap,
             };
             // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
@@ -398,15 +443,23 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 let mut text = w.out;
                 if w.find.is_none() {
                     let key = (hwnd.0 as usize, depth, offscreen);
+                    let entries = std::mem::take(&mut w.entries);
                     if since {
-                        text = diff_since(key, snap, &w.entries).unwrap_or_else(|| {
-                            format!("(no earlier tree of this window with these options to compare: whole tree)\n{text}")
-                        });
+                        match diff_since(key, snap, entries, w.truncated) {
+                            Ok((diff, merged)) => {
+                                text = diff;
+                                store_base(key, merged, false);
+                            }
+                            Err(entries) => {
+                                text = format!(
+                                    "(no earlier whole tree of this window with these options to compare: whole tree)\n{text}"
+                                );
+                                store_base(key, entries, w.truncated);
+                            }
+                        }
+                    } else {
+                        store_base(key, entries, w.truncated);
                     }
-                    BASES.with_borrow_mut(|b| {
-                        b.retain(|(k, _)| *k != key);
-                        b.push((key, Base { snap, entries: w.entries }));
-                    });
                 }
                 return Ok(Tree { text, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: w.left_out });
             }
@@ -459,32 +512,41 @@ impl Walk {
         if hide {
             self.left_out += 1;
         }
-        let fold = real > 0 && (n.is_empty_container() || hide);
-        if !fold {
+        let fold = real > 0 && n.is_empty_container();
+        let me = format!("{} {:?} {}", n.role, n.name, n.id);
+        if !fold && !hide {
             let r = crate::refs::add(self.snap, el);
             let text = n.line();
             let _ = writeln!(self.out, "{}{r} {text}", "  ".repeat(depth as usize));
             if let Some((_, idx)) = crate::refs::parse(&r) {
-                self.entries.push(Entry { who: (n.role.to_string(), n.name.clone(), n.id.clone()), text, idx, el: el.clone() });
+                let who = format!("{} > {me}", self.lineage.join(" > "));
+                self.entries.push(Entry { who, text, snap: self.snap, idx, el: el.clone() });
             }
         }
         if real >= HARD_DEPTH {
             return;
         }
+        // A left-out offscreen control still counts as a level, as it would with offscreen: true.
         let child_depth = if fold { depth } else { depth + 1 };
         if child_depth > self.max_depth {
-            if unsafe { self.walker.GetFirstChildElement(el) }.is_ok() {
+            if !hide && unsafe { self.walker.GetFirstChildElement(el) }.is_ok() {
                 let _ = writeln!(self.out, "{}...", "  ".repeat(child_depth as usize));
             }
             return;
         }
         let kids = unsafe { self.children(el) };
         unsafe { self.note_blind_menu(el, &kids) };
+        if !fold {
+            self.lineage.push(me);
+        }
         for c in kids {
             unsafe { self.visit(&c, child_depth, real + 1) };
             if self.truncated {
-                return;
+                break;
             }
+        }
+        if !fold {
+            self.lineage.pop();
         }
     }
 

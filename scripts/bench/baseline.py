@@ -272,9 +272,20 @@ def run(b):
     if van:
         xr, _ = b.c.call("click", ref=van)
         stale = bool(xr.get("isError")) and "stale" in xr["content"][0]["text"]
-    good = bool(small and changed and ok_new and ok_old and stale)
-    b.done(good, good, "full=%d since=%d changed=%s new=%s old=%s stale=%s diff=%r" % (
-        len(full), len(diff), changed, bool(ok_new), bool(ok_old), stale, diff[:120]))
+    # A second since in a row compares with what the agent was shown: the box changed again, the first tree's ref of
+    # an unchanged control still works.
+    time.sleep(0.5)
+    _, diff2, _ = b.agent("ui_tree", window="dd-bench", since=True)
+    lines2 = [l for l in diff2.splitlines() if l[:2] in ("+ ", "- ", "~ ")]
+    chain = (bool(re.search(r'(?m)^~.*id="lineText".*since two', diff2)) and len(lines2) <= 3
+             and not any(re.search(r'"Go"|"Vanish"', l) for l in lines2))
+    c1 = state(st).get("clicks", 0)
+    if go_old:
+        gr, _ = b.c.call("click", ref=go_old)
+        chain = chain and not gr.get("isError") and wait(lambda: state(st).get("clicks", 0) == c1 + 1, 3)
+    good = bool(small and changed and ok_new and ok_old and stale and chain)
+    b.done(good, good, "full=%d since=%d changed=%s new=%s old=%s stale=%s chain=%s diff=%r diff2=%r" % (
+        len(full), len(diff), changed, bool(ok_new), bool(ok_old), stale, bool(chain), diff[:120], diff2[:120]))
 
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")
@@ -563,14 +574,16 @@ def run(b):
         b.agent("click", ref=qbox)
     b.agent("type_text", text="rust")
     b.agent("key", keys="enter")  # the form goes to page two, which is French: Edge offers a translation
-    wait(lambda: any(w["title"].startswith("dd-bench page two") for w in b.windows()), 10)
+    two = wait(lambda: any(w["title"].startswith("dd-bench page two") for w in b.windows()), 10)
     time.sleep(1)
     b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
     _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
     home = ref_of(tree, r'Hyperlink "Back home"')
     _, txt, _ = b.agent("click", ref=home) if home else (None, "no ref", None)
-    back = wait(lambda: page_state(b) is not None, 8)
-    b.done(bool(back), "disabled" not in txt, "followed=%s reply=%r" % (bool(back), txt[:120]))
+    # Only a click from page two counts: staying on page one (form not sent) or finding no link is a failure.
+    back = bool(two and home) and wait(lambda: page_state(b) is not None, 8)
+    b.done(bool(back), "disabled" not in txt,
+           "page two=%s home ref=%s followed=%s reply=%r" % (bool(two), home, bool(back), txt[:120]))
     b.agent("key", keys="ctrl+w")
 
     # ---------------- VS Code (Electron) Save As ----------------

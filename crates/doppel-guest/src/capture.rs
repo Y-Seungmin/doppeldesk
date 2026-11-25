@@ -212,7 +212,14 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool, crop:
             }
             (cw as u32, ch as u32, out)
         }
-        _ => (w, h, buf),
+        // The screen changed size between checking the region and capturing it: no picture rather than the wrong one.
+        Some([x, y, cw, ch]) => {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                format!("nothing captured: the screen is now {w}x{h}, the region {x},{y},{cw},{ch} no longer fits; ask again"),
+            ));
+        }
+        None => (w, h, buf),
     };
     let t_capture_ms = t0.elapsed().as_millis();
     let (ow, oh) = if scale < 1.0 { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) } else { (w, h) };
