@@ -167,10 +167,12 @@ impl Doppel {
         // The inbox holds 4096 bytes; 500 chars stay under it even when every char is escaped.
         let chars: Vec<char> = a.text.chars().collect();
         self.pinned(async {
+            // The effect after the last piece is the effect of the whole call (earlier pieces' lines would read as
+            // separate results).
             let mut seen = String::new();
             for chunk in chars.chunks(500) {
                 let (r, _) = self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
-                seen += &changes(&r);
+                seen = changes(&r);
             }
             Ok(format!("typed {} chars{seen}", chars.len()))
         })

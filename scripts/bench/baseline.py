@@ -225,7 +225,7 @@ def run(b):
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
     lt = rect_of(tree, r'Edit')
     _, t3, _ = b.agent("click", x=lt[0] + lt[2] // 2, y=lt[1] + lt[3] // 2) if lt else (None, "", None)
-    focus = "changed:" in t3 and "focus" in t3
+    focus = "changed:" in t3 and 'focus moved to Edit id="lineText"' in t3
     b.done(focus, focus, "reply=%r" % t3[-120:])
 
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")

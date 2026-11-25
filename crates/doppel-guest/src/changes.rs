@@ -12,11 +12,19 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
 pub struct Snap {
     pub wins: Vec<(usize, String)>,
     pub front: Option<usize>,
+    /// Those of `wins` that are disabled (a modal dialog of theirs holds the input, or the app turned them off).
+    pub disabled: Vec<usize>,
 }
 
 pub fn snap() -> Snap {
-    let wins = crate::windows_list::visible(true).into_iter().map(|h| (h.0 as usize, title(h))).collect();
-    Snap { wins, front: crate::windows_list::foreground().map(|h| h.0 as usize) }
+    let hs = crate::windows_list::visible(true);
+    let disabled = hs
+        .iter()
+        .filter(|h| unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(**h).as_bool() })
+        .map(|h| h.0 as usize)
+        .collect();
+    let wins = hs.into_iter().map(|h| (h.0 as usize, title(h))).collect();
+    Snap { wins, front: crate::windows_list::foreground().map(|h| h.0 as usize), disabled }
 }
 
 fn title(h: HWND) -> String {
@@ -46,6 +54,9 @@ pub fn diff(a: &Snap, b: &Snap) -> Vec<String> {
             None => out.push(format!("opened {t:?}")),
             Some((_, old)) if old != t => out.push(format!("{old:?} is now {t:?}")),
             _ => {}
+        }
+        if a.wins.iter().any(|(ah, _)| ah == h) && a.disabled.contains(h) != b.disabled.contains(h) {
+            out.push(format!("{t:?} is now {}", if b.disabled.contains(h) { "disabled" } else { "enabled" }));
         }
     }
     for (h, t) in &a.wins {
@@ -98,7 +109,7 @@ mod tests {
     use super::*;
 
     fn s(wins: &[(usize, &str)], front: Option<usize>) -> Snap {
-        Snap { wins: wins.iter().map(|(h, t)| (*h, t.to_string())).collect(), front }
+        Snap { wins: wins.iter().map(|(h, t)| (*h, t.to_string())).collect(), front, disabled: Vec::new() }
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn main() {
                         let error = Some("expired before it could run (the agent desktop was busy); nothing was done".to_string());
                         Some(Response { seq: req.seq, ok: false, error, ..Default::default() })
                     } else {
-                        Some(handle(&dir, req.seq, req.action, hidden))
+                        Some(handle(&dir, req.seq, req.action, hidden, req.expires_ms))
                     }
                 }
                 Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
@@ -120,7 +120,7 @@ fn main() {
                 let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
                     Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
                 } else if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
-                    handle(&dir, 0, a, hidden).error
+                    handle(&dir, 0, a, hidden, 0).error
                 } else {
                     Some("only clicks, drags, typing, keys and scrolling can come from the viewer".to_string())
                 };
@@ -137,7 +137,7 @@ fn main() {
     }
 }
 
-fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
+fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
     // For the agent's input: what it changed (windows opened, closed, renamed, the front one), so it need not look
     // again. A click, key or launch may take a moment to show its window; look a little longer for those.
@@ -153,6 +153,13 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     .filter(|_| seq != 0); // not for input from the person at the viewer
     let before = wait.map(|_| changes::snap());
     let effect_before = (seq != 0 && effects::applies(&action)).then(|| effects::before(&action, hidden));
+    // The look before can be slow (a window that is slow to draw, a slow UI Automation provider): if the host has
+    // stopped waiting meanwhile, acting now would surprise; do nothing, as for a request that expired in the inbox.
+    if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
+        res.ok = false;
+        res.error = Some("expired before it could run (the agent desktop was busy); nothing was done".into());
+        return res;
+    }
     match &action {
         Action::Click { x, y, button, double } => {
             let kind = match (button, double) {

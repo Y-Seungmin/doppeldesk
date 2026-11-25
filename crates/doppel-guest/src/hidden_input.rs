@@ -185,6 +185,11 @@ fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// Where keys go (for the effect check too): see focus_target.
+pub fn typing_target() -> Option<HWND> {
+    focus_target().ok()
+}
+
 /// Where keys go: the focus of the front window's thread, else the last clicked control, else the front window.
 fn focus_target() -> Result<HWND, String> {
     let top = crate::windows_list::foreground().ok_or("no window on the agent desktop to type into")?;

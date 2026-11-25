@@ -33,7 +33,7 @@ struct State {
     toggle: Option<i32>,
     selected: Option<bool>,
     expanded: Option<i32>,
-    enabled: bool,
+    enabled: Option<bool>,
 }
 
 pub struct Before {
@@ -57,7 +57,7 @@ pub fn before(action: &Action, hidden: bool) -> Before {
     let target = match action {
         Action::Click { x, y, .. } => crate::ui_tree::uia().and_then(|u| unsafe { u.ElementFromPoint(POINT { x: *x, y: *y }) }.ok()),
         Action::ClickRef { target, .. } => crate::refs::element(target).ok(),
-        _ => focused_control(),
+        _ => focused_control(hidden),
     }
     .and_then(|el| state(&el).map(|s| (el, s)));
     let pixels = match action {
@@ -70,6 +70,7 @@ pub fn before(action: &Action, hidden: bool) -> Before {
 /// Look after the action, for up to WAIT, and say what was seen: one line per grade, then a Next hint when nothing was.
 pub fn after(b: &Before) -> Vec<String> {
     let t0 = Instant::now();
+    let mut last_tick = 0u128;
     loop {
         let windows = changes::diff(&b.snap, &changes::snap());
         let f = focus();
@@ -82,8 +83,17 @@ pub fn after(b: &Before) -> Vec<String> {
         } else {
             None
         };
-        let own = b.target.as_ref().and_then(|(el, s)| state(el).filter(|n| n != s).map(|n| describe(el, s, &n)));
-        if own.is_some() || !windows.is_empty() || moved.is_some() || menus.is_some() || t0.elapsed() >= WAIT {
+        let own = b.target.as_ref().and_then(|(el, s)| state(el).and_then(|n| describe(el, s, &n)));
+        // Pixels near a coordinate click, now and then during the wait (a short flash would be gone by the end).
+        let tick = t0.elapsed().as_millis() / 100;
+        let pixels = match &b.pixels {
+            Some((x, y, px)) if own.is_none() && (tick != last_tick || t0.elapsed() >= WAIT) => {
+                last_tick = tick;
+                around(*x, *y, b.hidden).is_some_and(|now| differs(px, &now)).then_some((*x, *y))
+            }
+            _ => None,
+        };
+        if own.is_some() || !windows.is_empty() || moved.is_some() || menus.is_some() || pixels.is_some() || t0.elapsed() >= WAIT {
             let mut out = Vec::new();
             if let Some(c) = own {
                 out.push(format!("confirmed: {c}"));
@@ -93,8 +103,7 @@ pub fn after(b: &Before) -> Vec<String> {
                 out.push(format!("changed: {}", seen.join("; ")));
             }
             if out.is_empty()
-                && let Some((x, y, px)) = &b.pixels
-                && around(*x, *y, b.hidden).is_some_and(|now| differs(px, &now))
+                && let Some((x, y)) = pixels
             {
                 out.push(format!("changed (pixels only): the picture around {x},{y} changed; nothing else showed it"));
             }
@@ -120,9 +129,10 @@ fn focus() -> usize {
     if tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() { gti.hwndFocus.0 as usize } else { 0 }
 }
 
-/// The control keys and typing go to: the focused window, or in a browser-like window its focused element inside.
-fn focused_control() -> Option<IUIAutomationElement> {
-    let f = focus();
+/// The control keys and typing go to (on the hidden desktop the same one the keys are sent to: the focus, else the
+/// last clicked control), or in a browser-like window its focused element inside.
+fn focused_control(hidden: bool) -> Option<IUIAutomationElement> {
+    let f = if hidden { crate::hidden_input::typing_target().map_or(0, |h| h.0 as usize) } else { focus() };
     if f == 0 {
         return None;
     }
@@ -155,36 +165,41 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
                 .ok()
                 .and_then(|p| p.CurrentExpandCollapseState().ok())
                 .map(|s| s.0),
-            enabled: el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()),
+            enabled: el.CurrentIsEnabled().ok().map(|b| b.as_bool()),
         })
     }
 }
 
-/// What changed in a control's own state, most telling first.
-fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> String {
+/// Two readings of the same property differ: both read, and not equal. A property that could not be read once is
+/// unknown, not changed (a failed read must not turn into "is now off").
+fn moved<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x != y)
+}
+
+/// What changed in a control's own state, most telling first; None when nothing known changed.
+fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> Option<String> {
     let who = crate::ui_tree::short_label(el);
-    if a.toggle != b.toggle {
+    Some(if moved(&a.toggle, &b.toggle) {
         let s = match b.toggle {
             Some(1) => "on",
             Some(2) => "mixed",
             _ => "off",
         };
-        return format!("{who} is now {s} (read back)");
-    }
-    if a.selected != b.selected {
-        return format!("{who} is now {} (read back)", if b.selected == Some(true) { "selected" } else { "not selected" });
-    }
-    if a.expanded != b.expanded {
-        return format!("{who} is now {} (read back)", if b.expanded == Some(0) { "collapsed" } else { "expanded" });
-    }
-    if a.value != b.value {
+        format!("{who} is now {s} (read back)")
+    } else if moved(&a.selected, &b.selected) {
+        format!("{who} is now {} (read back)", if b.selected == Some(true) { "selected" } else { "not selected" })
+    } else if moved(&a.expanded, &b.expanded) {
+        format!("{who} is now {} (read back)", if b.expanded == Some(0) { "collapsed" } else { "expanded" })
+    } else if moved(&a.value, &b.value) {
         let v: String = b.value.clone().unwrap_or_default().chars().take(QUOTE).collect();
-        return format!("{who} now reads {v:?} (read back)");
-    }
-    if a.enabled != b.enabled {
-        return format!("{who} is now {} (read back)", if b.enabled { "enabled" } else { "disabled" });
-    }
-    format!("{who} is now named {:?} (read back)", b.name)
+        format!("{who} now reads {v:?} (read back)")
+    } else if moved(&a.enabled, &b.enabled) {
+        format!("{who} is now {} (read back)", if b.enabled == Some(true) { "enabled" } else { "disabled" })
+    } else if !a.name.is_empty() && !b.name.is_empty() && a.name != b.name {
+        format!("{who} is now named {:?} (read back)", b.name)
+    } else {
+        return None;
+    })
 }
 
 fn label_of_window(h: usize) -> String {
@@ -198,7 +213,7 @@ fn label_of_window(h: usize) -> String {
 fn around(x: i32, y: i32, hidden: bool) -> Option<Vec<u8>> {
     let (w, h, px) = crate::capture::grab_screen(hidden).ok()?;
     let (w, h) = (w as i32, h as i32);
-    let (x0, y0, x1, y1) = ((x - BOX).max(0), (y - BOX).max(0), (x + BOX).min(w), (y + BOX).min(h));
+    let (x0, y0, x1, y1) = (x.saturating_sub(BOX).max(0), y.saturating_sub(BOX).max(0), x.saturating_add(BOX).min(w), y.saturating_add(BOX).min(h));
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
@@ -216,7 +231,15 @@ fn differs(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::differs;
+    use super::{differs, moved};
+
+    #[test]
+    fn an_unread_property_is_not_a_change() {
+        assert!(!moved(&Some(1), &None));
+        assert!(!moved::<i32>(&None, &Some(0)));
+        assert!(moved(&Some(1), &Some(0)));
+        assert!(!moved(&Some(1), &Some(1)));
+    }
 
     #[test]
     fn a_caret_is_not_a_change() {
