@@ -105,6 +105,10 @@ pub struct Control {
     /// The person hands the desktop back: ends this viewer's control and answers the agent's request for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release: bool,
+    /// With `hold`: 0 asks for control (such a batch carries no input); otherwise the token the guest gave this
+    /// viewer's control (`ControlAck::token`). A batch with the token of a control that has ended is not run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub token: u64,
 }
 
 /// The longest reason `hand_off` shows the person, in characters.
@@ -158,6 +162,16 @@ pub struct ControlAck {
     /// The first input of the batch that failed, if any (the ones after it were not run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The viewer whose batch this answers (`Control::viewer`): batch numbers are each viewer's own. A guest from
+    /// before control belonged to a viewer leaves it out (0); such a guest does not stop the agent either.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub viewer: u64,
+    /// The viewer in control after this batch (0: nobody), and the token of that control. A viewer is in control
+    /// only while this names it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub holder: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub token: u64,
 }
 
 /// Bytes for `ctl.json` (always [`INBOX_LEN`] long); an error if the batch does not fit.
@@ -337,6 +351,10 @@ pub enum Action {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancel: bool,
+        /// session_stop is about to stop the session: when it is the agent's turn, no viewer is given control from
+        /// now on (`closing` in the reply). In one request with the answer, so nobody takes control in between.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop: bool,
     },
     /// `append`: add to the text already there (the host sends long text in pieces).
     ClipboardSet {
@@ -626,8 +644,9 @@ mod tests {
     #[test]
     fn control_ack_carries_the_first_error_and_reads_old_acks() {
         let old: ControlAck = serde_json::from_str(r#"{"seq":7}"#).unwrap();
-        assert_eq!(old, ControlAck { seq: 7, error: None });
-        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()) };
+        assert_eq!(old, ControlAck { seq: 7, ..Default::default() });
+        assert_eq!((old.viewer, old.holder, old.token), (0, 0, 0), "an older guest names no viewer and no holder");
+        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()), viewer: 3, holder: 3, token: 99 };
         assert_eq!(serde_json::from_str::<ControlAck>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
     }
 

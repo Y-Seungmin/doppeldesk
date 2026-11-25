@@ -126,6 +126,18 @@ try:
     time.sleep(0.5)
     with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
     time.sleep(1.5)
+    # What the person typed is theirs (it may be a password): no file of the mailbox keeps it, neither the notes
+    # for the viewers' status lines nor the input file once the guest has read it.
+    kept = []
+    for name in os.listdir(mb):
+        if name.endswith(".json"):
+            try:
+                raw = open(os.path.join(mb, name), "rb").read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if "watch \ud55c\uae00" in raw or "watch \\ud55c\\uae00" in raw or '"ctrl+s"' in raw:
+                kept.append(name)
+    check("what the person typed is in no file of the mailbox", not kept, str(kept))
     with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""

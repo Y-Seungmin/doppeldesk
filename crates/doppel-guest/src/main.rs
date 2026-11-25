@@ -75,7 +75,8 @@ const EXPIRED: &str = "expired before it could run (the agent desktop was busy);
 /// One request of the agent's: hand_off is answered whatever the turn, the rest only when it is the agent's.
 fn agent(dir: &Path, req: Request, hidden: bool, turns: &mut hold::Turns, before: &mut Option<changes::Snap>) -> Response {
     let now = doppel_proto::now_ms();
-    if let Action::HandOff { reason, cancel } = &req.action {
+    if let Action::HandOff { reason, cancel, stop } = &req.action {
+        let closing = *stop && turns.close();
         if *cancel {
             let change = turns.cancel(now);
             turn_changed(turns, before, change);
@@ -92,6 +93,9 @@ fn agent(dir: &Path, req: Request, hidden: bool, turns: &mut hold::Turns, before
             None => "agent",
         };
         res.data.insert("state".into(), state.into());
+        if closing {
+            res.data.insert("closing".into(), true.into());
+        }
         if let Some(h) = info {
             res.data.insert("since_s".into(), (now.saturating_sub(h.since_ms) / 1000).into());
             if let Some(r) = h.reason {
@@ -143,7 +147,8 @@ fn main() {
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
     let ctl = dir.join(CTL_NAME);
-    let mut ctl_done = 0u64;
+    // The last batch run of each viewer (its id, its batch number): the numbers are each viewer's own.
+    let mut ctl_done: Vec<(u64, u64)> = Vec::new();
     {
         let dir = dir.clone();
         std::thread::spawn(move || live::run(dir, hidden));
@@ -202,7 +207,10 @@ fn main() {
             }
         }
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
-        if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, ctl_done)) {
+        if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, 0)).filter(|c| new_batch(&ctl_done, c.viewer, c.seq)) {
+            // What the person typed is in that file as plain text: it is blanked as soon as it was read (the viewer
+            // writes its next batch only after the answer to this one).
+            wipe(&ctl);
             let now = doppel_proto::now_ms();
             let total = c.actions.len();
             // Nothing of a batch is applied when it is for another session, when its viewer has given up on it (a
@@ -212,8 +220,11 @@ fn main() {
                 Some("that input was meant for an earlier session; nothing was run".to_string())
             } else if c.expires_ms != 0 && now > c.expires_ms {
                 Some("the viewer had already given up on it (the agent desktop was busy); nothing was run".to_string())
+            } else if c.hold && c.token == 0 && !c.actions.is_empty() {
+                // Asking for control and input in one batch: the person cannot have seen the desktop as theirs yet.
+                Some("control is asked for with no input in the same batch; nothing was run".to_string())
             } else if c.hold {
-                match turns.hold(c.viewer, now) {
+                match turns.hold(c.viewer, c.token, now) {
                     Ok(started) => {
                         if started {
                             before.get_or_insert_with(changes::snap);
@@ -248,11 +259,37 @@ fn main() {
                 turn_changed(&mut turns, &mut before, change);
             }
             publish(&dir, session, &turns);
-            ctl_done = c.seq;
-            let ack = ControlAck { seq: c.seq, error };
+            ran_batch(&mut ctl_done, c.viewer, c.seq);
+            let (holder, token) = turns.holder();
+            let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether a viewer's batch is one the guest has not run yet.
+fn new_batch(done: &[(u64, u64)], viewer: u64, seq: u64) -> bool {
+    done.iter().find(|d| d.0 == viewer).is_none_or(|d| seq > d.1)
+}
+
+/// How many viewers' batch numbers are remembered (the least recent is forgotten first).
+const CTL_VIEWERS: usize = 32;
+
+fn ran_batch(done: &mut Vec<(u64, u64)>, viewer: u64, seq: u64) {
+    done.retain(|d| d.0 != viewer);
+    done.push((viewer, seq));
+    if done.len() > CTL_VIEWERS {
+        done.remove(0);
+    }
+}
+
+/// Blank `ctl.json` in place (it is never replaced: see doppel-proto). Best effort: a batch left there is not run
+/// twice anyway (`new_batch`).
+fn wipe(path: &Path) {
+    use std::io::Write;
+    if let Ok(mut f) = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path) {
+        let _ = f.write_all(&[b' '; doppel_proto::INBOX_LEN]);
     }
 }
 
@@ -279,7 +316,10 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         res.error = Some(EXPIRED.into());
         return res;
     }
+    // What the agent does is shown to whoever watches. What the person does at a viewer (seq 0) is not noted at all:
+    // the note goes into live.json and the viewers' status lines, and it may be a password.
     match &action {
+        _ if seq == 0 => {}
         Action::Click { x, y, button, double } => {
             let kind = match (button, double) {
                 (doppel_proto::Button::Right, _) => "right_click",
@@ -437,4 +477,26 @@ fn read_shared(path: &Path) -> Option<Vec<u8>> {
 fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
     let tmp = dir.join(format!(".tmp-{name}"));
     fs::write(&tmp, value.to_string()).is_ok() && fs::rename(&tmp, dir.join(name)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_numbers_are_each_viewers_own() {
+        let mut done = Vec::new();
+        assert!(new_batch(&done, 1, 5_000));
+        ran_batch(&mut done, 1, 5_000);
+        assert!(!new_batch(&done, 1, 5_000) && !new_batch(&done, 1, 4_999) && new_batch(&done, 1, 5_001));
+        // A viewer started earlier counts lower: its batches run all the same, before and after the other's.
+        assert!(new_batch(&done, 2, 17));
+        ran_batch(&mut done, 2, 17);
+        ran_batch(&mut done, 1, 5_001);
+        assert!(new_batch(&done, 2, 18) && !new_batch(&done, 2, 17));
+        for v in 10..10 + CTL_VIEWERS as u64 + 5 {
+            ran_batch(&mut done, v, 1);
+        }
+        assert_eq!(done.len(), CTL_VIEWERS);
+    }
 }

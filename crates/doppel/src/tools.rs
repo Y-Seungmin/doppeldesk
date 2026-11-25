@@ -740,18 +740,21 @@ impl Doppel {
     async fn session_stop(&self) -> CallToolResult {
         let mut guard = self.session.lock().await;
         let Some(s) = guard.as_mut() else { return done("no session was running") };
-        // Not while it is the person's turn. The guest says whose it is; when it does not answer (hung, or busy), its
-        // beat does, as long as it is fresh: a person in control is never stopped under. A guest that says nothing
-        // at all is stopped, so a dead session can always be ended.
+        // Not while it is the person's turn. One request asks the guest whose it is and, when it is the agent's, has
+        // it give no viewer control from then on: nobody can take control between the answer and the stop. When the
+        // guest does not answer in time (hung, or busy), its beat does, as long as it is fresh: a person in control
+        // is never stopped under. A guest that says nothing at all is stopped, so a dead session can always be
+        // ended; so is one too old to know the request (it has no turns to protect).
         let mb = s.mailbox();
-        let state = match mb.request(Action::HandOff { reason: None, cancel: false }, Instant::now() + STOP_ASK).await {
+        let state = match mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await {
             Ok(r) => r.data.get("state").and_then(|s| s.as_str()).unwrap_or("agent").to_string(),
-            Err(_) => {
+            Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => {
                 let beat = mb.dir().join(doppel_proto::GUEST_ALIVE_NAME);
                 let fresh = std::fs::metadata(&beat).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d < STOP_ASK);
                 let person = crate::view::read_alive(mb.dir()).and_then(|a| a.hold).is_some_and(|h| h.person);
                 if fresh && person { "person" } else { "agent" }.to_string()
             }
+            Err(_) => "agent".to_string(),
         };
         if let Some(why) = stop_refusal(&state) {
             return fail(why);
@@ -928,7 +931,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
         }
         let wait = Duration::from_secs(a.wait_s.unwrap_or(0).min(50) as u64);
         let until = Instant::now() + wait;
-        let mut action = Action::HandOff { reason, cancel };
+        let mut action = Action::HandOff { reason, cancel, stop: false };
         loop {
             let r = match self.ask(action, HAND_OFF_ASK).await {
                 Ok((r, _)) => r,
@@ -941,7 +944,7 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                 return done(hand_off_text(&r.data, cancel, wait.as_secs()));
             }
             tokio::time::sleep(left.min(Duration::from_millis(400))).await;
-            action = Action::HandOff { reason: None, cancel: false };
+            action = Action::HandOff { reason: None, cancel: false, stop: false };
         }
     }
 

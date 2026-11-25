@@ -36,24 +36,27 @@ def read_json(path):
 
 class Viewer:
     """What a viewer writes while its person is in control: batches in ctl.json, one at a time, each acked. Every
-    viewer run has its own id; they share the one file, so the batch numbers go up across all of them."""
-    seq = int(time.time() * 1000)
+    viewer run has its own id and counts its batches by itself, from the time it started, as the real ones do."""
 
-    def __init__(self, mb, viewer):
-        self.mb, self.viewer = mb, viewer
+    def __init__(self, mb, viewer, seq):
+        self.mb, self.viewer, self.seq, self.token = mb, viewer, seq, 0
 
-    def send(self, actions=(), hold=False, release=False, expired=False):
-        Viewer.seq += 1
-        seq = Viewer.seq
+    def send(self, actions=(), hold=False, release=False, expired=False, token=None):
+        self.seq += 1
+        seq = self.seq
         session = read_json(os.path.join(self.mb, "guest-alive.json"))["session"]
-        batch = {"seq": seq, "session": session, "actions": list(actions), "viewer": self.viewer, "hold": hold, "release": release}
+        batch = {"seq": seq, "session": session, "actions": list(actions), "viewer": self.viewer, "hold": hold, "release": release,
+                 "token": (self.token if token is None else token) if hold else 0}
         if expired:
             batch["expires_ms"] = int(time.time() * 1000) - 1000  # the viewer gave up on it a second ago
         body = json.dumps(batch).encode()
         with open(os.path.join(self.mb, "ctl.json"), "r+b") as f:
             f.write(body + b" " * (4096 - len(body)))
-        ack = wait(lambda: (lambda a: a if a.get("seq") == seq else None)(read_json(os.path.join(self.mb, "ctl-ack.json"))), 5, 0.05)
-        return ack or {"error": "no ack"}
+        mine = lambda a: a if a.get("seq") == seq and a.get("viewer") == self.viewer else None
+        ack = wait(lambda: mine(read_json(os.path.join(self.mb, "ctl-ack.json"))), 5, 0.05) or {"error": "no ack"}
+        # The token of the control the guest gave this viewer; none while it names another holder or nobody.
+        self.token = ack.get("token", 0) if ack.get("holder") == self.viewer else 0
+        return ack
 
 
 def hold_now(mb):
@@ -66,7 +69,9 @@ try:
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     wait(lambda: form(c), 30)
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
-    v, other = Viewer(mb, 0xA11CE), Viewer(mb, 0xB0B)
+    # The second viewer was started later: its batch numbers are far above the first one's.
+    now_ms = int(time.time() * 1000)
+    v, other = Viewer(mb, 0xA11CE, now_ms - 3_600_000), Viewer(mb, 0xB0B, now_ms)
     _, tree = call(c, "ui_tree", window="doppel typing test")
     ref, bx, by, bw, bh = re.search(r'(@\d+\.\d+) Button "Done".*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree).groups()
     centre = {"action": "click", "x": int(bx) + int(bw) // 2, "y": int(by) + int(bh) // 2}
@@ -107,9 +112,13 @@ try:
     check("a hold its viewer had given up on is not applied", "given up" in str(ack.get("error")) and not err and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
 
     # --- the person takes control at a viewer, does it, hands back
+    ack = v.send([centre], hold=True)
+    err, t = call(c, "hand_off")
+    check("asking for control with input in the same batch gives neither", "no input in the same batch" in str(ack.get("error")) and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
     ack = v.send(hold=True)
     h = hold_now(mb)
     check("a viewer's hold puts a person in control", not ack.get("error") and h and h["person"] is True and h["reason"], str(h))
+    check("... and the answer names that viewer and gives its control a token", ack.get("viewer") == v.viewer and ack.get("holder") == v.viewer and ack.get("token"), str(ack))
     err, t = call(c, "click", ref=ref)
     check("the agent is refused while the person has control", err and t.startswith("the person has control of the agent desktop"), t[:70])
     err, t = call(c, "screenshot")
@@ -123,7 +132,9 @@ try:
     err, t = call(c, "click", ref=ref)
     check("... and the first viewer still has it", err and t.startswith("the person has control of the agent desktop"), t[:70])
     ack = v.send([centre], hold=True)
-    check("the person's click runs", not ack.get("error"), str(ack))
+    check("the person's click runs, though the other viewer's refused batches had higher numbers", not ack.get("error") and ack.get("holder") == v.viewer, str(ack))
+    raw = open(os.path.join(mb, "ctl.json"), "rb").read()
+    check("the input file is blank once the guest has read it", not raw.strip(), repr(raw[:60]))
     time.sleep(1.2)
     threading.Timer(1.5, lambda: v.send(hold=False, release=True)).start()
     t0 = time.time()
@@ -164,6 +175,7 @@ try:
 
     # --- a person takes control unasked, and their viewer goes away
     v.send(hold=True)
+    old = v.token
     err, t = call(c, "list_windows")
     check("unasked control refuses the agent as well", err and "the person has control" in t, t[:50])
     ack = other.send(release=True)
@@ -174,6 +186,14 @@ try:
     took = time.time() - t0
     check("a viewer gone silent ends control after about 5 s", not err and 3 < took < 9 and "their viewer went away without handing back" in t, "%.1f s %s" % (took, t[-160:]))
     call(c, "key", keys="shift")
+    # The viewer wakes up (the laptop slept) and sends on what the person typed, as if still in control: the agent
+    # has acted meanwhile, so none of it may land.
+    _, before = call(c, "list_windows")
+    ack = v.send([{"action": "type_text", "text": "hunter2"}, {"action": "key", "keys": "alt+f4"}], hold=True, token=old)
+    err, after = call(c, "list_windows")
+    check("input sent on with the token of a control that ended is not run, and starts no control",
+          "had ended" in str(ack.get("error")) and not ack.get("holder") and not err and json.loads(before.split("\n")[0]) == json.loads(after.split("\n")[0]),
+          "%s / %s" % (ack, after[:60]))
 
     # --- asked, the viewer takes control and vanishes: the request stays open
     call(c, "hand_off", reason="sign in")
@@ -190,8 +210,8 @@ try:
     call(c, "key", keys="shift")
 
     # --- input meant for another session holds nothing
-    Viewer.seq += 1
-    body = json.dumps({"seq": Viewer.seq, "session": 1, "actions": [], "viewer": v.viewer, "hold": True}).encode()
+    v.seq += 1
+    body = json.dumps({"seq": v.seq, "session": 1, "actions": [], "viewer": v.viewer, "hold": True}).encode()
     with open(os.path.join(mb, "ctl.json"), "r+b") as f:
         f.write(body + b" " * (4096 - len(body)))
     time.sleep(0.5)

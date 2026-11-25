@@ -17,6 +17,11 @@ pub struct Turns {
     holders: Vec<(u64, u64)>,
     /// Since when a viewer has been in control without a gap.
     held_since: Option<u64>,
+    /// The token of the last control given: the viewer sends it back with everything it does in that control, so
+    /// what it sends after the control ended (it fell silent, the agent went on) is told apart and not run.
+    token: u64,
+    /// session_stop is under way: no viewer is given control any more.
+    closing: bool,
     /// What happened since it stopped being the agent's turn.
     story: Option<Story>,
     /// For the agent now that it may act again; kept until one of its actions was started.
@@ -62,6 +67,7 @@ impl Turns {
 
     /// The agent asks for the person. Asking again keeps the first time.
     pub fn ask(&mut self, reason: &str, now: u64) {
+        self.closing = false;
         let since = self.asked.as_ref().map_or(now, |a| a.1);
         self.asked = Some((reason.to_string(), since));
         self.story().asked = Some((reason.to_string(), since));
@@ -70,27 +76,51 @@ impl Turns {
     /// The agent takes its request back.
     pub fn cancel(&mut self, now: u64) -> Change {
         self.asked = None;
+        self.closing = false;
         if let Some(s) = self.story.as_mut().filter(|_| !self.holders.is_empty()) {
             s.asked = None; // taken back: a control that goes on is told later without it
         }
         self.settle(now, false)
     }
 
-    /// A viewer says its person is in control. Ok(true) when that starts now; an error while another viewer is.
-    pub fn hold(&mut self, viewer: u64, now: u64) -> Result<bool, String> {
+    /// A viewer's batch says `hold`. With token 0 it asks for control, given when nobody has it and the session is
+    /// not being stopped; with the token of its control it goes on with it. Ok(true) when a control starts now. An
+    /// error (and nothing of the batch is run) when another viewer is in control, or when the token is of a control
+    /// that has ended: the agent may have acted since, so what the person typed must not land there.
+    pub fn hold(&mut self, viewer: u64, token: u64, now: u64) -> Result<bool, String> {
         if let Some(h) = self.holders.iter_mut().find(|h| h.0 == viewer) {
+            if token != 0 && token != self.token {
+                return Err(ENDED.into());
+            }
             h.1 = now;
-        } else if self.holders.is_empty() {
-            self.holders.push((viewer, now));
-        } else {
+            return Ok(false);
+        }
+        if token != 0 {
+            return Err(ENDED.into());
+        }
+        if !self.holders.is_empty() {
             return Err("another viewer is in control of this agent desktop; nothing was run".into());
         }
-        let start = self.held_since.is_none();
-        if start {
-            self.held_since = Some(now);
-            self.story().held_ms.get_or_insert(0);
+        if self.closing {
+            return Err("the agent is stopping this session; control was not taken".into());
         }
-        Ok(start)
+        self.holders.push((viewer, now));
+        self.token = now.max(self.token + 1);
+        self.held_since = Some(now);
+        self.story().held_ms.get_or_insert(0);
+        Ok(true)
+    }
+
+    /// The viewer in control and the token of its control (0, 0: nobody).
+    pub fn holder(&self) -> (u64, u64) {
+        self.holders.first().map_or((0, 0), |h| (h.0, self.token))
+    }
+
+    /// session_stop asks: when it is the agent's turn, no viewer is given control from now on (until the agent
+    /// asks for the person or takes a request back), and true. False while it is the person's turn.
+    pub fn close(&mut self) -> bool {
+        self.closing = self.asked.is_none() && self.holders.is_empty();
+        self.closing
     }
 
     /// Whether a viewer is in control.
@@ -193,6 +223,9 @@ impl Turns {
     }
 }
 
+/// What a viewer is told when it goes on with a control that has ended.
+const ENDED: &str = "your control of the agent desktop had ended (the viewer was not heard from for 5 s, or the session moved on); nothing was run. Take control again";
+
 /// Whether a request does something on the desktop (the note for the agent is kept until one of these started).
 pub fn acts(a: &Action) -> bool {
     matches!(
@@ -241,8 +274,10 @@ mod tests {
     const A: u64 = 11;
     const B: u64 = 22;
 
+    /// A viewer's batch as it really sends them: the first asks (token 0), the later ones carry the token given.
     fn hold(t: &mut Turns, viewer: u64, now: u64) -> bool {
-        t.hold(viewer, now).expect("nobody else is in control")
+        let token = if t.holds(viewer) { t.holder().1 } else { 0 };
+        t.hold(viewer, token, now).expect("nobody else is in control")
     }
 
     fn back(c: Change) -> Back {
@@ -303,7 +338,7 @@ mod tests {
         let mut t = Turns::default();
         assert!(hold(&mut t, A, 1_000));
         // Another viewer cannot take it, hand it back, or keep it alive.
-        assert!(t.hold(B, 2_000).unwrap_err().starts_with("another viewer is in control"));
+        assert!(t.hold(B, 0, 2_000).unwrap_err().starts_with("another viewer is in control"));
         assert!(t.holds(A) && !t.holds(B));
         assert_eq!(t.release(B, 3_000), Change::default(), "A still has control");
         assert!(t.refusal(3_500).unwrap().starts_with("the person has control"));
@@ -406,6 +441,46 @@ mod tests {
         let b = back(t.release(A, 12_000));
         t.set_note(note(&b, &[]));
         assert!(t.note().unwrap().starts_with("the person had control of the agent desktop for 1 s (you asked: again)"));
+    }
+
+    #[test]
+    fn a_control_that_ended_is_not_gone_on_with() {
+        let mut t = Turns::default();
+        assert_eq!(t.holder(), (0, 0));
+        assert!(hold(&mut t, A, 1_000));
+        let (who, first) = t.holder();
+        assert!(who == A && first != 0);
+        assert_eq!(t.hold(A, first, 2_000), Ok(false));
+        // The viewer falls silent (the laptop slept): its control lapses, the agent may act.
+        assert!(t.tick(2_000 + LAPSE_MS).control_ended);
+        assert_eq!(t.holder(), (0, 0));
+        // It wakes up and sends on with its old token: refused, whatever came with it is not run.
+        assert!(t.hold(A, first, 9_000).unwrap_err().starts_with("your control of the agent desktop had ended"));
+        assert!(t.refusal(9_000).is_none(), "that did not start a control");
+        // Asking anew gives a new control with another token; the old one stays dead.
+        assert_eq!(t.hold(A, 0, 10_000), Ok(true));
+        let second = t.holder().1;
+        assert!(second != 0 && second != first);
+        assert!(t.hold(A, first, 10_500).is_err());
+        assert_eq!(t.hold(A, second, 11_000), Ok(false));
+        // Another viewer cannot go on with a token either.
+        assert!(t.hold(B, second, 11_500).is_err());
+    }
+
+    #[test]
+    fn stopping_the_session_gives_no_more_control() {
+        let mut t = Turns::default();
+        t.ask("sign in", 0);
+        assert!(!t.close(), "the person is asked for: not the agent's turn");
+        assert!(hold(&mut t, A, 1_000));
+        assert!(!t.close(), "a person is in control");
+        t.release(A, 2_000);
+        assert!(t.close());
+        assert!(t.hold(A, 0, 3_000).unwrap_err().starts_with("the agent is stopping this session"));
+        assert!(t.refusal(3_000).is_none());
+        // The stop did not happen and the agent goes on asking: viewers may take control again.
+        t.ask("again", 4_000);
+        assert_eq!(t.hold(A, 0, 5_000), Ok(true));
     }
 
     #[test]

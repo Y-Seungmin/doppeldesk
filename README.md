@@ -32,7 +32,8 @@ the bottom line of the window then turns the agent's colour and shows what it ne
 the agent waits until you hand back, with Ctrl+] after taking control or with the "다 했음" (done) button if there
 was nothing to do. If the window is closed while you are in control, the agent gets its turn back after 5 seconds
 (a request of its stays open). One viewer has control at a time: a second window or terminal that tries is told so
-and stays watching. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
+and stays watching. What you type while in control is not kept: not in the files the viewers read, not in the
+status line. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
 for you; closing the agent's own program still ends its desktop.
 
 To watch inside a terminal instead (with the same Ctrl+] control):
