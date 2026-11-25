@@ -73,14 +73,15 @@ pub fn short_label(el: &IUIAutomationElement) -> String {
 }
 
 /// The nearest window an element lives in: its own, else its closest ancestor's (a browser's DOM button has none of
-/// its own). Not the window at its middle, which may be another program's window covering it.
+/// its own). Not the window at its middle, which may be another program's window covering it. The control's own
+/// window is taken as it is; among ancestors' windows, one inside a shown top-level window comes first (see below).
 pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
     let uia = UIA.with(|u| u.clone())?;
     unsafe {
         let walker = uia.RawViewWalker().ok()?;
         let mut cur = el.clone();
         let mut first = None;
-        for _ in 0..64 {
+        for step in 0..64 {
             // A window that is part of a shown top-level window first. Edge can leave a page's element pointing at a
             // render window it has parked in a hidden, disabled top-level window (after offering to translate the
             // page, 2026-11-25): taking that one made a ref click "blocked by a modal" with nothing modal open.
@@ -88,6 +89,11 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
             if let Ok(h) = cur.CurrentNativeWindowHandle()
                 && !h.is_invalid()
             {
+                // The control's own window is the one a click on it is judged by, shown or not: only a window
+                // borrowed from an ancestor (a page element has none of its own) can be a parked one.
+                if step == 0 {
+                    return Some(HWND(h.0));
+                }
                 let root = windows::Win32::UI::WindowsAndMessaging::GetAncestor(
                     HWND(h.0),
                     windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
@@ -135,6 +141,8 @@ pub struct Tree {
     pub blind_menu: bool,
     /// Offscreen controls left out of the tree (tree mode, unless asked for).
     pub left_out: usize,
+    /// Tree mode stopped going down at the nesting limit somewhere (a `...` line marks each place).
+    pub too_deep: bool,
 }
 
 #[derive(Default)]
@@ -307,6 +315,8 @@ struct TreeWalk {
     /// Offscreen controls that would have had a line and were left out.
     left_out: usize,
     saw_document: bool,
+    /// Stopped going down at the nesting limit (HARD_DEPTH) somewhere.
+    too_deep: bool,
     /// The indentation of the `...` line printed last, while no other line came after it: left-out siblings that
     /// all reach the depth limit share one.
     last_more: Option<u32>,
@@ -325,6 +335,7 @@ impl TreeWalk {
             truncated: false,
             left_out: 0,
             saw_document: false,
+            too_deep: false,
             last_more: None,
         }
     }
@@ -371,16 +382,18 @@ impl TreeWalk {
             self.last_more = None;
             Pos { indent: pos.indent + 1, level: pos.level + 1 }
         };
-        if real >= HARD_DEPTH {
-            return;
-        }
         let mut child = s.first_child(el);
-        if kids.level > self.max_depth {
-            if child.is_some() && self.last_more != Some(kids.indent) {
-                if !self.print(kids.indent, "...") {
-                    return;
+        // Past the depth asked for, or nested deeper than this walk goes at all: a `...` line says there is more.
+        let too_deep = real >= HARD_DEPTH;
+        if too_deep || kids.level > self.max_depth {
+            if child.is_some() {
+                self.too_deep |= too_deep;
+                if self.last_more != Some(kids.indent) {
+                    if !self.print(kids.indent, "...") {
+                        return;
+                    }
+                    self.last_more = Some(kids.indent);
                 }
-                self.last_more = Some(kids.indent);
             }
             return;
         }
@@ -427,24 +440,38 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let mut tries = 0;
+        // Controls tree mode may still look at in this request, over all tries.
+        let mut budget = WALK_NODES;
         let snap = crate::refs::begin();
         loop {
             crate::refs::clear(snap);
             if find.is_none() {
                 let src = UiaSource { walker: walker.clone(), raw: raw.clone(), snap, blind_menu: std::cell::Cell::new(false) };
                 let mut t = TreeWalk::new(depth, offscreen);
+                t.max_nodes = budget;
                 let top = Pos { indent: 0, level: 0 };
                 // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
                 for pe in &popups {
-                    let _ = writeln!(t.out, "(open popup in front of the window:)");
-                    t.visit(&src, &(pe.clone(), false), top, 0);
+                    if t.print(0, "(open popup in front of the window:)") {
+                        t.visit(&src, &(pe.clone(), false), top, 0);
+                    }
                 }
                 t.visit(&src, &(root.clone(), false), top, 0);
                 tries += 1;
-                if !chromium || t.saw_document || tries >= CHROMIUM_TRIES {
+                budget -= t.nodes.min(budget);
+                // A walk that ran into a limit is not tried again: the limits are per request, not per try.
+                if !chromium || t.saw_document || t.truncated || budget == 0 || tries >= CHROMIUM_TRIES {
                     let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
                     let blind_menu = src.blind_menu.get();
-                    return Ok(Tree { text: t.out, nodes: t.nodes, truncated: t.truncated, minimized, blind_menu, left_out: t.left_out });
+                    return Ok(Tree {
+                        text: t.out,
+                        nodes: t.nodes,
+                        truncated: t.truncated,
+                        minimized,
+                        blind_menu,
+                        left_out: t.left_out,
+                        too_deep: t.too_deep,
+                    });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
@@ -470,7 +497,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
                 let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: 0 });
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: 0, too_deep: false });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -670,6 +697,42 @@ mod tests {
         // One `...` for B0-B4 (in their place, after A), D's own under D, one for E after D's.
         assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  ...\n  @1.12 Group \"D\"\n    ...\n  ...\n");
         assert_eq!(t.left_out, 6);
+    }
+
+    #[test]
+    fn nesting_past_the_hard_limit_is_marked_not_dropped() {
+        // Window, then nameless groups (folded, so shown depth stays 1), then Save.
+        let chain = |groups: usize| {
+            let mut f = Fake::new(node("Window", "W", ""));
+            let mut at = 0;
+            for _ in 0..groups {
+                at = f.add(at, node("Group", "", ""));
+            }
+            f.add(at, node("Button", "Save", ""));
+            f
+        };
+        let t = walk(&chain(super::HARD_DEPTH as usize - 1), 1, false);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.100 Button \"Save\"\n");
+        assert!(!t.too_deep);
+        let t = walk(&chain(super::HARD_DEPTH as usize), 1, false);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  ...\n");
+        assert!(t.too_deep && t.lines == 2);
+        // The `...` is a line like any other: with no room left, the walk says it stopped.
+        let mut t = super::TreeWalk::new(1, false);
+        t.max_lines = 1;
+        t.visit(&chain(super::HARD_DEPTH as usize), &0, super::Pos { indent: 0, level: 0 }, 0);
+        assert!(t.truncated && t.lines == 1);
+    }
+
+    #[test]
+    fn the_top_line_shows_even_when_offscreen() {
+        // The window (or an open popup's top) is context for what follows: printed, marked, not counted as left out.
+        let mut f = Fake::new(Fake::off("Window", "W"));
+        let b = f.add(0, Fake::off("Group", "B"));
+        f.add(b, node("Button", "C", ""));
+        let t = walk(&f, 6, false);
+        assert_eq!(t.out, "@1.0 Window \"W\" offscreen\n  @1.2 Button \"C\"\n");
+        assert_eq!(t.left_out, 1);
     }
 
     #[test]

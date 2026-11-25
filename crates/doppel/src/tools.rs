@@ -598,8 +598,9 @@ fn changes(r: &doppel_proto::Response) -> String {
     }
 }
 
-/// For a scaled screenshot: how many screen pixels one image pixel stands for, from the sizes really returned
-/// (whole pixels, so not exactly the scale asked for). Empty at full size or from a helper that does not say.
+/// For a scaled screenshot: the image's size and the screen pixels it shows, as the whole numbers really returned
+/// (the image size is rounded down, so the ratio is not exactly the scale asked for, and a rounded factor would put
+/// a point on a wide screen a pixel off). Empty at full size or from a helper that does not say.
 fn per_pixel(d: &serde_json::Map<String, serde_json::Value>) -> String {
     let size = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_u64()).filter(|n| *n > 0);
     let src = d.get("source").and_then(|v| v.as_array());
@@ -611,7 +612,7 @@ fn per_pixel(d: &serde_json::Map<String, serde_json::Value>) -> String {
     if (sw, sh) == (w, h) {
         return String::new();
     }
-    format!("; 1 image pixel = {:.3} x {:.3} screen pixels ({sw}x{sh} scaled)", sw as f64 / w as f64, sh as f64 / h as f64)
+    format!("; scaled: these {w}x{h} image pixels show {sw}x{sh} screen pixels (screen offset = image x * {sw}/{w}, image y * {sh}/{h})")
 }
 
 fn with_notes(msg: String) -> String {
@@ -696,8 +697,7 @@ impl Doppel {
     #[tool(
         description = "Capture the agent desktop as JPEG: all of it, one window (window=title), or a part (region=[x,y,w,h], \
 screen pixels, or window-relative with window) at full resolution; the reply names the rectangle returned, so a point \
-on the image is that rectangle's corner plus its offset, times the screen pixels per image pixel the reply gives when \
-scaled.",
+on the image is that rectangle's corner plus its offset (when scaled, the offset times the ratio the reply gives).",
         annotations(read_only_hint = true)
     )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
@@ -866,6 +866,9 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
                 if r.data.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
                     text.push_str("(stopped at the node limit; ask for a smaller depth, a more specific window, or use find)\n");
                 }
+                if r.data.get("too_deep").and_then(|t| t.as_bool()) == Some(true) {
+                    text.push_str("(controls nested more than 100 deep are not listed: a `...` line marks where)\n");
+                }
                 if let Some(n) = r.data.get("left_out").and_then(|n| n.as_u64()).filter(|n| *n > 0) {
                     text.push_str(&format!("({n} offscreen controls left out; offscreen: true lists them, find searches them)\n"));
                 }
@@ -967,7 +970,7 @@ mod tests {
         let d = |v: serde_json::Value| v.as_object().unwrap().clone();
         assert_eq!(
             per_pixel(&d(serde_json::json!({"width": 9, "height": 9, "source": [99, 99]}))),
-            "; 1 image pixel = 11.000 x 11.000 screen pixels (99x99 scaled)"
+            "; scaled: these 9x9 image pixels show 99x99 screen pixels (screen offset = image x * 99/9, image y * 99/9)"
         );
         assert_eq!(per_pixel(&d(serde_json::json!({"width": 99, "height": 99, "source": [99, 99]}))), "");
         assert_eq!(per_pixel(&d(serde_json::json!({"width": 9, "height": 9}))), "");

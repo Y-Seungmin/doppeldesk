@@ -404,10 +404,23 @@ def run(b):
     cr, ctxt, cimg = b.agent("screenshot", region=[W - 120, H - 100, 300, 300])
     clamp_ok = (bool(cimg) and Image.open(io.BytesIO(cimg[0])).size == (120, 100)
                 and "clamped" in ctxt and "%d,%d,120,100" % (W - 120, H - 100) in ctxt)
-    if clamp_ok and full_im:  # the pixels of the screen's bottom-right corner, not just the size and the numbers
-        cpart = Image.open(io.BytesIO(cimg[0])).convert("RGB")
-        clamp_ok = sum(ImageStat.Stat(ImageChops.difference(cpart, full_im.crop((W - 120, H - 100, W, H)))).mean) / 3 < 12
-    bad = [b.c.call("screenshot", region=[W + 500, H + 500, 10, 10])[0], b.c.call("screenshot", region=[10, 10, 0, 50])[0]]
+    # A clamped crop's pixels, checked where the screen is not one flat colour (the bottom-right corner is): past the
+    # top-left corner, where the test form's own corner is, so a crop from anywhere else differs.
+    tr, ttxt, timg = b.agent("screenshot", region=[-50, -50, 170, 150])
+    clamp_px = ""
+    if clamp_ok and full_im:
+        differ = lambda a, c: sum(ImageStat.Stat(ImageChops.difference(a, c)).mean) / 3
+        ref = full_im.crop((0, 0, 120, 100))
+        busy = sum(ImageStat.Stat(ref).stddev) / 3  # the reference must have something in it
+        tpart = Image.open(io.BytesIO(timg[0])).convert("RGB") if timg else None
+        here = differ(tpart, ref) if tpart and tpart.size == (120, 100) else 999
+        beside = differ(tpart, full_im.crop((120, 0, 240, 100))) if here < 999 else 0
+        clamp_px = "busy=%.1f here=%.1f beside=%.1f" % (busy, here, beside)
+        clamp_ok = busy > 8 and "clamped" in ttxt and "0,0,120,100" in ttxt and here < 12 and beside > here + 5
+    # Each refusal for its own reason, not just any error.
+    said = lambda r, words: bool(r.get("isError")) and words in " ".join(c.get("text", "") for c in r["content"])
+    off, _ = b.c.call("screenshot", region=[W + 500, H + 500, 10, 10])
+    zero, _ = b.c.call("screenshot", region=[10, 10, 0, 50])
     wb = next((w for w in b.windows() if w["title"] == "dd-bench"), None)
     wr, wtxt, wimg = b.agent("screenshot", window="dd-bench", region=[0, 0, 200, 100])
     win_ok = bool(wb) and bool(wimg) and Image.open(io.BytesIO(wimg[0])).size == (200, 100) and "%d,%d,200,100" % (wb["x"], wb["y"]) in wtxt
@@ -418,10 +431,13 @@ def run(b):
         at_win, at_origin = near((wb["x"], wb["y"], wb["x"] + 200, wb["y"] + 100)), near((0, 0, 200, 100))
         win_ok = at_win < 12 and at_win < at_origin
     b.c.call("window", window="dd-bench-min", action="minimize")
-    bad.append(b.c.call("screenshot", window="dd-bench-min")[0])
-    refused = all(x.get("isError") for x in bad)
+    wmin = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
+    mini, _ = b.c.call("screenshot", window="dd-bench-min")
+    refused = (said(off, "wholly outside") and said(zero, "positive width")
+               and bool(wmin) and wmin.get("minimized") is True and said(mini, "minimized or hidden"))
     good = bool(crop_ok and clamp_ok and win_ok and refused)
-    b.done(good, good, "crop=%s clamp=%s window=%s refused=%s replies=%r | %r" % (crop_ok, clamp_ok, win_ok, refused, ctxt[:80], wtxt[:80]))
+    b.done(good, good, "crop=%s clamp=%s (%s) window=%s refused=%s replies=%r | %r" % (
+        crop_ok, clamp_ok, clamp_px, win_ok, refused, ctxt[:80], wtxt[:80]))
 
     # ---------------- consoles ----------------
     for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),
@@ -545,9 +561,11 @@ def run(b):
     offer = None
     for word in ("번역", "ranslat"):
         _, ftxt, _ = b.agent("ui_tree", window="dd-bench page two", find=word)
-        # A button of that name on screen (the address bar's), not a menu item or something scrolled away.
+        # A button of that name on screen in the browser's tool bar (the address bar's), not one in the page, a menu
+        # item or something scrolled away.
         offer = offer or next((l for l in ftxt.splitlines()
-                               if re.match(r'@\S+ Button "[^"]*(번역|[Tt]ranslat)', l) and " offscreen " not in l), None)
+                               if re.match(r'@\S+ Button "[^"]*(번역|[Tt]ranslat)', l) and " offscreen " not in l
+                               and "  in ToolBar" in l and "Document" not in l), None)
     b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
     _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
     home = ref_of(tree, r'Hyperlink "Back home"')

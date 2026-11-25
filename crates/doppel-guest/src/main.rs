@@ -266,6 +266,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         }
         Action::UiTree { window, depth, find, offscreen } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref(), offscreen).map(|t| {
             res.data.insert("tree".into(), t.text.into());
+            if t.too_deep {
+                res.data.insert("too_deep".into(), true.into());
+            }
             if t.left_out > 0 {
                 res.data.insert("left_out".into(), t.left_out.into());
             }
