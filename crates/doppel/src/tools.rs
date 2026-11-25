@@ -170,12 +170,17 @@ impl Doppel {
             // The effect after the last piece is the effect of the whole call (earlier pieces' lines would read as
             // separate results).
             let mut seen = String::new();
+            let mut shown = false;
             for chunk in chars.chunks(500) {
                 let (r, _) = self.ask(Action::TypeText { text: chunk.iter().collect() }, Duration::from_secs(30)).await?;
-                let now = changes(&r);
-                // A later piece that showed nothing does not undo what an earlier piece showed.
-                if !(now.contains("→ unverified") && !seen.is_empty() && !seen.contains("→ unverified")) {
-                    seen = now;
+                // A later piece that showed nothing does not undo what an earlier piece showed (graded from the reply's
+                // data, not its text, which may quote what was typed).
+                let unverified = |r: &doppel_proto::Response| {
+                    r.data.get("effect").and_then(|e| e.get(0)).and_then(|l| l.as_str()).is_some_and(|l| l.starts_with("unverified"))
+                };
+                if !(unverified(&r) && shown) {
+                    seen = changes(&r);
+                    shown = !unverified(&r) && r.data.get("effect").is_some();
                 }
             }
             Ok(format!("typed {} chars{seen}", chars.len()))

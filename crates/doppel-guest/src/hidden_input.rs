@@ -224,6 +224,8 @@ pub fn window_at(x: i32, y: i32) -> Option<HWND> {
 pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<Option<String>, String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
     let note = disabled_note(x, y);
+    // The note asked the menu or the window (messages that can be slow): the host may have stopped waiting.
+    crate::before_deadline()?;
     if let Some(why) = crate::windows_list::click_blocked(target) {
         return Err(why);
     }

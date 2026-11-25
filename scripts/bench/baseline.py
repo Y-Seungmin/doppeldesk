@@ -225,10 +225,11 @@ def run(b):
     b.task("T21", "effect: a coordinate click into a text box reports the focus moved there")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
     lt = rect_of(tree, r'Edit')
+    f0 = state(st).get("lineFocus", 0)
     _, t3, _ = b.agent("click", x=lt[0] + lt[2] // 2, y=lt[1] + lt[3] // 2) if lt else (None, "", None)
     said = "changed:" in t3 and 'focus moved to Edit id="lineText"' in t3
-    real = wait(lambda: state(st).get("focus") == "lineText", 3)  # the app's own record of where focus went
-    b.done(bool(real) and said, said and bool(real), "app focus=%s reply=%r" % (state(st).get("focus"), t3[-120:]))
+    real = wait(lambda: state(st).get("lineFocus", 0) > f0, 3)  # the box got focus from this click (app's own count)
+    b.done(bool(real) and said, said and bool(real), "box focused %s->%s reply=%r" % (f0, state(st).get("lineFocus"), t3[-120:]))
 
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")

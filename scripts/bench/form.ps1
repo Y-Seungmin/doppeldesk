@@ -2,7 +2,7 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc'; combo = ''; dark = $false }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc'; combo = ''; dark = $false; lineFocus = 0 }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 1250; $f.Height = 608
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -34,7 +34,7 @@ $sa.Add_Click({
 })
 $ln = New-Object Windows.Forms.TextBox; $ln.Name = 'lineText'; $ln.Width = 220  # single-line: sends its own EN_CHANGE
 $ln.Add_TextChanged({ $s.line = $ln.Text; $s.lineChanges++; Save-State })
-$ln.Add_GotFocus({ $s.focus = 'lineText'; Save-State })
+$ln.Add_GotFocus({ $s.focus = 'lineText'; $s.lineFocus++; Save-State })
 $rt = New-Object Windows.Forms.RichTextBox; $rt.Name = 'richText'; $rt.Width = 220; $rt.Height = 36  # sends its own EN_CHANGE
 $rt.Add_TextChanged({ $s.rich = $rt.Text; $s.richChanges++; Save-State })
 $off = New-Object Windows.Forms.Button; $off.Text = 'Off'; $off.Name = 'offButton'; $off.Width = 80; $off.Height = 36

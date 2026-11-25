@@ -347,6 +347,7 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     crate::before_deadline()?;
     send(EM_SETSEL, 0, -1)
         .ok_or_else(|| format!("{r}: the app did not answer within 2 s; the text was not changed (its selection may have been)"))?;
+    crate::before_deadline().map_err(|e| format!("{e} (only the selection may have changed)"))?;
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can
     // A password box does not give its text to another program: there is nothing to read back.
     if unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {

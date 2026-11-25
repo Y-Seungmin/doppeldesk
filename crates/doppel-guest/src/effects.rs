@@ -81,12 +81,12 @@ pub fn after(b: &Before) -> Vec<String> {
         let moved = (f != 0 && f != b.focus).then(|| format!("focus moved to {}", label_of_window(f)));
         let now = popups();
         let menus = if now.iter().any(|p| !b.popups.contains(p) && !b.shown.contains(p)) {
-            Some("a menu or drop-down opened (ui_tree lists it first)".to_string())
+            Some("a pop-up window opened (a menu, drop-down or the like; ui_tree lists it first)".to_string())
         } else if b.popups.iter().any(|&p| {
             let p = HWND(p as *mut _);
             unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p)).as_bool() || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(p).as_bool() }
         }) {
-            Some("a menu or drop-down closed".to_string())
+            Some("a pop-up window closed".to_string())
         } else {
             None
         };
@@ -99,7 +99,8 @@ pub fn after(b: &Before) -> Vec<String> {
                     && windows.is_empty()
                     && moved.is_none()
                     && menus.is_none()
-                    && (tick != last_tick || t0.elapsed() >= WAIT) =>
+                    && tick != last_tick
+                    && t0.elapsed() < WAIT =>
             {
                 last_tick = tick;
                 around(*x, *y, b.hidden).is_some_and(|now| differs(px, &now)).then_some((*x, *y))
@@ -174,7 +175,16 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
         let enabled = given(UIA_IsEnabledPropertyId).filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         Some(State {
             name,
-            value: el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string()),
+            value: el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|p| p.CurrentValue().ok())
+                .map(|v| v.to_string())
+                .or_else(|| {
+                    // A slider or progress bar has a number instead (RangeValue).
+                    use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
+                    el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
+                }),
             toggle: el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok().and_then(|p| p.CurrentToggleState().ok()).map(|t| t.0),
             selected: el
                 .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
