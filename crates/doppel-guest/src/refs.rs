@@ -200,42 +200,31 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
-        p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
-        let told = tell_edit_changed(&el);
-        if told == Some(false) {
-            return Err(format!(
-                "{r}: the text was put in, but the app did not take the change notice (no answer within 2 s), so it may \
-                 still use the old value; check it (ui_tree or a screenshot) before going on"
-            ));
+        if let Some(edit) = win32_edit(&el) {
+            return replace_text(r, edit, value);
         }
+        p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
         let now = p.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-        let base = if now == value {
-            "value set and read back"
+        Ok(if now == value {
+            "value set and read back".into()
         } else {
-            "value set (the control had not reported it yet; ui_tree shows it once the app updates)"
-        };
-        Ok(if told == Some(true) { format!("{base}; the app was told it changed") } else { base.into() })
+            "value set (the control had not reported it yet; ui_tree shows it once the app updates)".into()
+        })
     }
 }
 
-/// UI Automation sets a Win32 edit box's text with WM_SETTEXT, after which the box tells its window nothing
-/// (multi-line boxes never send EN_CHANGE for it): WinForms raises no TextChanged and the Save As dialog keeps the
-/// old file name and saves under it (seen 2026-11-24). Send the EN_CHANGE a typed change would have sent. A combo
-/// box's own edit (the file name box) is found inside it; its combo box turns this into CBN_EDITCHANGE.
-/// None: no notice was needed; Some(false): one was needed and the app did not take it.
-fn tell_edit_changed(el: &IUIAutomationElement) -> Option<bool> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GWL_STYLE, GetClassNameW, GetDlgCtrlID, GetParent, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    };
-    const WM_COMMAND: u32 = 0x0111;
-    const ES_MULTILINE: u32 = 0x0004;
-    const EN_CHANGE: usize = 0x0300;
-    fn is_edit(h: HWND) -> bool {
+/// The standard Win32 edit box behind an element: the element's own window, or a combo box's own edit (the Save As
+/// file name box). Not rich edit boxes, and not an edit inside some other control that keeps its own value.
+fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+    fn class(h: HWND) -> String {
         let mut buf = [0u16; 128];
         let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
-        let c = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
-        // Not rich edit boxes: with change events on (ENM_CHANGE) they already send EN_CHANGE for WM_SETTEXT.
+        String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase()
+    }
+    fn is_edit(h: HWND) -> bool {
+        let c = class(h);
         c == "edit" || c.contains(".edit.")
     }
     fn find_edit(h: HWND, depth: u32) -> Option<HWND> {
@@ -254,28 +243,59 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> Option<bool> {
         }
         None
     }
-    fn is_combo(h: HWND) -> bool {
-        let mut buf = [0u16; 128];
-        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase().contains("combobox")
+    let own = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0))?;
+    if is_edit(own) {
+        Some(own)
+    } else if class(own).contains("combobox") {
+        find_edit(own, 2)
+    } else {
+        None
     }
-    unsafe {
-        let own = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0))?;
-        // The box itself, or a combo box's own edit; not some other edit inside a control that keeps its own value.
-        let edit = if is_edit(own) { own } else if is_combo(own) { find_edit(own, 2)? } else { return None };
-        // A single-line box set directly already sent EN_CHANGE itself; a second one would count the change twice.
-        // Multi-line boxes never send it, and a combo box hides its own edit's one.
-        let multiline = GetWindowLongW(edit, GWL_STYLE) as u32 & ES_MULTILINE != 0;
-        // ...except an edit inside a combo box: the combo box sends no CBN_EDITCHANGE for it (seen by review).
-        let in_combo = GetParent(edit).is_ok_and(is_combo);
-        if edit == own && !multiline && !in_combo {
-            return None;
-        }
-        let Ok(parent) = GetParent(edit) else { return Some(false) };
-        let id = GetDlgCtrlID(edit) as usize & 0xFFFF;
-        let w = windows::Win32::Foundation::WPARAM((EN_CHANGE << 16) | id);
-        let l = windows::Win32::Foundation::LPARAM(edit.0 as isize);
-        Some(SendMessageTimeoutW(parent, WM_COMMAND, w, l, SMTO_ABORTIFHUNG, 2000, None).0 != 0)
+}
+
+/// Replace a Win32 edit box's whole text the way typing does: select all (EM_SETSEL), then EM_REPLACESEL. The box
+/// sends one EN_CHANGE, so its app hears of it exactly once, whatever the box or its framework (UI Automation's
+/// SetValue uses WM_SETTEXT, after which a multi-line box sends nothing, a combo box hides its edit's notice, and
+/// .NET 10 WinForms raises TextChanged itself, seen 2026-11-24/25). Read back with WM_GETTEXT.
+fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    const WM_GETTEXT: u32 = 0x000D;
+    const WM_GETTEXTLENGTH: u32 = 0x000E;
+    let send = |msg: u32, w: usize, l: isize| -> Option<usize> {
+        let mut out = 0usize;
+        let ok = unsafe { SendMessageTimeoutW(edit, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) };
+        (ok.0 != 0).then_some(out)
+    };
+    const WM_SETTEXT: u32 = 0x000C;
+    const ES_MULTILINE: u32 = 0x0004;
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let busy = || format!("{r}: the app did not answer within 2 s; nothing is known to have changed, look before going on");
+    // A multi-line box sends EN_CHANGE twice for a replaced selection (the removal and the insertion, seen
+    // 2026-11-25), but none for WM_SETTEXT: empty it that way first, then insert. A single-line box sends one
+    // either way, and an empty value is one removal.
+    let multiline = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(edit, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE)
+    } as u32
+        & ES_MULTILINE
+        != 0;
+    if multiline && !value.is_empty() {
+        let empty = [0u16];
+        send(WM_SETTEXT, 0, empty.as_ptr() as isize).ok_or_else(busy)?;
+    } else {
+        send(EM_SETSEL, 0, -1).ok_or_else(busy)?;
+    }
+    send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(busy)?; // 1: can be undone, as typing can
+    let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(busy)?;
+    let mut buf = vec![0u16; len + 1];
+    let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(busy)?;
+    let now = String::from_utf16_lossy(&buf[..n.min(len)]);
+    if now == value {
+        Ok("value set and read back".into())
+    } else {
+        Err(format!("{r}: the box holds {now:?} after the change, not the value given (it may limit its length or what it takes)"))
     }
 }
 

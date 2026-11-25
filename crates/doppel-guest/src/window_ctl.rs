@@ -10,9 +10,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
+    GetWindowRect, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
     MF_GRAYED, PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WS_EX_TOPMOST, WS_SYSMENU,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 const WM_SYSCOMMAND: u32 = 0x0112;
@@ -24,9 +24,7 @@ const SC_CLOSE: usize = 0xF060;
 const SETTLE: Duration = Duration::from_millis(1500);
 
 fn title(h: HWND) -> String {
-    let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0);
-    String::from_utf16_lossy(&buf[..n as usize])
+    crate::windows_list::title_of(h)
 }
 
 fn rect(h: HWND) -> [i32; 4] {
@@ -155,10 +153,16 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
                 if restore_normal(h)? { Ok(shown(h)) } else { Err(unchanged(h, "restore")) }
             }
             WindowOp::Minimize => {
+                if GetWindowLongW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 == 0 {
+                    return Err(format!("not minimized: \"{name}\" has no minimize button"));
+                }
                 syscommand(h, SC_MINIMIZE)?;
                 if wait(|| IsIconic(h).as_bool()) { Ok(shown(h)) } else { Err(unchanged(h, "minimize")) }
             }
             WindowOp::Maximize => {
+                if GetWindowLongW(h, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0 == 0 {
+                    return Err(format!("not maximized: \"{name}\" has no maximize button"));
+                }
                 syscommand(h, SC_MAXIMIZE)?;
                 if wait(|| IsZoomed(h).as_bool()) { Ok(shown(h)) } else { Err(unchanged(h, "maximize")) }
             }

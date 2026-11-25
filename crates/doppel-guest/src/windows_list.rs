@@ -134,10 +134,12 @@ fn is_noise(h: HWND) -> bool {
     ["tooltip", "sysshadow", "inputindicator", "input indicator", "ime"].iter().any(|k| c.contains(k))
 }
 
+/// The whole title (a fixed buffer cut long titles, and two windows alike in their first 511 characters were mixed up).
 pub fn title_of(h: HWND) -> String {
-    let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0);
-    String::from_utf16_lossy(&buf[..n as usize])
+    let len = unsafe { GetWindowTextLengthW(h) }.max(0) as usize;
+    let mut buf = vec![0u16; len + 1];
+    let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n.min(len)])
 }
 
 /// Why a click on control `h` would do nothing, when Windows itself would drop it: the control is greyed out, or
@@ -172,15 +174,14 @@ pub fn list() -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for hwnd in visible(true) {
         unsafe {
-            let mut buf = [0u16; 512];
-            let n = GetWindowTextW(hwnd, &mut buf).max(0);
+
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             out.push(json!({
                 "hwnd": hwnd.0 as usize,
-                "title": String::from_utf16_lossy(&buf[..n as usize]),
+                "title": title_of(hwnd),
                 "pid": pid,
                 "process": process_name(pid),
                 "x": r.left, "y": r.top, "w": r.right - r.left, "h": r.bottom - r.top,

@@ -301,7 +301,7 @@ def run(b):
     maxed = maxed and not mr.get("isError") and bool(wn) and wn["minimized"]
     _, r3, _ = b.agent("window", window="dd-bench-min", action="restore")
     w = next((w for w in b.windows() if w["title"] == "dd-bench-min"), None)
-    moved = bool(w) and abs(w["x"] - 120) <= 2 and abs(w["w"] - 700) <= 2 and not w["minimized"]
+    moved = bool(w) and all(abs(w[k] - v) <= 2 for k, v in (("x", 120), ("y", 90), ("w", 700), ("h", 480))) and not w["minimized"]
     n0 = len(b.windows())
     _, r0, _ = b.agent("window", window="", action="close")  # no name: must not close whatever is in front
     kept = len(b.windows()) == n0 and "name the window" in r0
