@@ -130,23 +130,30 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
                 && !h.is_invalid()
                 && crate::hidden_input::is_button(windows::Win32::Foundation::HWND(h.0))
             {
+                crate::before_deadline()?;
                 crate::hidden_input::post_button_click(windows::Win32::Foundation::HWND(h.0))?;
                 return Ok("clicked (button message)".into());
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                crate::before_deadline()?;
                 return invoke(p);
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                crate::before_deadline()?;
                 p.Toggle().map_err(|e| format!("Toggle failed: {e}"))?;
-                let on = p.CurrentToggleState().map(|s| s.0 == 1).unwrap_or(false);
-                return Ok(format!("toggled, now {}", if on { "on" } else { "off" }));
+                return Ok(match p.CurrentToggleState() {
+                    Ok(t) => format!("toggled, now {}", if t.0 == 1 { "on" } else { "off" }),
+                    Err(_) => "toggled (its new state could not be read)".into(),
+                });
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                crate::before_deadline()?;
                 p.Select().map_err(|e| format!("Select failed: {e}"))?;
                 return Ok("selected".into());
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                 let collapsed = p.CurrentExpandCollapseState().is_ok_and(|s| s == ExpandCollapseState_Collapsed);
+                crate::before_deadline()?;
                 (if collapsed { p.Expand() } else { p.Collapse() }).map_err(|e| format!("Expand/Collapse failed: {e}"))?;
                 return Ok(if collapsed { "expanded" } else { "collapsed" }.into());
             }
@@ -155,6 +162,7 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
                 && let Ok(action) = p.CurrentDefaultAction()
                 && !action.is_empty()
             {
+                crate::before_deadline()?;
                 p.DoDefaultAction().map_err(|e| format!("default action failed: {e}"))?;
                 return Ok(format!("did its default action ({action})"));
             }
@@ -185,6 +193,7 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
                  control); close or move it first, or ui_tree again"
             ));
         }
+        crate::before_deadline()?;
         if hidden {
             crate::hidden_input::click(x, y, button, double)?;
         } else {
@@ -205,9 +214,11 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
+        crate::before_deadline()?;
         if let Some(edit) = win32_edit(&el) {
             return replace_text(r, edit, value);
         }
+        crate::before_deadline()?;
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
         let now = p.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
@@ -329,6 +340,7 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     };
     // Again right before writing: the limit query above ran the app's code, which may have opened a dialog.
     takes_input()?;
+    crate::before_deadline()?;
     send(EM_SETSEL, 0, -1)
         .ok_or_else(|| format!("{r}: the app did not answer within 2 s; the text was not changed (its selection may have been)"))?;
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can

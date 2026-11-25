@@ -212,7 +212,7 @@ def run(b):
     chk = ref_of(tree, r'CheckBox "Dark mode"')
     _, t1, _ = b.agent("click", ref=chk) if chk else (None, "", None)
     on = wait(lambda: state(st).get("dark") is True, 3)
-    confirmed = "confirmed" in t1 and "on" in t1.split("confirmed", 1)[-1]
+    confirmed = bool(re.search(r'→ confirmed: CheckBox "Dark mode" is now on \(read back\)', t1))
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Just text")
     lr = rect_of(tree, r'Text "Just text"')
     _, t2, _ = b.agent("click", x=lr[0] + lr[2] // 2, y=lr[1] + lr[3] // 2) if lr else (None, "", None)
@@ -225,8 +225,9 @@ def run(b):
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
     lt = rect_of(tree, r'Edit')
     _, t3, _ = b.agent("click", x=lt[0] + lt[2] // 2, y=lt[1] + lt[3] // 2) if lt else (None, "", None)
-    focus = "changed:" in t3 and 'focus moved to Edit id="lineText"' in t3
-    b.done(focus, focus, "reply=%r" % t3[-120:])
+    said = "changed:" in t3 and 'focus moved to Edit id="lineText"' in t3
+    real = wait(lambda: state(st).get("focus") == "lineText", 3)  # the app's own record of where focus went
+    b.done(bool(real) and said, said and bool(real), "app focus=%s reply=%r" % (state(st).get("focus"), t3[-120:]))
 
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")

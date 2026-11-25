@@ -34,6 +34,7 @@ $sa.Add_Click({
 })
 $ln = New-Object Windows.Forms.TextBox; $ln.Name = 'lineText'; $ln.Width = 220  # single-line: sends its own EN_CHANGE
 $ln.Add_TextChanged({ $s.line = $ln.Text; $s.lineChanges++; Save-State })
+$ln.Add_GotFocus({ $s.focus = 'lineText'; Save-State })
 $rt = New-Object Windows.Forms.RichTextBox; $rt.Name = 'richText'; $rt.Width = 220; $rt.Height = 36  # sends its own EN_CHANGE
 $rt.Add_TextChanged({ $s.rich = $rt.Text; $s.richChanges++; Save-State })
 $off = New-Object Windows.Forms.Button; $off.Text = 'Off'; $off.Name = 'offButton'; $off.Width = 80; $off.Height = 36

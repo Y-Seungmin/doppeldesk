@@ -78,7 +78,10 @@ pub fn after(b: &Before) -> Vec<String> {
         let now = popups();
         let menus = if now.iter().any(|p| !b.popups.contains(p)) {
             Some("a menu or drop-down opened (ui_tree lists it first)".to_string())
-        } else if b.popups.iter().any(|p| !now.contains(p)) {
+        } else if b.popups.iter().any(|&p| {
+            let p = HWND(p as *mut _);
+            unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p)).as_bool() || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(p).as_bool() }
+        }) {
             Some("a menu or drop-down closed".to_string())
         } else {
             None
@@ -189,13 +192,19 @@ fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> Option<String> {
     } else if moved(&a.selected, &b.selected) {
         format!("{who} is now {} (read back)", if b.selected == Some(true) { "selected" } else { "not selected" })
     } else if moved(&a.expanded, &b.expanded) {
-        format!("{who} is now {} (read back)", if b.expanded == Some(0) { "collapsed" } else { "expanded" })
+        let s = match b.expanded {
+            Some(0) => "collapsed",
+            Some(1) => "expanded",
+            Some(2) => "partly expanded",
+            _ => "a leaf (nothing to expand)",
+        };
+        format!("{who} is now {s} (read back)")
     } else if moved(&a.value, &b.value) {
         let v: String = b.value.clone().unwrap_or_default().chars().take(QUOTE).collect();
         format!("{who} now reads {v:?} (read back)")
     } else if moved(&a.enabled, &b.enabled) {
         format!("{who} is now {} (read back)", if b.enabled == Some(true) { "enabled" } else { "disabled" })
-    } else if !a.name.is_empty() && !b.name.is_empty() && a.name != b.name {
+    } else if a.name != b.name {
         format!("{who} is now named {:?} (read back)", b.name)
     } else {
         return None;
@@ -209,9 +218,18 @@ fn label_of_window(h: usize) -> String {
         .unwrap_or_else(|| "another control".into())
 }
 
-/// The picture (BGRA) in a box around (x, y), from a capture of the agent desktop.
+/// Longest a picture may take; a capture waits on every window's drawing (PrintWindow on the hidden desktop), and
+/// one slow window must not hold up the reply. A capture that takes longer is left to finish on its own.
+const GRAB: Duration = Duration::from_millis(150);
+
+/// The picture (BGRA) in a box around (x, y), from a capture of the agent desktop; None when the capture is slow.
 fn around(x: i32, y: i32, hidden: bool) -> Option<Vec<u8>> {
-    let (w, h, px) = crate::capture::grab_screen(hidden).ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let _ = tx.send(crate::capture::grab_screen(hidden).ok());
+    });
+    let (w, h, px) = rx.recv_timeout(GRAB).ok()??;
     let (w, h) = (w as i32, h as i32);
     let (x0, y0, x1, y1) = (x.saturating_sub(BOX).max(0), y.saturating_sub(BOX).max(0), x.saturating_add(BOX).min(w), y.saturating_add(BOX).min(h));
     if x0 >= x1 || y0 >= y1 {
