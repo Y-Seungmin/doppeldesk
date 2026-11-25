@@ -13,8 +13,10 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_MenuControlTypeId, UIA_ValuePatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationElementArray, IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_MenuControlTypeId, UIA_NamePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 
 /// Lines in tree mode: enough for a busy dialog; for more, the agent narrows with depth or find.
@@ -23,6 +25,11 @@ const MAX_NODES: usize = 800;
 const POPUP_LINES: usize = 600;
 /// Find mode prints little, so it may look at far more of the tree.
 const FIND_NODES: usize = 5000;
+/// Controls either mode may look at when the window came in one cached copy: the copy is already in hand, so this
+/// bounds the reply's work, not the provider's (Wikipedia's 7,010 controls came in under 0.6 s).
+const CACHED_NODES: usize = 20_000;
+/// Popup windows in front of the window that are checked at most, front-most first.
+const POPUP_CHECKS: usize = 32;
 /// Controls tree mode looks at: offscreen ones left out still cost a look, so this is apart from the line limit
 /// (800 hidden controls ahead of a visible one must not use it up).
 const WALK_NODES: usize = 3000;
@@ -81,10 +88,14 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
     let uia = UIA.with(|u| u.clone())?;
     unsafe {
         let walker = uia.RawViewWalker().ok()?;
+        let desktop = uia.GetRootElement().ok();
         let mut cur = el.clone();
         let mut first = None;
-        // Up to the desktop (a bound only against a provider whose parents never end).
-        for step in 0..1024 {
+        // Up to the desktop's own element (the count only stops a provider whose parents never reach it).
+        for step in 0..4096 {
+            if step > 0 && desktop.as_ref().is_some_and(|d| uia.CompareElements(d, &cur).is_ok_and(|b| b.as_bool())) {
+                break;
+            }
             // A window that is part of a shown top-level window first. Edge can leave a page's element pointing at a
             // render window it has parked in a hidden, disabled top-level window (after offering to translate the
             // page, 2026-11-25): taking that one made a ref click "blocked by a modal" with nothing modal open.
@@ -185,6 +196,29 @@ impl Node {
         }
     }
 
+    /// The same as read(el, true), from the element's cached properties (see `cache_request`): no cross-process call.
+    unsafe fn read_cached(el: &IUIAutomationElement) -> Node {
+        unsafe {
+            let role = el.CachedControlType().ok().and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            let value = el
+                .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+                .ok()
+                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
+                .and_then(|v| windows::core::BSTR::try_from(&v).ok())
+                .map(|b| b.to_string())
+                .filter(|v| !v.is_empty());
+            Node {
+                role: role.unwrap_or("Unknown"),
+                name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
+                id: el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+                value,
+                disabled: el.CachedIsEnabled().is_ok_and(|b| !b.as_bool()),
+                offscreen: el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
+                rect: el.CachedBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
+            }
+        }
+    }
+
     fn is_empty_container(&self) -> bool {
         matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none()
     }
@@ -224,72 +258,156 @@ impl Node {
     }
 }
 
-struct Walk {
-    walker: IUIAutomationTreeWalker,
-    /// For elements the control view shows no children for: legacy menus (WinForms tool strip drop-downs) list
-    /// their items only in the raw view.
-    raw: IUIAutomationTreeWalker,
-    find: Option<String>,
-    out: String,
-    nodes: usize,
-    matches: usize,
-    truncated: bool,
-    path: Vec<String>,
-    saw_document: bool,
-    /// Saw a menu that lists no items to UI Automation (legacy WinForms tool strip drop-downs).
-    blind_menu: bool,
-    snap: u32,
-}
-
-/// Where tree mode takes its controls from: UI Automation, or a made-up tree in the tests.
+/// Where a walk takes its controls from: UI Automation, or a made-up tree in the tests.
 trait TreeSource {
     type El;
     /// Role, name, id, value, state and rectangle.
     fn read(&self, el: &Self::El) -> Node;
+    /// Role, name and id at least (what `find` matches and paths show); read() when that costs nothing more.
+    fn brief(&self, el: &Self::El) -> Node {
+        self.read(el)
+    }
     fn first_child(&self, el: &Self::El) -> Option<Self::El>;
     fn next_sibling(&self, el: &Self::El) -> Option<Self::El>;
     /// A ref for the line about to be printed ("@4.12").
     fn add_ref(&self, el: &Self::El) -> String;
 }
 
-/// UI Automation's control view; a menu that lists nothing there is read from the raw view (legacy WinForms tool
-/// strip drop-downs list their items only there), and one that lists nothing in either is noted.
+/// A control as a walk meets it.
+#[derive(Clone)]
+enum UEl {
+    /// From one cached copy of a window's control view: the element, and its place among its cached siblings (none
+    /// for the top of the copy).
+    Cached(IUIAutomationElement, Option<(IUIAutomationElementArray, i32)>),
+    /// Read live, control by control; `true`: its siblings come from the raw view.
+    Live(IUIAutomationElement, bool),
+}
+
+impl UEl {
+    fn el(&self) -> &IUIAutomationElement {
+        match self {
+            UEl::Cached(e, _) | UEl::Live(e, _) => e,
+        }
+    }
+}
+
+/// UI Automation's control view, read with one cache request per window when the provider answers it (F4: control
+/// by control costs ~1 ms per control on a Chromium page), else live. A menu that lists nothing in the control view
+/// is read live from the raw view (legacy WinForms tool strip drop-downs list their items only there), and one that
+/// lists nothing in either is noted.
 struct UiaSource {
     walker: IUIAutomationTreeWalker,
     raw: IUIAutomationTreeWalker,
     snap: u32,
     blind_menu: std::cell::Cell<bool>,
+    /// The properties a line shows, for the whole control view under an element; None: read live.
+    request: Option<IUIAutomationCacheRequest>,
 }
 
-impl TreeSource for UiaSource {
-    /// The element, and whether its siblings come from the raw view.
-    type El = (IUIAutomationElement, bool);
-
-    fn read(&self, el: &Self::El) -> Node {
-        unsafe { Node::read(&el.0, true) }
+impl UiaSource {
+    /// The top of a walk: the whole control view under `el` in one cached request, else `el` read live.
+    fn top(&self, el: &IUIAutomationElement) -> UEl {
+        if let Some(cr) = &self.request
+            && let Ok(c) = unsafe { el.BuildUpdatedCache(cr) }
+        {
+            return UEl::Cached(c, None);
+        }
+        UEl::Live(el.clone(), false)
     }
 
-    fn first_child(&self, el: &Self::El) -> Option<Self::El> {
-        if let Ok(c) = unsafe { self.walker.GetFirstChildElement(&el.0) } {
-            return Some((c, false));
-        }
-        if !unsafe { el.0.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
-            return None;
-        }
-        let raw = unsafe { self.raw.GetFirstChildElement(&el.0) }.ok().map(|c| (c, true));
+    /// The first raw-view child of a menu that lists none in the control view; none in either: a blind menu.
+    fn raw_menu_child(&self, el: &IUIAutomationElement) -> Option<UEl> {
+        let raw = unsafe { self.raw.GetFirstChildElement(el) }.ok().map(|c| UEl::Live(c, true));
         if raw.is_none() {
             self.blind_menu.set(true);
         }
         raw
     }
+}
 
-    fn next_sibling(&self, el: &Self::El) -> Option<Self::El> {
-        let w = if el.1 { &self.raw } else { &self.walker };
-        unsafe { w.GetNextSiblingElement(&el.0) }.ok().map(|c| (c, el.1))
+/// The cache request for one walk: the control view, with what Node::read reads.
+fn cache_request(uia: &IUIAutomation, view: &IUIAutomationCondition) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let cr = uia.CreateCacheRequest().ok()?;
+        for id in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            cr.AddProperty(id).ok()?;
+        }
+        cr.SetTreeScope(TreeScope_Subtree).ok()?;
+        cr.SetTreeFilter(view).ok()?;
+        Some(cr)
+    }
+}
+
+impl TreeSource for UiaSource {
+    type El = UEl;
+
+    fn read(&self, el: &UEl) -> Node {
+        match el {
+            UEl::Cached(e, _) => unsafe { Node::read_cached(e) },
+            UEl::Live(e, _) => unsafe { Node::read(e, true) },
+        }
     }
 
-    fn add_ref(&self, el: &Self::El) -> String {
-        crate::refs::add(self.snap, &el.0)
+    fn brief(&self, el: &UEl) -> Node {
+        match el {
+            UEl::Cached(e, _) => unsafe { Node::read_cached(e) },
+            UEl::Live(e, _) => unsafe { Node::read(e, false) },
+        }
+    }
+
+    fn first_child(&self, el: &UEl) -> Option<UEl> {
+        match el {
+            UEl::Cached(e, _) => {
+                if let Ok(kids) = unsafe { e.GetCachedChildren() }
+                    && unsafe { kids.Length() }.is_ok_and(|n| n > 0)
+                    && let Ok(c) = unsafe { kids.GetElement(0) }
+                {
+                    return Some(UEl::Cached(c, Some((kids, 0))));
+                }
+                if !unsafe { e.CachedControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
+                    return None;
+                }
+                self.raw_menu_child(e)
+            }
+            UEl::Live(e, _) => {
+                if let Ok(c) = unsafe { self.walker.GetFirstChildElement(e) } {
+                    return Some(UEl::Live(c, false));
+                }
+                if !unsafe { e.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
+                    return None;
+                }
+                self.raw_menu_child(e)
+            }
+        }
+    }
+
+    fn next_sibling(&self, el: &UEl) -> Option<UEl> {
+        match el {
+            UEl::Cached(_, Some((kids, i))) => {
+                let next = i + 1;
+                if next >= unsafe { kids.Length() }.unwrap_or(0) {
+                    return None;
+                }
+                unsafe { kids.GetElement(next) }.ok().map(|c| UEl::Cached(c, Some((kids.clone(), next))))
+            }
+            UEl::Cached(_, None) => None,
+            UEl::Live(e, raw) => {
+                let w = if *raw { &self.raw } else { &self.walker };
+                unsafe { w.GetNextSiblingElement(e) }.ok().map(|c| UEl::Live(c, *raw))
+            }
+        }
+    }
+
+    fn add_ref(&self, el: &UEl) -> String {
+        crate::refs::add(self.snap, el.el())
     }
 }
 
@@ -354,12 +472,14 @@ impl TreeWalk {
     }
 
     /// The open popups in front of a window (they are usually what the agent just opened), then the window. Popups
-    /// get at most POPUP_LINES of the lines, so a long drop-down never leaves the window asked for out; whatever
-    /// stops at a limit marks the reply as stopped at the node limit.
+    /// get at most POPUP_LINES of the lines and three quarters of the controls-looked-at limit, so a long drop-down
+    /// never leaves the window asked for out; whatever stops at a limit marks the reply as stopped at the node limit.
     fn window<S: TreeSource>(&mut self, s: &S, popups: &[S::El], root: &S::El) {
         let top = Pos { indent: 0, level: 0 };
         let all = self.max_lines;
         self.max_lines = all.min(POPUP_LINES);
+        let all_nodes = self.max_nodes;
+        self.max_nodes = all_nodes - all_nodes / 4;
         let mut cut = false;
         for p in popups {
             // No room left for this popup (or its heading): it is cut too.
@@ -372,6 +492,7 @@ impl TreeWalk {
             self.truncated = false;
         }
         self.max_lines = all;
+        self.max_nodes = all_nodes;
         self.visit(s, root, top, 0);
         self.truncated |= cut;
     }
@@ -449,9 +570,9 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let raw = uia.RawViewWalker().map_err(|e| e.to_string())?;
         let desktop = uia.GetRootElement().map_err(|e| e.to_string())?;
         // Popups UI Automation does not already place under the window (it does for owned WinForms drop-downs),
-        // and only ones with something in them: the IME indicator and menu shadows are empty panes.
-        let candidates = crate::windows_list::popups_of(hwnd);
-        // Each candidate checked costs a few reads: they count toward the walk limit like controls looked at.
+        // and only ones with something in them: the IME indicator and menu shadows are empty panes. At most
+        // POPUP_CHECKS, front-most first; each checked one counts toward the walk limit like a control looked at.
+        let candidates: Vec<HWND> = crate::windows_list::popups_of(hwnd).into_iter().take(POPUP_CHECKS).collect();
         let checked = candidates.len();
         let popups: Vec<IUIAutomationElement> = candidates
             .into_iter()
@@ -468,23 +589,38 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let mut class = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
+        let view = uia.ControlViewCondition().map_err(|e| e.to_string())?;
+        let src = UiaSource { walker, raw, snap: 0, blind_menu: std::cell::Cell::new(false), request: cache_request(&uia, &view) };
         let mut tries = 0;
-        // Controls tree mode may still look at in this request, over all tries.
-        let mut budget = WALK_NODES.saturating_sub(checked);
+        // Controls this request may still look at, over all tries; set once the first copy says cached or live.
+        let mut budget: Option<usize> = None;
         let snap = crate::refs::begin();
+        let src = UiaSource { snap, ..src };
         loop {
             crate::refs::clear(snap);
-            if find.is_none() {
-                let src = UiaSource { walker: walker.clone(), raw: raw.clone(), snap, blind_menu: std::cell::Cell::new(false) };
+            src.blind_menu.set(false);
+            let top = src.top(&root);
+            let limit = if matches!(top, UEl::Cached(..)) { CACHED_NODES } else if find.is_some() { FIND_NODES } else { WALK_NODES };
+            let left = *budget.get_or_insert(limit.saturating_sub(checked));
+            let pops: Vec<UEl> = popups.iter().map(|p| src.top(p)).collect();
+            tries += 1;
+            let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
+            if let Some(f) = &find {
+                let mut w = FindWalk::new(f.clone());
+                w.max_nodes = left;
+                w.window(&src, &pops, &top);
+                budget = Some(left - w.nodes.min(left));
+                if !chromium || w.saw_document || w.truncated || budget == Some(0) || tries >= CHROMIUM_TRIES {
+                    let blind_menu = src.blind_menu.get();
+                    return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu, left_out: 0, too_deep: false });
+                }
+            } else {
                 let mut t = TreeWalk::new(depth, offscreen);
-                t.max_nodes = budget;
-                let pops: Vec<_> = popups.iter().map(|p| (p.clone(), false)).collect();
-                t.window(&src, &pops, &(root.clone(), false));
-                tries += 1;
-                budget -= t.nodes.min(budget);
+                t.max_nodes = left;
+                t.window(&src, &pops, &top);
+                budget = Some(left - t.nodes.min(left));
                 // A walk that ran into a limit is not tried again: the limits are per request, not per try.
-                if !chromium || t.saw_document || t.truncated || budget == 0 || tries >= CHROMIUM_TRIES {
-                    let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
+                if !chromium || t.saw_document || t.truncated || budget == Some(0) || tries >= CHROMIUM_TRIES {
                     let blind_menu = src.blind_menu.get();
                     return Ok(Tree {
                         text: t.out,
@@ -496,74 +632,72 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                         too_deep: t.too_deep,
                     });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
-            }
-            let mut w = Walk {
-                walker: walker.clone(),
-                raw: raw.clone(),
-                find: find.clone(),
-                out: String::new(),
-                nodes: 0,
-                matches: 0,
-                truncated: false,
-                path: Vec::new(),
-                saw_document: false,
-                blind_menu: false,
-                snap,
-            };
-            // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
-            for pe in &popups {
-                w.search(pe, 0);
-            }
-            w.search(&root, 0);
-            tries += 1;
-            if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
-                let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: 0, too_deep: false });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
 }
 
-impl Walk {
-    unsafe fn children(&self, el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
-        let walk = |w: &IUIAutomationTreeWalker| {
-            let mut out = Vec::new();
-            let mut child = unsafe { w.GetFirstChildElement(el) }.ok();
-            while let Some(c) = child {
-                child = unsafe { w.GetNextSiblingElement(&c) }.ok();
-                out.push(c);
+/// Find mode: every match as one line, followed by its named ancestors nearest first.
+struct FindWalk {
+    find: String,
+    max_nodes: usize,
+    out: String,
+    nodes: usize,
+    matches: usize,
+    truncated: bool,
+    path: Vec<String>,
+    saw_document: bool,
+}
+
+impl FindWalk {
+    fn new(find: String) -> FindWalk {
+        FindWalk {
+            find,
+            max_nodes: FIND_NODES,
+            out: String::new(),
+            nodes: 0,
+            matches: 0,
+            truncated: false,
+            path: Vec::new(),
+            saw_document: false,
+        }
+    }
+
+    /// The open popups first (usually what the agent just opened), then the window. Popups may use three quarters of
+    /// the controls-looked-at limit, so the window is always searched too.
+    fn window<S: TreeSource>(&mut self, s: &S, popups: &[S::El], root: &S::El) {
+        let all = self.max_nodes;
+        self.max_nodes = all - all / 4;
+        let mut cut = false;
+        for p in popups {
+            self.search(s, p, 0);
+            cut |= self.truncated && self.matches < MAX_MATCHES;
+            if self.matches >= MAX_MATCHES {
+                break;
             }
-            out
-        };
-        let out = walk(&self.walker);
-        if out.is_empty() && unsafe { el.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
-            return walk(&self.raw);
+            self.truncated = false;
         }
-        out
+        self.max_nodes = all;
+        if self.matches < MAX_MATCHES {
+            self.search(s, root, 0);
+        } else {
+            self.truncated = true;
+        }
+        self.truncated |= cut;
     }
 
-    /// A menu with no items in either view: remember it, so the reply can say how to get past it.
-    unsafe fn note_blind_menu(&mut self, el: &IUIAutomationElement, kids: &[IUIAutomationElement]) {
-        if kids.is_empty() && unsafe { el.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
-            self.blind_menu = true;
-        }
-    }
-
-    /// Find mode: every match as one line, followed by its named ancestors nearest first.
-    unsafe fn search(&mut self, el: &IUIAutomationElement, real: u32) {
-        if self.nodes >= FIND_NODES || self.matches >= MAX_MATCHES {
+    fn search<S: TreeSource>(&mut self, s: &S, el: &S::El, real: u32) {
+        if self.nodes >= self.max_nodes || self.matches >= MAX_MATCHES {
             self.truncated = true;
             return;
         }
         self.nodes += 1;
-        let n = unsafe { Node::read(el, false) };
+        let n = s.brief(el);
         self.saw_document |= n.role == "Document";
-        if self.find.as_deref().is_some_and(|f| n.matches(f)) {
-            let full = unsafe { Node::read(el, true) };
-            let r = crate::refs::add(self.snap, el);
+        if n.matches(&self.find) {
+            let full = s.read(el);
+            let r = s.add_ref(el);
             let _ = write!(self.out, "{r} {}", full.line());
             if !self.path.is_empty() {
                 let near: Vec<&str> = self.path.iter().rev().take(3).map(String::as_str).collect();
@@ -579,13 +713,14 @@ impl Walk {
         if named {
             self.path.push(n.label());
         }
-        let kids = unsafe { self.children(el) };
-        unsafe { self.note_blind_menu(el, &kids) };
-        for c in kids {
-            unsafe { self.search(&c, real + 1) };
+        // One sibling at a time, so the limits stop the walk before the rest is even listed.
+        let mut child = s.first_child(el);
+        while let Some(c) = child {
+            self.search(s, &c, real + 1);
             if self.truncated {
                 break;
             }
+            child = s.next_sibling(&c);
         }
         if named {
             self.path.pop();
@@ -770,6 +905,50 @@ mod tests {
         t.window(&g, &[q], &0);
         assert!(!t.truncated);
         assert_eq!(t.out, "(open popup in front of the window:)\n@1.1 Menu \"Short\"\n  @1.2 MenuItem \"one\"\n@1.0 Window \"W\"\n");
+    }
+
+    #[test]
+    fn a_popup_cannot_use_up_the_walk_limit() {
+        // A popup with thousands of offscreen controls (no lines, but each one looked at).
+        let mut f = Fake::new(node("Window", "W", ""));
+        f.add(0, node("Button", "Save", ""));
+        let p = f.add(0, node("Menu", "Long", ""));
+        f.nodes[0].2.retain(|k| *k != p);
+        for _ in 0..5000 {
+            f.add(p, Fake::off("MenuItem", "hidden"));
+        }
+        let mut t = super::TreeWalk::new(6, false);
+        t.max_nodes = 3000;
+        t.window(&f, &[p], &0);
+        assert!(t.truncated);
+        assert!(t.out.contains("Window \"W\"") && t.out.contains("Button \"Save\""), "{}", t.out);
+        assert!(t.nodes <= 3000);
+    }
+
+    #[test]
+    fn find_lists_matches_with_their_named_ancestors_and_keeps_room_for_the_window() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        let g = f.add(0, node("Group", "Tools", ""));
+        f.add(g, node("Button", "Save as", "saveAs"));
+        f.add(0, node("Button", "Save", ""));
+        let p = f.add(0, node("Menu", "Recent", ""));
+        f.nodes[0].2.retain(|k| *k != p);
+        for i in 0..100 {
+            f.add(p, node("MenuItem", &format!("file {i}"), ""));
+        }
+        f.add(p, node("MenuItem", "Save all", ""));
+        let mut w = super::FindWalk::new("save".into());
+        w.window(&f, &[p], &0);
+        assert_eq!(
+            w.out,
+            "@1.105 MenuItem \"Save all\"  in Menu \"Recent\"\n@1.2 Button \"Save as\" id=\"saveAs\"  in Group \"Tools\" < Window \"W\"\n@1.3 Button \"Save\"  in Window \"W\"\n"
+        );
+        assert!(!w.truncated);
+        // A popup that would take the whole limit leaves a quarter of it for the window.
+        let mut w = super::FindWalk::new("save".into());
+        w.max_nodes = 40;
+        w.window(&f, &[p], &0);
+        assert!(w.truncated && w.out.contains("Button \"Save as\"") && w.out.contains("Button \"Save\""), "{}", w.out);
     }
 
     #[test]

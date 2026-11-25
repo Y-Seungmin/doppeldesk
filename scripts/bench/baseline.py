@@ -481,14 +481,42 @@ def run(b):
     keeps = 'Edit "Search the big page"' in dt and 'Hyperlink "Top link 1"' in dt and "Bottom link" not in dt
     whole = "stopped at the node limit" not in ot  # the count can only be checked against an untruncated tree
     # Nothing onscreen missing: every link the whole tree shows as onscreen is in the default tree, which is whole too.
-    onscreen = set(re.findall(r'Hyperlink ("[^"]*")(?! offscreen)[^\n]*', ot))
-    onscreen = {n for n in onscreen if re.search(r'Hyperlink %s(?:(?! offscreen)[^\n])*\[' % re.escape(n), ot)}
+    # (with or without a rectangle: a line without " offscreen" is onscreen)
+    onscreen = {m.group(1) for l in ot.splitlines() if " offscreen" not in l
+                for m in [re.search(r'Hyperlink ("[^"]*")', l)] if m}
     missing = sorted(n for n in onscreen if "Hyperlink " + n not in dt)
     keeps = keeps and not missing and "stopped at the node limit" not in dt
     good = len(dt) <= 20000 and keeps and left > 0 and whole and left == marked and "Bottom link" in ot
     b.done(good, None, "default=%d chars, left out %d (marked %d), keeps=%s, onscreen links=%d missing=%s, all=%d chars" % (
         len(dt), left, marked, keeps, len(onscreen), missing[:3], len(ot)))
     b.c.call("window", window="dd-bench big page", action="close")
+
+    b.task("T27", "a page ten times T23's: find searches all of it and the default tree comes back, each in under 2 s")
+    # Generated here from big.html (no network, no extra file in the repo): its sections repeated ten times.
+    src = open(os.path.join(HERE, "big.html"), encoding="utf-8").read()
+    head, body = src[:src.index('<h2 id="s1">')], src[src.index('<h2 id="s1">'):src.index("</body>")]
+    huge = os.path.join(WORK, "huge.html")
+    with open(huge, "w", encoding="utf-8") as f:
+        f.write(head.replace("dd-bench big page", "dd-bench huge page"))
+        for k in range(10):
+            f.write(body.replace('id="s', 'id="r%d-s' % k))
+        f.write("</body></html>")
+    b.c.call("launch", command=EDGE, args=big_args[:-1] + ["file:///" + huge.replace("\\", "/")])
+    wait(lambda: any(w["title"].startswith("dd-bench huge page") for w in b.windows()), 20)
+    time.sleep(2)
+    b.agent("ui_tree", window="dd-bench huge page", find="Search the huge")  # the page is up (Chromium builds its tree lazily)
+    t0 = time.time()
+    _, ft, _ = b.agent("ui_tree", window="dd-bench huge page", find="zz-nowhere-on-the-page")
+    find_s = time.time() - t0
+    m = re.search(r"\((\d+) controls searched\)", ft)
+    searched = int(m.group(1)) if m else 0
+    t0 = time.time()
+    _, tt, _ = b.agent("ui_tree", window="dd-bench huge page")
+    tree_s = time.time() - t0
+    whole = "stopped at the node limit" not in ft and searched > 5000
+    good = whole and find_s < 2.0 and tree_s < 2.0 and 'Edit "Search the big page"' in tt
+    b.done(good, None, "find %.2f s over %d controls (whole=%s), tree %.2f s, %d chars" % (find_s, searched, whole, tree_s, len(tt)))
+    b.c.call("window", window="dd-bench huge page", action="close")
 
     b.task("T12", "screenshot sizes")
     _, _, img1 = b.agent("screenshot")

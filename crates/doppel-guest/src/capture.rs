@@ -173,9 +173,14 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
         };
         let other = crate::windows_list::title_of(h);
         if hidden && other.to_lowercase() != t.to_lowercase() {
+            let how = if unsafe { IsIconic(h).as_bool() } {
+                "it is minimized: window action=restore with its whole title first"
+            } else {
+                "pass its whole title to capture it"
+            };
             return Err(format!(
                 "nothing captured: the window titled {t:?} is hidden (not shown on the agent desktop); {other:?} only contains \
-                 those words: pass its whole title to capture it"
+                 those words: {how}"
             ));
         }
         if unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
