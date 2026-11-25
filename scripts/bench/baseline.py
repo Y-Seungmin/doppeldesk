@@ -18,6 +18,7 @@ EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 CODE = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Microsoft VS Code", "Code.exe")
 WORK = os.path.join(OUT, "bench")
 PAGE = "file:///" + os.path.join(HERE, "page.html").replace("\\", "/")
+BIG = "file:///" + os.path.join(HERE, "big.html").replace("\\", "/")  # a fixed large page (T23)
 
 
 def serve_here():
@@ -242,6 +243,35 @@ def run(b):
     real = wait(lambda: state(st).get("lineFocus", 0) > f0, 3)  # the box got focus from this click (app's own count)
     b.done(bool(real) and said, said and bool(real), "box focused %s->%s reply=%r" % (f0, state(st).get("lineFocus"), t3[-120:]))
 
+    b.task("T24", "ui_tree since: only what changed, small; new refs work, unchanged controls keep their refs, gone ones are stale")
+    _, full, _ = b.agent("ui_tree", window="dd-bench")
+    van = ref_of(full, r'Button "Vanish"')
+    go_old = ref_of(full, r'Button "Go"')
+    line_old = ref_of(full, r'Edit "[^"]*" id="lineText"')
+    if van:
+        b.agent("click", ref=van)  # the button hides itself
+    if line_old:
+        b.agent("set_value", ref=line_old, value="since one")
+    time.sleep(0.5)
+    sr, diff, _ = b.agent("ui_tree", window="dd-bench", since=True)
+    small = len(diff) < len(full) * 0.10
+    changed = bool(re.search(r'(?m)^~.*id="lineText".*since one', diff)) and bool(re.search(r'(?m)^-.*"Vanish"', diff))
+    new_line = ref_of(diff, r'Edit "[^"]*" id="lineText"')
+    ok_new = ok_old = stale = False
+    if new_line:
+        vr, _ = b.c.call("set_value", ref=new_line, value="since two")
+        ok_new = not vr.get("isError") and wait(lambda: state(st).get("line") == "since two", 3)
+    c0 = state(st).get("clicks", 0)
+    if go_old:
+        gr, _ = b.c.call("click", ref=go_old)
+        ok_old = not gr.get("isError") and wait(lambda: state(st).get("clicks", 0) == c0 + 1, 3)
+    if van:
+        xr, _ = b.c.call("click", ref=van)
+        stale = bool(xr.get("isError")) and "stale" in xr["content"][0]["text"]
+    good = bool(small and changed and ok_new and ok_old and stale)
+    b.done(good, good, "full=%d since=%d changed=%s new=%s old=%s stale=%s diff=%r" % (
+        len(full), len(diff), changed, bool(ok_new), bool(ok_old), stale, diff[:120]))
+
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")
     r = rect_of(tree, r'Button "Off"')
@@ -389,6 +419,30 @@ def run(b):
     b.done(moved and said and kept and maxed, said and kept, "final=%s maxed=%s; replies=%r | %r | %r | %r" % (
         w and (w["x"], w["y"], w["w"], w["h"]), maxed, r1[:60], r2[:40], r3[:60], r0[:50]))
 
+    b.task("T25", "screenshot region/window: the crop is the asked part at full resolution; clamped and bad ones said")
+    from PIL import Image, ImageChops, ImageStat
+    _, _, fimg = b.agent("screenshot")
+    full_im = Image.open(io.BytesIO(fimg[0])).convert("RGB") if fimg else None
+    _, rtxt, rimg = b.agent("screenshot", region=[100, 100, 400, 300])
+    crop_ok = False
+    if full_im and rimg:
+        part = Image.open(io.BytesIO(rimg[0])).convert("RGB")
+        same = part.size == (400, 300) and sum(ImageStat.Stat(ImageChops.difference(part, full_im.crop((100, 100, 500, 400)))).mean) / 3 < 12
+        crop_ok = bool(same)
+    W, H = full_im.size if full_im else (1920, 1200)
+    cr, ctxt, cimg = b.agent("screenshot", region=[W - 120, H - 100, 300, 300])
+    clamp_ok = (bool(cimg) and Image.open(io.BytesIO(cimg[0])).size == (120, 100)
+                and "clamped" in ctxt and "%d,%d,120,100" % (W - 120, H - 100) in ctxt)
+    bad = [b.c.call("screenshot", region=[W + 500, H + 500, 10, 10])[0], b.c.call("screenshot", region=[10, 10, 0, 50])[0]]
+    wb = next((w for w in b.windows() if w["title"] == "dd-bench"), None)
+    wr, wtxt, wimg = b.agent("screenshot", window="dd-bench", region=[0, 0, 200, 100])
+    win_ok = bool(wb) and bool(wimg) and Image.open(io.BytesIO(wimg[0])).size == (200, 100) and "%d,%d,200,100" % (wb["x"], wb["y"]) in wtxt
+    b.c.call("window", window="dd-bench-min", action="minimize")
+    bad.append(b.c.call("screenshot", window="dd-bench-min")[0])
+    refused = all(x.get("isError") for x in bad)
+    good = bool(crop_ok and clamp_ok and win_ok and refused)
+    b.done(good, good, "crop=%s clamp=%s window=%s refused=%s replies=%r | %r" % (crop_ok, clamp_ok, win_ok, refused, ctxt[:80], wtxt[:80]))
+
     # ---------------- consoles ----------------
     for tid, shell, cmdline in (("T15a", "powershell", "Set-Content -Encoding utf8 -Path '%s' -Value '한글 입력 시험'\n"),
                                 ("T15b", "cmd", "echo 한글 입력 시험> \"%s\"\n")):
@@ -415,6 +469,22 @@ def run(b):
     _, tree, _ = b.agent("ui_tree", window="dd-bench {")
     lines = tree.count("\n")
     b.done(bool(up) and lines > 0, None, "%d lines, %d chars" % (lines, len(tree)))
+
+    b.task("T23", "ui_tree of a large page: the default tree stays small, keeps what is on screen, and counts what it left out")
+    big_args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
+                "--disable-sync", "--window-position=40,30", "--window-size=1200,860", "--new-window", BIG]
+    b.c.call("launch", command=EDGE, args=big_args)
+    wait(lambda: any(w["title"].startswith("dd-bench big page") for w in b.windows()), 20)
+    time.sleep(1.5)
+    _, dt, _ = b.agent("ui_tree", window="dd-bench big page")
+    ot = " ".join(x.get("text", "") for x in b.c.call("ui_tree", window="dd-bench big page", offscreen=True)[0]["content"])
+    m = re.search(r"(\d+) offscreen", dt)
+    left = int(m.group(1)) if m else -1
+    marked = len(re.findall(r" offscreen \[", ot))
+    keeps = 'Edit "Search the big page"' in dt and 'Hyperlink "Top link 1"' in dt and "Bottom link" not in dt
+    good = len(dt) <= 20000 and keeps and left > 0 and left == marked and "Bottom link" in ot
+    b.done(good, None, "default=%d chars, left out %d (marked %d), keeps=%s, all=%d chars" % (len(dt), left, marked, keeps, len(ot)))
+    b.c.call("window", window="dd-bench big page", action="close")
 
     b.task("T12", "screenshot sizes")
     _, _, img1 = b.agent("screenshot")
