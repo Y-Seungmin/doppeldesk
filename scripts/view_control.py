@@ -115,38 +115,54 @@ def main():
     tree = c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"]
     check("watching does not pass keys on", "typed while watching" not in tree)
 
-    pty.send("\x1d")
-    check("ctrl+] switches to control", mcp_tools.wait(lambda: "CONTROL" in pty.text(), 3))
+    # Where things are, read before taking control: in control the agent is stopped and cannot look.
+    f = mcp_tools.form(c)[0]
+    tree = c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"]
+    bx, by, bw, bh = map(int, re.search(r'Button "Done".*\[(\d+),(\d+),(\d+),(\d+)\]', tree).groups())
+    strip = c.call("ui_tree", window="doppel typing test", find="drag strip")[0]["content"][0]["text"]
+    sx, sy, sw, sh = map(int, re.search(r'"drag strip".*\[(\d+),(\d+),(\d+),(\d+)\]', strip).groups())
+
+    def control(on):
+        """ctrl+] and wait for the status line; leaving control hands back, so wait until the agent may act again."""
+        pty.send("\x1d")
+        seen = mcp_tools.wait(lambda: (pty.text().rfind("CONTROL of") > pty.text().rfind("take control")) == on, 3)
+        if not on:
+            c.call("hand_off", wait_s=5)
+        return seen
+
+    check("ctrl+] switches to control", control(True))
+    r = c.call("list_windows")[0]
+    check("in control the agent is refused", r.get("isError") and "the person has control" in r["content"][0]["text"])
 
     # Click into the text box through the picture, then type with Enter, Korean and an arrow key.
-    f = mcp_tools.form(c)[0]
     col, row = cell_of(f["x"] + f["w"] // 2, f["y"] + f["h"] // 2)
     pty.send("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (col, row, col, row))
     pty.send("from the viewer\r한글 줄\x1b[D!")
+    time.sleep(2)
+    check("ctrl+] again hands back", control(False))
     want = "from the viewer\r\n한글 !줄"
     got = mcp_tools.wait(lambda: want in c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"].replace("\\r\\n", "\r\n"), 8)
     value = re.search(r'Edit "" id="\d+" value=("(?:[^"\\]|\\.)*")', c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"])
     check("click + keys from the viewer reach the text box", got, "got %s" % (value and value.group(1)))
 
     # Click the Done button through the picture.
-    m = re.search(r'Button "Done".*\[(\d+),(\d+),(\d+),(\d+)\]', c.call("ui_tree", window="doppel typing test")[0]["content"][0]["text"])
-    bx, by, bw, bh = map(int, m.groups())
+    control(True)
     col, row = cell_of(bx + bw // 2, by + bh // 2)
     pty.send("\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (col, row, col, row))
+    time.sleep(1.5)
+    control(False)
     check("a click on the picture presses the form's button", mcp_tools.wait(lambda: mcp_tools.form(c, "done clicked"), 5))
 
     # Drag 300 desktop pixels along the strip at the top of the form: press on one cell, release on another.
-    m = re.search(r'"drag strip".*\[(\d+),(\d+),(\d+),(\d+)\]', c.call("ui_tree", window="done clicked", find="drag strip")[0]["content"][0]["text"])
-    sx, sy, sw, sh = map(int, m.groups())
+    control(True)
     (c0, r0), (c1, r1) = cell_of(sx + 50, sy + sh // 2), cell_of(sx + 350, sy + sh // 2)
     pty.send("\x1b[<0;%d;%dM\x1b[<32;%d;%dM\x1b[<0;%d;%dm" % (c0, r0, (c0 + c1) // 2, r0, c1, r1))
+    time.sleep(1.5)
+    check("ctrl+] again goes back to watching", control(False))
     title = mcp_tools.wait(lambda: next((x["title"] for x in mcp_tools.windows(c) if x["title"].startswith("dragged")), None), 5)
     share = float(title.split()[1]) if title else 0
     # Cells are 10 px of a scaled-down picture, so the ends land within a cell of the asked points.
     check("a drag on the picture drags on the agent desktop", abs(share * sw - 300) < 30, "%s, %.0f of 300 px" % (title, share * sw))
-
-    pty.send("\x1d")
-    check("ctrl+] again goes back to watching", mcp_tools.wait(lambda: pty.text().rfind("take control") > pty.text().rfind("CONTROL"), 3))
     pty.send("q")
     check("q quits", mcp_tools.wait(lambda: not pty.alive(), 5))
     pty.close()

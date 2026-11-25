@@ -68,6 +68,10 @@ impl Mailbox {
                     let how = if r.ok { "it did run".to_string() } else { format!("it failed: {}", r.error.unwrap_or_default()) };
                     return Err(format!("late reply: the answer came after the time limit; {how}"));
                 }
+                // What the person did while they had the desktop (the guest repeats it until the agent acted).
+                if let Some(n) = r.data.get("person").and_then(|n| n.as_str()) {
+                    push_note_once(n.to_string());
+                }
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
             if Instant::now() > deadline {
@@ -119,6 +123,14 @@ impl Mailbox {
 }
 
 static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A note the guest may repeat over several replies of one tool call: once is enough.
+fn push_note_once(note: String) {
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
 
 fn push_note(note: String) {
     NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(note);

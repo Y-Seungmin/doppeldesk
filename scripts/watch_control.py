@@ -100,11 +100,24 @@ try:
     time.sleep(1)
     check("watching only: a click does not reach the agent desktop", form(c) and "doppel typing test" in form(c)[0]["title"])
 
+    def titles():
+        r = c.call("list_windows")[0]
+        return [] if r.get("isError") else [x["title"] for x in json.loads(r["content"][0]["text"])]
+
+    # In control the agent is stopped (it cannot even look): what the person did is checked after the hand-back.
     with_ctrl(h, lambda: key(h, 0xDD))  # ctrl+]
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(px, py)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(px, py))
-    clicked = wait(lambda: any("done clicked" in x["title"] for x in json.loads(c.call("list_windows")[0]["content"][0]["text"])) or None, 5)
+    time.sleep(1.5)
+    r = c.call("list_windows")[0]
+    check("in control the agent is refused", r.get("isError") and "the person has control" in r["content"][0]["text"])
+    with_ctrl(h, lambda: key(h, 0xDD))  # hand back
+    clicked = wait(lambda: any("done clicked" in t for t in titles()) or None, 5)
     check("ctrl+] then a click on the picture clicks the agent's button", clicked)
+    r = c.call("hand_off")[0]
+    note = " ".join(x["text"] for x in r["content"])
+    check("ctrl+] again hands back, and the agent is told what changed", "the person had control" in note and "done clicked" in note, note[:160])
 
+    with_ctrl(h, lambda: key(h, 0xDD))
     ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(ex, ey)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(ex, ey))
     time.sleep(0.5)
@@ -112,15 +125,27 @@ try:
         u.PostMessageW(h, WM_CHAR, ord(ch), 1)
     time.sleep(0.5)
     with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
-    saved = wait(lambda: any(x["title"] == "saved" for x in json.loads(c.call("list_windows")[0]["content"][0]["text"])) or None, 5)
+    time.sleep(1.5)
+    with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
+    saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
     check("typed characters and ctrl+s go to the agent desktop", saved and "watch 한글" in typed, typed.splitlines()[1][:80] if typed else "")
 
-    with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
     check("ctrl+] again: back to watching, keys stay here", "watch 한글Z" not in after)
+
+    # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
+    c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up
+    c.call("hand_off", reason="nothing to do, press done")
+    time.sleep(1.2)  # the window reads the turn every 0.4 s
+    cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
+    dx, dy = cr.right - 14 - 46, cr.bottom - BAR // 2
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(dx, dy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(dx, dy))
+    r = c.call("hand_off", wait_s=8)[0]
+    note = " ".join(x["text"] for x in r["content"])
+    check("the done button answers the agent's request", "it is your turn again" in note and "without taking control" in note, note[:160])
 finally:
     if watch:
         watch.terminate(); watch.wait(5)

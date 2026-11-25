@@ -28,6 +28,8 @@ const INVOKE_WAIT: Duration = Duration::from_secs(3);
 struct Table {
     next: u32,
     snaps: VecDeque<(u32, Vec<IUIAutomationElement>)>,
+    /// Snapshots up to this one were made before a person had control of the desktop: their refs are void.
+    void: u32,
 }
 
 thread_local! {
@@ -44,6 +46,15 @@ pub fn begin() -> u32 {
         t.snaps.push_back((t.next, Vec::new()));
         t.next
     })
+}
+
+/// A person had control of the desktop: every ref so far is void (what it pointed at may have moved or gone, and
+/// acting on it could undo what the person did).
+pub fn void_all() {
+    TABLE.with_borrow_mut(|t| {
+        t.void = t.next;
+        t.snaps.clear();
+    });
 }
 
 /// Forget what a snapshot collected (ui_tree walks a Chromium window again while it builds its tree).
@@ -75,6 +86,9 @@ pub fn element(r: &str) -> Result<IUIAutomationElement, String> {
 
 fn get(r: &str) -> Result<IUIAutomationElement, String> {
     let (snap, idx) = parse(r).ok_or_else(|| format!("{r:?} is not a ref; refs look like @4.12 and come from ui_tree"))?;
+    if TABLE.with_borrow(|t| snap <= t.void) {
+        return Err(format!("stale ref {r}: it is from before the person had control of the agent desktop; run ui_tree again"));
+    }
     let el = TABLE.with_borrow(|t| t.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1).cloned()));
     let el = el.ok_or_else(|| format!("stale ref {r}: it is not from one of the last {KEEP} ui_tree calls; run ui_tree again"))?;
     // Reading the rectangle fails once the control is gone (UIA_E_ELEMENTNOTAVAILABLE).

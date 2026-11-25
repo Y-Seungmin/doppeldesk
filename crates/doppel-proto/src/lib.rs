@@ -11,7 +11,10 @@
 //! changing the guest writes the screen as Sixel to `live.six` whenever it changes, announced by `live.json`.
 //! When the person at the viewer takes control, their clicks and keys go through `ctl.json` (also created before
 //! boot, overwritten in place, padded to [`INBOX_LEN`]) as a batch of actions with the viewer's own seq; the guest
-//! runs them and answers `ctl-ack.json`, and only then may the viewer write the next batch.
+//! runs them and answers `ctl-ack.json`, and only then may the viewer write the next batch. A viewer in control
+//! says so in its batches (`Control::hold`, at least once a second, with or without input): the agent's requests are
+//! refused meanwhile, until the viewer hands back (`Control::release`) or falls silent. The agent asks for the person
+//! with `Action::HandOff`; whose turn it is goes out in `guest-alive.json` (`Alive::hold`) for the tray and the viewers.
 
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +94,34 @@ pub struct Control {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expires_ms: u64,
     pub actions: Vec<Action>,
+    /// The person at this viewer is in control: the agent's requests are refused until `release`, or until no batch
+    /// has said so for a few seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+    /// The person hands the desktop back: ends their control and answers the agent's request for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release: bool,
+}
+
+/// What the guest writes into `guest-alive.json` every GUEST_BEAT, and at once when `hold` changes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Alive {
+    pub session: u64,
+    /// Whose turn it is, when not the agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+}
+
+/// A turn that is not the agent's: a person in control at a viewer, or the agent waiting for the person it asked for.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Hold {
+    /// A viewer is in control (else the agent asked and waits).
+    pub person: bool,
+    /// What the agent asked the person for, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix time in ms the state began.
+    pub since_ms: u64,
 }
 
 /// The guest's answer: the last control batch it ran.
@@ -272,6 +303,14 @@ pub enum Action {
         value: String,
     },
     ClipboardGet,
+    /// The agent asks for the person (`reason`), takes that back (`cancel`), or with neither asks whose turn it is.
+    /// The one request answered while it is not the agent's turn.
+    HandOff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancel: bool,
+    },
     /// `append`: add to the text already there (the host sends long text in pieces).
     ClipboardSet {
         text: String,
@@ -594,13 +633,23 @@ mod tests {
 
     #[test]
     fn control_round_trip_and_seq_gate() {
-        let c = Control { seq: 2, session: 9, expires_ms: 0, actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }] };
+        let c = Control {
+            seq: 2,
+            session: 9,
+            actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }],
+            ..Default::default()
+        };
+        // A batch from a viewer older than hand-off holds nothing; a keepalive carries no input.
+        let old: Control = serde_json::from_str(r#"{"seq":4,"session":9,"actions":[]}"#).unwrap();
+        assert!(!old.hold && !old.release);
+        let keep = Control { seq: 5, session: 9, hold: true, ..Default::default() };
+        assert_eq!(decode_control(&encode_control(&keep).unwrap(), 4), Some(keep));
         let raw = encode_control(&c).unwrap();
         assert_eq!(raw.len(), INBOX_LEN);
         assert_eq!(decode_control(&raw, 1), Some(c.clone()));
         assert_eq!(decode_control(&raw, 2), None);
         assert_eq!(decode_control(&encode_control(&Control::default()).unwrap(), 0), None);
-        let big = Control { seq: 3, session: 9, expires_ms: 0, actions: vec![Action::TypeText { text: "x".repeat(INBOX_LEN) }] };
+        let big = Control { seq: 3, session: 9, actions: vec![Action::TypeText { text: "x".repeat(INBOX_LEN) }], ..Default::default() };
         assert!(encode_control(&big).is_err());
     }
 

@@ -31,12 +31,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+    SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
     WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, w};
 
-use crate::view::{Source, read_live, refresh, send_control};
+use crate::view::{Say, Source, read_hold, read_live, refresh, send_control};
 use doppel_proto::{Action, Button};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -131,6 +132,22 @@ struct Ctl {
     problem: Option<String>,
     /// A button held down: which, where on the agent desktop, where in the window (to tell a click from a drag).
     press: Option<Press>,
+    /// What this window tells the guest about control with what it sends: holding, or handing back.
+    say: Say,
+    /// Whose turn it is in the session shown when not the agent's (the agent asked for the person, or a person is
+    /// in control), and when that was last read.
+    hold: Option<doppel_proto::Hold>,
+    hold_read: Option<Instant>,
+}
+
+/// The "done" button in the status line while the agent asks for the person: hands back without taking control.
+fn done_rect(area: RECT) -> RECT {
+    RECT { left: area.right - 14 - 92, top: area.bottom - BAR + 5, right: area.right - 14, bottom: area.bottom - 5 }
+}
+
+/// The agent asked for the person and nobody is in control yet.
+fn asked(s: &State) -> Option<&doppel_proto::Hold> {
+    s.ctl.hold.as_ref().filter(|h| !h.person && !s.ctl.on)
 }
 
 /// Button, agent desktop point, window point, double click.
@@ -323,6 +340,20 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         changed = true;
     }
     changed |= control_tick(s);
+    if s.ctl.hold_read.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
+        s.ctl.hold_read = Some(now);
+        let hold = s.shown.as_ref().and_then(|(_, d, l)| read_hold(d, l.session));
+        if hold != s.ctl.hold {
+            // The agent starts asking for the person: make the taskbar button flash (the window may be behind others).
+            let asks = |h: &Option<doppel_proto::Hold>| h.as_ref().is_some_and(|h| !h.person);
+            if asks(&hold) && !asks(&s.ctl.hold) {
+                let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
+                let _ = unsafe { FlashWindowEx(&info) };
+            }
+            s.ctl.hold = hold;
+            changed = true;
+        }
+    }
     let dir = s.shown.as_ref().map(|(_, d, _)| d.clone());
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(AGENT_NAME)).ok()).unwrap_or_default();
@@ -360,12 +391,15 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 == 0xDD && ctrl {
         // Ctrl+]: control only a session on screen that names itself (older helpers do not check where input goes).
         if s.ctl.on {
+            // Leaving control hands the desktop back to the agent.
             s.ctl.on = false;
+            (s.ctl.say.hold, s.ctl.say.release) = (false, true);
             s.ctl.pending.clear();
             s.ctl.press = None;
             s.ctl.problem = None;
         } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
             s.ctl.on = true;
+            (s.ctl.say.hold, s.ctl.say.release) = (true, false);
             s.ctl.problem = None;
             s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
         } else {
@@ -373,10 +407,19 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         }
         return true;
     }
+    let point = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+    if msg == WM_LBUTTONDOWN && asked(s).is_some() {
+        // "Done" without taking control: the person dealt with it some other way, or has nothing to do.
+        let (b, (x, y)) = (done_rect(client(hwnd)), point());
+        if x >= b.left && x < b.right && y >= b.top && y < b.bottom {
+            s.ctl.say.release = true;
+            s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+            return true;
+        }
+    }
     if !s.ctl.on {
         return false;
     }
-    let point = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
     let ctl = |s: &mut State, a: Action| {
         // Typed characters in a row become one type_text.
         if let (Action::TypeText { text }, Some(Action::TypeText { text: last })) = (&a, s.ctl.pending.last_mut()) {
@@ -447,7 +490,11 @@ fn control_tick(s: &mut State) -> bool {
     let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
     if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
         s.ctl.on = false;
+        s.ctl.say = Say::default();
         s.ctl.problem = Some("조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴".into());
+    }
+    if s.ctl.pending_for != here {
+        s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
     }
     if !s.ctl.on {
         s.ctl.pending.clear();
@@ -456,13 +503,15 @@ fn control_tick(s: &mut State) -> bool {
         s.ctl.pending_for = here.clone();
     }
     if let Some((dir, session)) = s.ctl.pending_for.clone()
-        && (s.ctl.on || s.ctl.outstanding.is_some())
+        && (s.ctl.on || s.ctl.outstanding.is_some() || s.ctl.say.release)
     {
-        send_control(&dir, session, &mut s.ctl.pending, &mut s.ctl.outstanding, &mut s.ctl.seq, &mut s.ctl.problem);
+        send_control(&dir, session, &mut s.ctl.pending, &mut s.ctl.outstanding, &mut s.ctl.seq, &mut s.ctl.problem, &mut s.ctl.say);
     }
     if s.ctl.on && s.ctl.problem.is_some() {
-        // An input failed or got no answer: what came after it would land somewhere unexpected.
+        // An input failed or got no answer: what came after it would land somewhere unexpected. Control is lost,
+        // not handed back: the guest notices the silence.
         s.ctl.on = false;
+        s.ctl.say = Say::default();
         s.ctl.pending.clear();
         s.ctl.press = None;
     }
@@ -600,7 +649,10 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         }
 
         let mut bar = RECT { left: area.left, top: area.bottom - BAR, right: area.right, bottom: area.bottom };
-        let bb = CreateSolidBrush(BAR_BG);
+        // The agent asks for the person: the whole line takes its colour (darkened, so the text stays readable),
+        // with the reason and a "done" button at the right end.
+        let asking = asked(s).filter(|_| s.shown.is_some());
+        let bb = CreateSolidBrush(if asking.is_some() { rgb(darker(s.agent.1)) } else { BAR_BG });
         FillRect(dc, &bar, bb);
         let _ = DeleteObject(bb.into());
         bar.left += 14;
@@ -608,12 +660,30 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         if s.shown.is_some() {
             let tag = format!("● {}", s.agent.0);
             let mut m = bar;
-            text(dc, &mut m, &tag, rgb(s.agent.1), false);
+            text(dc, &mut m, &tag, if asking.is_some() { COLORREF(0x00ff_ffff) } else { rgb(s.agent.1) }, false);
             bar.left += bar_width(dc, &tag) + 10;
+        }
+        if asking.is_some() {
+            let b = done_rect(area);
+            let brush = CreateSolidBrush(rgb(s.agent.1));
+            let ob = SelectObject(dc, HGDIOBJ(brush.0));
+            let op = SelectObject(dc, GetStockObject(NULL_PEN));
+            let _ = RoundRect(dc, b.left, b.top, b.right, b.bottom, 10, 10);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            let _ = DeleteObject(brush.into());
+            let mut label = b;
+            text(dc, &mut label, "다 했음", COLORREF(0x00ff_ffff), true);
+            bar.right = b.left - 10;
         }
         let line = match (&s.shown, &s.action) {
             (None, _) => "연결된 에이전트 화면 없음".to_string(),
-            _ if s.ctl.on => "조작 중: 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 보기로 돌아가기".to_string(),
+            _ if s.ctl.on => "조작 중 · 에이전트는 멈춰 있음 · 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 에이전트에게 돌려주기".to_string(),
+            _ if asking.is_some() => format!(
+                "에이전트가 부름: {} · Ctrl+]: 조작 (다시 누르면 돌려줌)",
+                asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)")
+            ),
+            _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => "다른 보기 창에서 사람이 조작 중 · 에이전트는 멈춰 있음".to_string(),
             (Some((name, ..)), None) => format!("{} · 아직 한 일 없음 · Ctrl+]: 조작", place(name)),
             (Some((name, ..)), Some((a, t))) => format!("{} · {} · {} · Ctrl+]: 조작", place(name), describe(a), ago(t.elapsed())),
         };

@@ -115,8 +115,8 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
 
 ## Stop and ask the user
 
-- A sign-in, password, two-factor code, or payment. Never type the user's credentials; they can take over in the
-  viewer (below) and type them themselves.
+- A sign-in, password, two-factor code, robot check or payment. Never type the user's credentials and never try
+  to get past a robot check: hand the desktop over with `hand_off` (below) and let them do it.
 - A permission or administrator prompt, an installer, or anything that changes the system.
 - Sending, posting, buying, deleting: anything that cannot be undone or that others will see, unless the user asked
   for exactly that.
@@ -131,8 +131,26 @@ The user can watch your desktop live in Windows Terminal (1.22 or newer):
 doppel view
 ```
 
-`Ctrl+]` there hands their clicks and keys to your desktop and back. Mention it when a task is long, when you need
-them to sign in, or when they want to see what you did.
+or in a window of its own with `doppel watch`. `Ctrl+]` there hands their clicks and keys to your desktop, and
+`Ctrl+]` again hands it back to you. Mention it when a task is long or when they want to see what you did.
+
+### Taking turns: `hand_off`
+
+You and the user never act at the same time. While it is their turn, every tool except `hand_off` is refused and
+you cannot look either (they may be typing a password).
+
+- When something on your desktop is theirs to do, call `hand_off` with `reason`: one sentence they can act on
+  ("sign in to the mail account in the Edge window"). It answers at once; the reason shows in their viewer and as
+  a tray notice. Then tell the user in your reply what you need and that they finish with Ctrl+] (or the done
+  button), and either end your turn or wait with `hand_off` and `wait_s` (up to 50 s per call; call it again to
+  keep waiting).
+- When they hand back, the reply carries a note: how long they had control, which windows changed, and that refs
+  from before are void. Look again (`ui_tree` or `screenshot`) before you act, and leave what they did as it is:
+  do not retype a field they filled or reopen what they closed.
+- The user can also take control unasked. You then get "the person has control of the agent desktop": wait with
+  `hand_off` and `wait_s`, do not retry the refused call in a loop.
+- `hand_off` with `cancel: true` takes your request back when you no longer need them.
+- Do not hand off what you can do yourself, and do not hand off because a dialog appeared: read it first.
 
 ## Never
 
@@ -151,6 +169,8 @@ them to sign in, or when they want to see what you did.
 | `an open menu here lists no items` (ui_tree) | Some old menus hide their items from UI Automation: read the menu on a `screenshot`, then `key` `down` / `up` and `enter`. Open menus, drop-downs and context menus are otherwise listed first in `ui_tree`. |
 | `ui_tree` shows only a frame for a browser or Electron window | It is still building its tree; call `ui_tree` again or use `find`. |
 | `stopped at the node limit` | Use `find`, a smaller `depth` or a more specific `window`. |
+| `the person has control of the agent desktop` / `waiting for the person` | It is the user's turn: `hand_off` with `wait_s` waits for the hand-back; nothing else works meanwhile. |
+| `stale ref ...: it is from before the person had control` | The user used the desktop since: `ui_tree` again. |
 | `no reply from the agent desktop` | The session is gone or hung: `session_stop`, then `session_start`. |
 | `an earlier Windows Sandbox is still shutting down or stuck` | Wait a minute and retry once; if it stays, tell the user (a restart clears it) and offer `backend: "hidden"`. |
 

@@ -68,6 +68,15 @@ struct Session {
     /// When its guest wrote ready.json: a session stopped and started again in the same folder between two scans
     /// is a new session.
     ready: SystemTime,
+    /// Whose turn it is when not the agent's: it asked for the person, or a person is in control at a viewer.
+    hold: Option<doppel_proto::Hold>,
+}
+
+impl Session {
+    /// What the agent asked the person for, while it waits and nobody has taken control yet.
+    fn asks(&self) -> Option<&str> {
+        self.hold.as_ref().filter(|h| !h.person).map(|h| h.reason.as_deref().unwrap_or_default())
+    }
 }
 
 impl Session {
@@ -81,6 +90,9 @@ struct State {
     sessions: Vec<Session>,
     /// Sessions (folder, start) already announced or there when the tray started, so each is announced once.
     known: Vec<(PathBuf, SystemTime)>,
+    /// Sessions whose request for the person was already announced; one that stops asking and asks again is
+    /// announced again.
+    asking: Vec<(PathBuf, SystemTime)>,
     look: Option<((u8, u8, u8), bool)>,
     icon: Option<HICON>,
     tip: String,
@@ -100,7 +112,7 @@ pub fn run() -> Result<(), String> {
         }
         let _ = FreeConsole();
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
-        let mut st = State { local, sessions: Vec::new(), known: Vec::new(), look: None, icon: None, tip: String::new() };
+        let mut st = State { local, sessions: Vec::new(), known: Vec::new(), asking: Vec::new(), look: None, icon: None, tip: String::new() };
         st.sessions = scan(&st.local);
         st.known = st.sessions.iter().map(Session::key).collect();
         STATE.with_borrow_mut(|s| *s = Some(st));
@@ -212,6 +224,7 @@ fn remove_icon(hwnd: HWND) {
 fn tick(hwnd: HWND) {
     let mut notice: Option<(String, String)> = None;
     let mut announced: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut called: Vec<(PathBuf, SystemTime)> = Vec::new();
     let mut nid = base_data(hwnd);
     STATE.with_borrow_mut(|s| {
         let Some(s) = s.as_mut() else { return };
@@ -221,6 +234,14 @@ fn tick(hwnd: HWND) {
             notice = Some(announce(&fresh));
             announced = fresh.iter().map(|x| x.key()).collect();
         }
+        // An agent asking for the person is announced whatever the setting for new sessions: it is a request, and
+        // it comes before the news.
+        let calls: Vec<&Session> = s.sessions.iter().filter(|x| x.asks().is_some() && !s.asking.contains(&x.key())).collect();
+        if !calls.is_empty() {
+            notice = Some(call_notice(&calls));
+            called = calls.iter().map(|x| x.key()).collect();
+        }
+        s.asking = s.sessions.iter().filter(|x| x.asks().is_some()).map(|x| x.key()).collect();
         // Keep a session's key while its folder still holds the same start, even if its guest paused a while; a
         // session started again in the same folder has a new start. One without a name yet is announced once it has one.
         let mut known: Vec<(PathBuf, SystemTime)> = s.known.iter().filter(|(d, t)| modified(&d.join(doppel_proto::READY_NAME)) == Some(*t)).cloned().collect();
@@ -262,6 +283,7 @@ fn tick(hwnd: HWND) {
         STATE.with_borrow_mut(|s| {
             if let Some(s) = s.as_mut() {
                 s.known.retain(|d| !announced.contains(d));
+                s.asking.retain(|d| !called.contains(d));
             }
         });
     }
@@ -286,6 +308,19 @@ fn announce(fresh: &[&Session]) -> (String, String) {
         [one] => (format!("{}가 자기 데스크탑을 열었음", one.agent), format!("{} · 눌러서 보기 창 열기", one.backend)),
         _ => (format!("에이전트 {}개가 자기 데스크탑을 열었음", fresh.len()), "눌러서 보기 창 열기".into()),
     }
+}
+
+/// The notice for agents that just started asking for the person.
+fn call_notice(calls: &[&Session]) -> (String, String) {
+    match calls {
+        [one] => (format!("{}가 부름", one.agent), format!("{} · 눌러서 보기 창 열기", short(one.asks().unwrap_or_default(), 120))),
+        _ => (format!("에이전트 {}개가 부름", calls.len()), "눌러서 보기 창 열기".into()),
+    }
+}
+
+/// `text` cut to `n` characters, with an ellipsis when something was cut.
+fn short(text: &str, n: usize) -> String {
+    if text.chars().count() <= n { text.to_string() } else { format!("{}…", text.chars().take(n).collect::<String>()) }
 }
 
 fn menu(hwnd: HWND, pt: POINT) {
@@ -385,7 +420,8 @@ fn scan(local: &Path) -> Vec<Session> {
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .map(|d| d.as_millis() as u64);
         let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
-        out.push(Session { dir, backend, agent, colour, idle, named, ready });
+        let hold = crate::view::read_alive(&dir).and_then(|a| a.hold);
+        out.push(Session { dir, backend, agent, colour, idle, named, ready, hold });
     }
     out
 }
@@ -419,6 +455,10 @@ fn read_small(path: &Path) -> String {
 
 /// The icon's colour and whether it is strong: the colour of the agent that acted last, strong while one works.
 fn look(sessions: &[Session]) -> ((u8, u8, u8), bool) {
+    // An agent waiting for the person comes first: its colour, strong for as long as it waits.
+    if let Some(s) = sessions.iter().find(|s| s.asks().is_some()) {
+        return (s.colour, true);
+    }
     match sessions.iter().min_by_key(|s| s.idle.unwrap_or(u64::MAX)) {
         None => (GREY, false),
         Some(s) => (s.colour, s.idle.is_some_and(|i| i < BUSY.as_millis() as u64)),
@@ -436,6 +476,11 @@ fn ago(secs: u64) -> String {
 }
 
 fn session_line(s: &Session) -> String {
+    match &s.hold {
+        Some(h) if h.person => return format!("{} · {} · 사람이 조작 중 (에이전트는 멈춤)", s.agent, s.backend),
+        Some(h) => return format!("{} · {} · 사람을 기다림: {}", s.agent, s.backend, short(h.reason.as_deref().unwrap_or_default(), 40)),
+        None => {}
+    }
     let when = match s.idle {
         Some(i) if i < BUSY.as_millis() as u64 => format!("작업 중 · {} 동작", ago(i / 1000)),
         Some(i) => format!("조용함 · 마지막 동작 {}", ago(i / 1000)),
@@ -446,6 +491,10 @@ fn session_line(s: &Session) -> String {
 
 fn tip(sessions: &[Session]) -> String {
     let busy = sessions.iter().filter(|s| s.idle.is_some_and(|i| i < BUSY.as_millis() as u64)).count();
+    let calls = sessions.iter().filter(|s| s.asks().is_some()).count();
+    if calls > 0 {
+        return format!("doppeldesk · 세션 {}개, 사람을 기다리는 세션 {calls}개", sessions.len());
+    }
     match (sessions.len(), busy) {
         (0, _) => "doppeldesk · 돌고 있는 세션 없음".into(),
         (n, 0) => format!("doppeldesk · 세션 {n}개, 모두 조용함"),
@@ -619,7 +668,24 @@ mod tests {
     /// `idle` in seconds.
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
-        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true, ready: SystemTime::UNIX_EPOCH }
+        Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true, ready: SystemTime::UNIX_EPOCH, hold: None }
+    }
+
+    #[test]
+    fn a_session_that_asks_for_the_person_shows_and_is_announced() {
+        let mut a = session("codex", Some(600));
+        a.hold = Some(doppel_proto::Hold { person: false, reason: Some("메일 계정에 로그인해 줘".into()), since_ms: 0 });
+        assert_eq!(session_line(&a), "Codex · 숨은 데스크탑 · 사람을 기다림: 메일 계정에 로그인해 줘");
+        assert_eq!(call_notice(&[&a]), ("Codex가 부름".to_string(), "메일 계정에 로그인해 줘 · 눌러서 보기 창 열기".to_string()));
+        let busy = session("claude-code", Some(1));
+        assert_eq!(look(&[busy.clone(), a.clone()]), (a.colour, true), "the one that waits for the person wins the icon");
+        assert_eq!(tip(&[busy.clone(), a.clone()]), "doppeldesk · 세션 2개, 사람을 기다리는 세션 1개");
+        assert_eq!(call_notice(&[&a, &a]).0, "에이전트 2개가 부름");
+        // A person in control: no call any more, and the line says who drives.
+        a.hold = Some(doppel_proto::Hold { person: true, reason: None, since_ms: 0 });
+        assert_eq!(session_line(&a), "Codex · 숨은 데스크탑 · 사람이 조작 중 (에이전트는 멈춤)");
+        assert!(a.asks().is_none());
+        assert_eq!(short("abcdef", 3), "abc…");
     }
 
     #[test]

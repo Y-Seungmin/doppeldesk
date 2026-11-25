@@ -30,6 +30,30 @@ const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1006l";
 /// A control batch the guest has not answered by then is dropped (the session went away).
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a viewer in control says so when it has no input to send (the guest takes a control it has not heard
+/// of for 5 s for gone).
+const HOLD_BEAT: Duration = Duration::from_secs(1);
+
+/// What a viewer says about its person's control with the batches it sends.
+#[derive(Default)]
+pub(crate) struct Say {
+    /// In control: said with every batch, and with an empty one when none went out for HOLD_BEAT.
+    pub(crate) hold: bool,
+    /// Hand the desktop back to the agent: said once, then cleared.
+    pub(crate) release: bool,
+    last: Option<Instant>,
+}
+
+/// Whose turn it is in a session when not the agent's (`guest-alive.json`). None also for another session's file.
+pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_proto::Hold> {
+    let alive = read_alive(dir)?;
+    alive.hold.filter(|_| alive.session == session)
+}
+
+/// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced.
+pub(crate) fn read_alive(dir: &std::path::Path) -> Option<doppel_proto::Alive> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?).ok()
+}
 
 struct Console {
     input: HANDLE,
@@ -190,6 +214,9 @@ pub fn run() -> Result<(), String> {
     let mut outstanding: Option<(u64, Instant)> = None;
     let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     let mut problem: Option<String> = None;
+    let mut say = Say::default();
+    // Whose turn it is in the session on screen, when not the agent's.
+    let mut hold: Option<doppel_proto::Hold> = None;
     let viewer_id = doppel_proto::fresh_id();
     let mut pressed = None;
     loop {
@@ -207,6 +234,8 @@ pub fn run() -> Result<(), String> {
                         continue;
                     }
                     control = !control;
+                    // In control the agent is stopped; leaving control hands the desktop back to it.
+                    (say.hold, say.release) = (control, !control);
                     con.write(if control { MOUSE_ON } else { MOUSE_OFF });
                     // Whatever was typed before ctrl+] in this same read, and anything not sent yet, is dropped.
                     forward.clear();
@@ -236,14 +265,16 @@ pub fn run() -> Result<(), String> {
         if let Some((dir, session)) = pending_for.clone()
             && shown_live.as_ref().is_some_and(|(d, l)| *d == dir && l.session == session)
         {
-            send_control(&dir, session, &mut pending, &mut outstanding, &mut ctl_seq, &mut problem);
+            send_control(&dir, session, &mut pending, &mut outstanding, &mut ctl_seq, &mut problem, &mut say);
         } else {
             pending.clear();
+            say.release = false; // there is no session on screen to hand back to
         }
         // An input failed or got no answer: what was typed after it would land somewhere unexpected. Stop and let the
         // person look and take control again.
         if control && problem.is_some() {
             control = false;
+            say = Say::default(); // lost, not handed back: the guest notices the silence
             con.write(MOUSE_OFF);
             pending.clear();
             pressed = None;
@@ -266,6 +297,7 @@ pub fn run() -> Result<(), String> {
             for s in &sources {
                 beat_into(&s.dir, false, viewer_id, &encode_view(&v));
             }
+            hold = shown_live.as_ref().and_then(|(d, l)| read_hold(d, l.session));
         }
         // Show the session already on screen; switch only when it has gone quiet and another one shows frames. While
         // the person has control, never switch: their clicks and keys must not land on another desktop.
@@ -274,6 +306,7 @@ pub fn run() -> Result<(), String> {
             // The controlled session went away: drop what was still to be sent to it and go back to watching, so the
             // next key cannot reach whatever session shows up next.
             control = false;
+            say = Say::default();
             con.write(MOUSE_OFF);
             problem = Some("the session you controlled went away; back to watching".into());
             pending.clear();
@@ -306,6 +339,7 @@ pub fn run() -> Result<(), String> {
             // Same folder, new session (stopped and started again): what the person was controlling is gone.
             if control && shown_live.as_ref().is_some_and(|(d, old)| *d == dir && old.session != l.session) {
                 control = false;
+                say = Say::default();
                 con.write(MOUSE_OFF);
                 problem = Some("the session you controlled was restarted; back to watching".into());
                 pending.clear();
@@ -329,7 +363,15 @@ pub fn run() -> Result<(), String> {
                 let still = if quiet >= 5 { format!(", no change for {quiet} s") } else { String::new() };
                 let lost = problem.as_ref().map_or(String::new(), |p| format!(" ({p})"));
                 if control {
-                    format!("doppeldesk view: CONTROL of the {name}: your clicks and keys go to it{lost}.  ctrl+]: back to watching")
+                    format!("doppeldesk view: CONTROL of the {name}, the agent is stopped: your clicks and keys go to it{lost}.  ctrl+]: hand back to the agent")
+                } else if let Some(h) = &hold {
+                    match (h.person, &h.reason) {
+                        (true, _) => format!("doppeldesk view: {name}: a person at another viewer has control, the agent is stopped{lost}.  q: quit"),
+                        (false, reason) => format!(
+                            "doppeldesk view: the agent asks for you: {}{lost}.  ctrl+]: take control (again: hand back)  q: quit",
+                            reason.as_deref().unwrap_or("(no reason given)")
+                        ),
+                    }
                 } else {
                     format!("doppeldesk view: {name}, frame {frame}{still}{lost}.  q: quit  ctrl+]: take control")
                 }
@@ -356,6 +398,7 @@ pub(crate) fn send_control(
     outstanding: &mut Option<(u64, Instant)>,
     seq: &mut u64,
     problem: &mut Option<String>,
+    say: &mut Say,
 ) {
     if let Some((s, t)) = *outstanding {
         let ack: Option<ControlAck> = std::fs::read_to_string(dir.join(CTL_ACK_NAME)).ok().and_then(|t| serde_json::from_str(&t).ok());
@@ -375,21 +418,30 @@ pub(crate) fn send_control(
             return;
         }
     }
+    // Nothing to send: no input, no hand-back, and (in control) the guest heard from this viewer not long ago.
+    let heard = say.last.is_some_and(|t| t.elapsed() < HOLD_BEAT);
+    if pending.is_empty() && !say.release && (!say.hold || heard) {
+        return;
+    }
     // As much as fits in the file; a single action too big for it (a huge paste) is dropped.
     let mut n = pending.len();
-    while n > 0 {
+    loop {
         let expires_ms = doppel_proto::now_ms() + CONTROL_TIMEOUT.as_millis() as u64;
-        let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec() };
+        // The hand-back goes with the last of the input, so nothing typed before it runs after it.
+        let release = say.release && n == pending.len();
+        let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec(), hold: say.hold, release };
         match encode_control(&batch) {
             Ok(raw) => {
                 if write_in_place(&dir.join(CTL_NAME), &raw).is_ok() {
                     *seq += 1;
                     *outstanding = Some((*seq, Instant::now()));
                     pending.drain(..n);
+                    say.last = Some(Instant::now());
+                    say.release &= !release;
                 }
                 return;
             }
-            Err(_) if n == 1 => {
+            Err(_) if n <= 1 => {
                 pending.clear(); // the rest came after it
                 *problem = Some("an input too big to send was dropped".into());
                 return;

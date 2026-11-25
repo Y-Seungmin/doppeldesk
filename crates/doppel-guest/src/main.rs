@@ -17,6 +17,7 @@ mod input;
 mod launch;
 mod refs;
 mod live;
+mod hold;
 mod sixel;
 mod ui_tree;
 mod window_ctl;
@@ -29,9 +30,90 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use doppel_proto::{
-    Action, CTL_ACK_NAME, CTL_NAME, ControlAck, INBOX_NAME, Inbox, READY_NAME, Response, decode_control, decode_inbox,
-    response_name,
+    Action, CTL_ACK_NAME, CTL_NAME, ControlAck, INBOX_NAME, Inbox, READY_NAME, Request, Response, decode_control,
+    decode_inbox, response_name,
 };
+
+/// Whose turn it is when not the agent's, as last published in `guest-alive.json` (the beat thread repeats it).
+static HOLD: std::sync::Mutex<Option<doppel_proto::Hold>> = std::sync::Mutex::new(None);
+
+fn beat(dir: &Path, session: u64) {
+    let hold = HOLD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    put(dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::to_value(doppel_proto::Alive { session, hold }).unwrap_or_default());
+}
+
+/// Tell the tray and the viewers at once when the turn changes (they would see it up to a beat late otherwise).
+fn publish(dir: &Path, session: u64, turns: &hold::Turns) {
+    let now = turns.info();
+    let changed = {
+        let mut last = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
+    if changed {
+        beat(dir, session);
+    }
+}
+
+/// A person's turn ended. Refs from before their control are void; when the agent may act again, it gets a note
+/// with what changed meanwhile.
+fn person_back(turns: &mut hold::Turns, before: &mut Option<changes::Snap>, back: hold::Back) {
+    if back.held_ms.is_some() {
+        refs::void_all();
+    }
+    if back.waiting {
+        return; // the agent's request is still open: the story is told when that ends
+    }
+    let changed = before.take().map(|b| changes::diff(&b, &changes::snap())).unwrap_or_default();
+    turns.set_note(hold::note(&back, &changed));
+}
+
+/// One request of the agent's: hand_off is answered whatever the turn, the rest only when it is the agent's.
+fn agent(dir: &Path, req: Request, hidden: bool, turns: &mut hold::Turns, before: &mut Option<changes::Snap>) -> Response {
+    let now = doppel_proto::now_ms();
+    if let Action::HandOff { reason, cancel } = &req.action {
+        if *cancel {
+            turns.cancel();
+            if turns.info().is_none() {
+                *before = None;
+            }
+        } else if let Some(r) = reason {
+            turns.ask(r, now);
+            before.get_or_insert_with(changes::snap);
+        }
+        let mut res = Response { seq: req.seq, ok: true, ..Default::default() };
+        let info = turns.info();
+        let state = match &info {
+            Some(h) if h.person => "person",
+            Some(_) => "asked",
+            None => "agent",
+        };
+        res.data.insert("state".into(), state.into());
+        if let Some(h) = info {
+            res.data.insert("since_s".into(), (now.saturating_sub(h.since_ms) / 1000).into());
+            if let Some(r) = h.reason {
+                res.data.insert("reason".into(), r.into());
+            }
+        }
+        if let Some(n) = turns.note() {
+            res.data.insert("person".into(), n.into());
+        }
+        return res;
+    }
+    if let Some(why) = turns.refusal(now) {
+        return Response { seq: req.seq, ok: false, error: Some(why), ..Default::default() };
+    }
+    let acting = hold::acts(&req.action);
+    let mut res = handle(dir, req.seq, req.action, hidden, req.expires_ms);
+    if let Some(n) = turns.note() {
+        res.data.insert("person".into(), n.into());
+    }
+    if acting && res.ok {
+        turns.acted();
+    }
+    res
+}
 
 const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
 
@@ -66,7 +148,7 @@ fn main() {
         let dir = dir.clone();
         std::thread::spawn(move || {
             loop {
-                put(&dir, doppel_proto::GUEST_ALIVE_NAME, &serde_json::json!({ "session": session }));
+                beat(&dir, session);
                 std::thread::sleep(doppel_proto::GUEST_BEAT);
             }
         });
@@ -75,7 +157,14 @@ fn main() {
     // not run again; only posting is retried, until it works or the host moves on to a newer request.
     let mut unsent: Option<Response> = None;
     let mut unsent_ack: Option<ControlAck> = None;
+    // Whose turn it is, and the windows as they were when it stopped being the agent's.
+    let mut turns = hold::Turns::default();
+    let mut before: Option<changes::Snap> = None;
     loop {
+        if let Some(back) = turns.tick(doppel_proto::now_ms()) {
+            person_back(&mut turns, &mut before, back);
+        }
+        publish(&dir, session, &turns);
         if let Some(res) = unsent.take()
             && !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default())
         {
@@ -96,11 +185,13 @@ fn main() {
                         let error = Some("expired before it could run (the agent desktop was busy); nothing was done".to_string());
                         Some(Response { seq: req.seq, ok: false, error, ..Default::default() })
                     } else {
-                        Some(handle(&dir, req.seq, req.action, hidden, req.expires_ms))
+                        Some(agent(&dir, req, hidden, &mut turns, &mut before))
                     }
                 }
                 Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
             };
+            // The turn as the reply leaves it is out before the reply is: whoever reads both sees them agree.
+            publish(&dir, session, &turns);
             if let Some(res) = reply {
                 done = res.seq;
                 if !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default()) {
@@ -115,6 +206,8 @@ fn main() {
             let mut error = None;
             if c.session != session {
                 error = Some("that input was meant for an earlier session; nothing was run".to_string());
+            } else if c.hold && turns.hold(doppel_proto::now_ms()) {
+                before.get_or_insert_with(changes::snap);
             }
             for (i, a) in c.actions.into_iter().enumerate().filter(|_| c.session == session) {
                 let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
@@ -129,6 +222,13 @@ fn main() {
                     break;
                 }
             }
+            if c.session == session
+                && c.release
+                && let Some(back) = turns.release(doppel_proto::now_ms())
+            {
+                person_back(&mut turns, &mut before, back);
+            }
+            publish(&dir, session, &turns);
             ctl_done = c.seq;
             let ack = ControlAck { seq: c.seq, error };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
@@ -178,7 +278,8 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         _ => {} // ClickRef and SetValue note themselves, with the control's place and name
     }
     let outcome: Result<(), String> = match action {
-        Action::Ping => Ok(()),
+        // hand_off is answered before this (see `agent`); a viewer cannot send one.
+        Action::Ping | Action::HandOff { .. } => Ok(()),
         Action::Screenshot { scale, quality, region, window } => {
             let name = doppel_proto::shot_name(seq);
             let tmp = dir.join(format!(".tmp-{name}"));

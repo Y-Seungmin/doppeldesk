@@ -451,6 +451,43 @@ pub struct ClipboardSetArgs {
     pub text: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct HandOffArgs {
+    /// What you need the person to do, in a sentence they can act on ("sign in to the mail account in Edge").
+    /// Shown to them in doppel watch and the tray.
+    pub reason: Option<String>,
+    /// Take your request back.
+    pub cancel: Option<bool>,
+    /// Wait up to this many seconds (at most 50) for the hand-back before answering. Default 0: answer at once.
+    pub wait_s: Option<u32>,
+}
+
+/// The longest reason passed on (it has to fit a tray balloon and a status line).
+const REASON_MAX: usize = 200;
+
+/// What hand_off answers, from the guest's last word on whose turn it is.
+fn hand_off_text(d: &serde_json::Map<String, serde_json::Value>, cancel: bool, waited_s: u64) -> String {
+    let since = d.get("since_s").and_then(|s| s.as_u64()).unwrap_or(0);
+    let reason = d.get("reason").and_then(|r| r.as_str());
+    let still = if waited_s > 0 { format!(", still so after waiting {waited_s} s") } else { String::new() };
+    match d.get("state").and_then(|s| s.as_str()).unwrap_or("agent") {
+        "asked" => format!(
+            "asked the person: {} (waiting for {since} s{still}). It shows in doppel watch and the tray. Until they hand \
+             back, every other tool is refused and nothing can be read: tell the user what you need and end your turn, or \
+             call hand_off with wait_s to wait",
+            reason.unwrap_or_default()
+        ),
+        "person" => format!(
+            "the person has control of the agent desktop (for {since} s{}{still}). Every other tool is refused until they \
+             hand back: call hand_off with wait_s to wait, or end your turn",
+            reason.map(|r| format!("; you asked: {r}")).unwrap_or_default()
+        ),
+        _ if cancel => "request taken back: it is your turn".to_string(),
+        _ if d.contains_key("person") => "it is your turn again".to_string(),
+        _ => "it is your turn: nobody has control of the agent desktop and nothing is asked of the person".to_string(),
+    }
+}
+
 /// Set by the user in the MCP server's environment to pick what backend "auto" means: hidden, sandbox or auto.
 const BACKEND_ENV: &str = "DOPPEL_BACKEND";
 
@@ -845,6 +882,32 @@ Office cannot be separated this way; use the Sandbox backend for them. Not neede
     }
 
     #[tool(
+        description = "Hand the agent desktop to the person at the computer for what is theirs to do (a sign-in, a robot check, a choice only they can make), or wait for a person who took control. With reason: asks and answers at once; the reason shows in doppel watch and the tray. While it is the person's turn every other tool is refused and nothing can be read (they may be typing a password): tell the user what you need and end your turn, or call hand_off again with wait_s (up to 50) to wait. When they hand back, the reply says what changed: look again before acting and leave what they did as it is. cancel=true takes the request back. Do not use it for what you can do yourself."
+    )]
+    async fn hand_off(&self, Parameters(a): Parameters<HandOffArgs>) -> CallToolResult {
+        let reason = a.reason.map(|r| r.trim().chars().take(REASON_MAX).collect::<String>()).filter(|r| !r.is_empty());
+        let cancel = a.cancel.unwrap_or(false);
+        if cancel && reason.is_some() {
+            return fail("give a reason to ask, or cancel=true to take the request back, not both");
+        }
+        let wait = Duration::from_secs(a.wait_s.unwrap_or(0).min(50) as u64);
+        let t0 = Instant::now();
+        let mut action = Action::HandOff { reason, cancel };
+        loop {
+            let r = match self.ask(action, Duration::from_secs(20)).await {
+                Ok((r, _)) => r,
+                Err(e) => return fail(e),
+            };
+            let mine = r.data.get("state").and_then(|s| s.as_str()).is_none_or(|s| s == "agent");
+            if mine || t0.elapsed() >= wait {
+                return done(hand_off_text(&r.data, cancel, wait.as_secs()));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            action = Action::HandOff { reason: None, cancel: false };
+        }
+    }
+
+    #[tool(
         description = "UI Automation tree of a window on the agent desktop, one control per indented line: @ref (for click and set_value; valid for the last 4 ui_tree calls), role, \"name\", id=, value=, disabled/offscreen, [x,y,w,h] in the pixels click takes. Empty layout containers are folded; offscreen controls (scrolled away) are left out and counted unless offscreen=true; links show no URL. With find=\"text\" it lists only matching controls from the whole window, offscreen ones too. Prefer it over guessing coordinates from a screenshot.",
         annotations(read_only_hint = true)
     )]
@@ -963,7 +1026,7 @@ impl ServerHandler for Doppel {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("doppeldesk", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch.",
+                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch. For what only the person can do there (a sign-in, a robot check), ask with hand_off.",
             )
     }
 }
@@ -971,6 +1034,21 @@ impl ServerHandler for Doppel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hand_off_answers_by_state() {
+        let d = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let asked = hand_off_text(&d(serde_json::json!({"state": "asked", "since_s": 0, "reason": "sign in to the mail account"})), false, 0);
+        assert!(asked.starts_with("asked the person: sign in to the mail account (waiting for 0 s). It shows in doppel watch"), "{asked}");
+        let waited = hand_off_text(&d(serde_json::json!({"state": "asked", "since_s": 31, "reason": "sign in"})), false, 30);
+        assert!(waited.starts_with("asked the person: sign in (waiting for 31 s, still so after waiting 30 s)."), "{waited}");
+        let person = hand_off_text(&d(serde_json::json!({"state": "person", "since_s": 4, "reason": "sign in"})), false, 0);
+        assert!(person.starts_with("the person has control of the agent desktop (for 4 s; you asked: sign in)."), "{person}");
+        assert_eq!(hand_off_text(&d(serde_json::json!({"state": "agent"})), true, 0), "request taken back: it is your turn");
+        // Handed back: the story is the note the guest sent along (added to the reply as any note is).
+        assert_eq!(hand_off_text(&d(serde_json::json!({"state": "agent", "person": "the person had control..."})), false, 20), "it is your turn again");
+        assert!(hand_off_text(&d(serde_json::json!({"state": "agent"})), false, 0).starts_with("it is your turn: nobody has control"));
+    }
 
     #[test]
     fn per_pixel_uses_the_sizes_returned() {

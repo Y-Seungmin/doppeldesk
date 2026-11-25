@@ -25,6 +25,14 @@ corner brackets close in on what it is about to click. **Ctrl+]** takes control:
 your keys in the window go to the agent desktop (a frame round the picture shows it), until Ctrl+] again. Use it for
 what the agent leaves to you, such as a sign-in or a "are you a robot" check.
 
+The agent and you take turns. While you are in control the agent is stopped: every tool of its is refused and it
+cannot look at the desktop either, so a password you type stays yours. Ctrl+] again hands the desktop back, and the
+agent is told how long you had it and which windows changed. The agent can ask for you first (its `hand_off` tool):
+the bottom line of the window then turns the agent's colour and shows what it needs, the tray shows a notice, and
+the agent waits until you hand back, with Ctrl+] after taking control or with the "다 했음" (done) button if there
+was nothing to do. If the window is closed while you are in control, the agent gets its turn back after 5 seconds
+(a request of its stays open).
+
 To watch inside a terminal instead (with the same Ctrl+] control):
 
 ```
@@ -34,8 +42,8 @@ doppel view
 Run it in Windows Terminal 1.22 or newer (or any Sixel terminal) while an agent has a session open: the agent's
 desktop appears in the terminal and follows along, a new picture only when something changed (at most four a
 second). `q` quits. It starts watching only. **Ctrl+]** takes control: your clicks (left, right, middle), drags,
-the wheel and your keys go to the agent desktop (a click or drag is sent when you let go of the button), until Ctrl+] again; the status line says which mode is on. The agent
-keeps working through MCP meanwhile, so agree who is driving. Colours are reduced to 216, so
+the wheel and your keys go to the agent desktop (a click or drag is sent when you let go of the button), until Ctrl+] again; the status line says which mode is on, and shows what the agent asks you for. The agent
+is stopped while you are in control, as with `doppel watch`. Colours are reduced to 216, so
 it is for following along, not for reading fine print; the agent's own screenshots are full-quality JPEG.
 
 To keep an eye on the agents without a window open:
@@ -47,9 +55,10 @@ doppel tray
 puts an icon in the notification area. Its colour says what is going on: the colour of the agent that acted last
 while it works, lighter once it has gone quiet, and a grey outline when no agent has a session. A click opens the
 `doppel watch` window (or brings it forward); the menu lists the sessions with their agent, backend and when each
-last acted, and has switches for a notice when a new session starts and for starting the tray when Windows starts
+last acted (or that it waits for you, or that you are in control), and has switches for a notice when a new session starts and for starting the tray when Windows starts
 (a `doppeldesk` entry under the user's Run key). Sessions belong to the agents' MCP servers, so the tray only
-watches; it never stops one. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
+watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
+also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
 
 ## Launching apps on the hidden desktop
@@ -86,7 +95,7 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
 
 ## v1 tools
 
-`session_start`, `session_stop`, `screenshot`, `click` (at a point, or by `ref` from `ui_tree`), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`
+`session_start`, `session_stop`, `screenshot`, `click` (at a point, or by `ref` from `ui_tree`), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
 
 ## Layout
 
@@ -99,6 +108,7 @@ scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_
 scripts/view_frames.py   the viewer's frames, without a terminal
 scripts/view_control.py  control from doppel view, run inside a pseudo console (ConPTY)
 scripts/watch_control.py control from the doppel watch window
+scripts/handoff.py       the agent and the person taking turns (hand_off, hold, hand-back), with a stand-in viewer
 scripts/tray.py          the tray icon: its menu, a click opening the viewer, quitting
 scripts/viewers_both.py  several viewers of both kinds on one session
 scripts/mcp_dialog.py    a Save As dialog driven through MCP
