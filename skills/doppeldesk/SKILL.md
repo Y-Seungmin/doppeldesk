@@ -62,7 +62,10 @@ Keyboard shortcuts beat hunting for small targets: `ctrl+l` then a URL in a brow
 move between fields, `alt+f4` to close.
 
 **Screenshot pixels**: `screenshot` with `scale: 0.5` returns a half-size image, but `click` and every rectangle
-stay in full-size pixels, so double what you read off a half-size image. A smaller `scale` saves tokens when you
+stay in full-size pixels, so double what you read off a half-size image. To look closely at one spot or window cheaply, ask for
+`region: [x, y, w, h]` (screen pixels) or `window: "title"` (both: region relative to the window): it comes at full
+resolution, and the reply names the screen rectangle returned (clamped to the screen when the region ran over), so a
+point on the image is that rectangle's corner plus its offset. A smaller `scale` saves tokens when you
 only need to see the layout.
 
 ## Starting programs

@@ -179,11 +179,20 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
     }
     let outcome: Result<(), String> = match action {
         Action::Ping => Ok(()),
-        Action::Screenshot { scale, quality } => {
+        Action::Screenshot { scale, quality, region, window } => {
             let name = doppel_proto::shot_name(seq);
             let tmp = dir.join(format!(".tmp-{name}"));
-            capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80), hidden)
-                .map_err(|e| e.to_string())
+            capture::crop_for(region, window.as_deref())
+                .and_then(|crop| {
+                    if let Some(c) = &crop {
+                        res.data.insert("region".into(), c.rect.to_vec().into());
+                        if let Some(asked) = c.asked {
+                            res.data.insert("asked".into(), asked.to_vec().into());
+                        }
+                    }
+                    capture::screenshot_jpeg(&tmp, scale.unwrap_or(1.0).clamp(0.1, 1.0), quality.unwrap_or(80), hidden, crop.map(|c| c.rect))
+                        .map_err(|e| e.to_string())
+                })
                 .and_then(|shot| {
                     fs::rename(&tmp, dir.join(&name)).map_err(|e| e.to_string())?;
                     let d = &mut res.data;

@@ -367,6 +367,11 @@ pub struct ScreenshotArgs {
     pub scale: Option<f64>,
     /// JPEG quality 1-100, default 80.
     pub quality: Option<u8>,
+    /// Only this part, [x, y, w, h] in the pixels click takes (relative to the window's top-left when window is
+    /// given). Clamped to the screen (or window); the reply gives the rectangle returned.
+    pub region: Option<[i32; 4]>,
+    /// Only this window (part of its title). Refused when it is minimized or hidden.
+    pub window: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
@@ -675,13 +680,29 @@ impl Doppel {
         }
     }
 
-    #[tool(description = "Capture the agent desktop as JPEG.", annotations(read_only_hint = true))]
+    #[tool(
+        description = "Capture the agent desktop as JPEG: all of it, one window (window=title), or a part (region=[x,y,w,h], \
+screen pixels, or window-relative with window) at full resolution; the reply names the rectangle returned, so a point \
+on the image is that rectangle's corner plus its offset (divided by scale).",
+        annotations(read_only_hint = true)
+    )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
-        match self.ask(Action::Screenshot { scale: a.scale, quality: a.quality }, Duration::from_secs(30)).await {
+        let action = Action::Screenshot { scale: a.scale, quality: a.quality, region: a.region, window: a.window };
+        match self.ask(action, Duration::from_secs(30)).await {
             Ok((r, jpeg)) => {
                 let (w, h) = (&r.data["width"], &r.data["height"]);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-                CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(with_notes(format!("{w}x{h}")))])
+                let rect = |k: &str| {
+                    r.data.get(k).and_then(|v| v.as_array()).map(|a| a.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+                };
+                let mut text = format!("{w}x{h}");
+                if let Some(cut) = rect("region") {
+                    text.push_str(&format!(" of the region {cut} (screen pixels)"));
+                    if let Some(asked) = rect("asked") {
+                        text.push_str(&format!(" (clamped from {asked})"));
+                    }
+                }
+                CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(with_notes(text))])
             }
             Err(e) => fail(e),
         }

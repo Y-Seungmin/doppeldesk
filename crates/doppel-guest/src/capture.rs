@@ -144,10 +144,76 @@ pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     if hidden { grab_windows() } else { grab() }
 }
 
-/// `hidden`: compose from PrintWindow (hidden desktop) instead of copying the screen (Windows Sandbox).
-pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool) -> windows::core::Result<Shot> {
+/// A part of the screen to return: the rectangle (x, y, w, h, screen pixels) and, when clamping changed it, the one
+/// asked for.
+pub struct Crop {
+    pub rect: [i32; 4],
+    pub asked: Option<[i32; 4]>,
+}
+
+/// The rectangle a screenshot returns for `region` (screen pixels, or relative to `window`'s top-left) and/or
+/// `window`, clamped to the screen and the window. None: the whole screen. Errors: a region with no width or height,
+/// one wholly outside, a window that is not found, minimized or hidden.
+pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option<Crop>, String> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut bound = [0, 0, sw, sh]; // x0, y0, x1, y1
+    let mut origin = (0, 0);
+    if let Some(t) = window {
+        let h = crate::windows_list::find(t)?;
+        if unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
+            return Err(format!("nothing captured: the window {t:?} is minimized or hidden (window action=restore first)"));
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.map_err(|e| e.to_string())?;
+        bound = [r.left.max(0), r.top.max(0), r.right.min(sw), r.bottom.min(sh)];
+        origin = (r.left, r.top);
+    }
+    let asked = match region {
+        Some([x, y, w, h]) => {
+            if w <= 0 || h <= 0 {
+                return Err(format!("nothing captured: the region needs a positive width and height (got {w}x{h})"));
+            }
+            let (x, y) = (x.saturating_add(origin.0), y.saturating_add(origin.1));
+            [x, y, w, h]
+        }
+        None if window.is_some() => [bound[0], bound[1], bound[2] - bound[0], bound[3] - bound[1]],
+        None => return Ok(None),
+    };
+    let Some(rect) = clamp_rect(asked, bound) else {
+        let [x, y, w, h] = asked;
+        let what = if window.is_some() { "the window" } else { "the screen" };
+        return Err(format!("nothing captured: the region {x},{y},{w},{h} is wholly outside {what}"));
+    };
+    Ok(Some(Crop { rect, asked: (rect != asked && region.is_some()).then_some(asked) }))
+}
+
+/// `asked` (x, y, w, h) cut to `bound` (x0, y0, x1, y1); None when nothing of it is inside.
+fn clamp_rect(asked: [i32; 4], bound: [i32; 4]) -> Option<[i32; 4]> {
+    let [x, y, w, h] = asked;
+    let (x0, y0) = (x.max(bound[0]), y.max(bound[1]));
+    let (x1, y1) = (x.saturating_add(w).min(bound[2]), y.saturating_add(h).min(bound[3]));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+
+/// `hidden`: compose from PrintWindow (hidden desktop) instead of copying the screen (Windows Sandbox). `crop`: only
+/// that rectangle of it (already clamped, see `crop_for`).
+pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool, crop: Option<[i32; 4]>) -> windows::core::Result<Shot> {
     let t0 = Instant::now();
     let (w, h, buf) = grab_screen(hidden)?;
+    let (w, h, buf) = match crop {
+        Some([x, y, cw, ch]) if x >= 0 && y >= 0 && cw > 0 && ch > 0 && (x + cw) as u32 <= w && (y + ch) as u32 <= h => {
+            let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+            for row in y..y + ch {
+                let start = ((row as u32 * w + x as u32) * 4) as usize;
+                out.extend_from_slice(&buf[start..start + (cw * 4) as usize]);
+            }
+            (cw as u32, ch as u32, out)
+        }
+        _ => (w, h, buf),
+    };
     let t_capture_ms = t0.elapsed().as_millis();
     let (ow, oh) = if scale < 1.0 { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) } else { (w, h) };
     let bytes = encode_jpeg(path, w, h, &buf, (ow, oh), quality)?;
@@ -188,5 +254,20 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
         encoder.Commit()?;
         drop(stream);
         Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::clamp_rect;
+
+    #[test]
+    fn regions_are_cut_to_the_screen() {
+        let screen = [0, 0, 1920, 1200];
+        assert_eq!(clamp_rect([100, 100, 400, 300], screen), Some([100, 100, 400, 300]));
+        assert_eq!(clamp_rect([1800, 1100, 300, 300], screen), Some([1800, 1100, 120, 100]));
+        assert_eq!(clamp_rect([-50, -50, 100, 100], screen), Some([0, 0, 50, 50]));
+        assert_eq!(clamp_rect([2500, 1500, 10, 10], screen), None);
+        assert_eq!(clamp_rect([i32::MAX, 0, i32::MAX, 10], screen), None);
     }
 }

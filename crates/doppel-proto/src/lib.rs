@@ -220,6 +220,12 @@ pub enum Action {
         scale: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality: Option<u8>,
+        /// Only this part (x, y, w, h): screen pixels, or relative to `window` when that is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<[i32; 4]>,
+        /// Only this window's rectangle (title substring, front-most match).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
     },
     Click {
         x: i32,
