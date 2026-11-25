@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
     GetWindowRect, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
     MF_GRAYED, PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 const WM_SYSCOMMAND: u32 = 0x0112;
@@ -111,9 +111,10 @@ fn close_refused(h: HWND, name: &str) -> Option<String> {
                     .unwrap_or_else(|| format!("not closed: \"{name}\" is disabled (a modal window holds the input)")),
             );
         }
-        // No window menu (WS_SYSMENU) means no close button on its title bar either.
+        // No window menu (WS_SYSMENU) or no title bar (WS_CAPTION) means no close button either.
         let no_close = GetClassLongPtrW(h, GCL_STYLE) as u32 & CS_NOCLOSE.0 != 0
-            || GetWindowLongW(h, GWL_STYLE) as u32 & WS_SYSMENU.0 == 0;
+            || GetWindowLongW(h, GWL_STYLE) as u32 & WS_SYSMENU.0 == 0
+            || GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0; // no title bar to hold the button
         let menu = GetSystemMenu(h, false);
         let greyed = !menu.is_invalid() && {
             // Not there at all (removed from the window menu) also turns the close button off.

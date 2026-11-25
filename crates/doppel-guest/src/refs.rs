@@ -282,26 +282,29 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     let before = || format!("{r}: the app did not answer within 2 s; nothing was changed");
     // A disabled box takes no typing, nor does one inside a disabled window (a modal dialog of its app holds the
     // input); these messages would still change it.
-    let mut w = edit;
-    loop {
-        if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(w).as_bool() } {
-            return Err(if w == edit {
-                format!("{r} is disabled (greyed out); nothing was changed")
-            } else {
-                format!("{r} is in a window that takes no input now (a modal dialog of its app is open?); nothing was changed")
-            });
+    let takes_input = || -> Result<(), String> {
+        let mut w = edit;
+        loop {
+            if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(w).as_bool() } {
+                return Err(if w == edit {
+                    format!("{r} is disabled (greyed out); nothing was changed")
+                } else {
+                    format!("{r} is in a window that takes no input now (a modal dialog of its app is open?); nothing was changed")
+                });
+            }
+            // Up to its top-level window only: GetParent of a top-level window is its owner (a dialog's main window,
+            // which the dialog itself disables).
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetParent};
+            if unsafe { GetAncestor(w, GA_ROOT) } == w {
+                return Ok(());
+            }
+            match unsafe { GetParent(w) } {
+                Ok(p) if !p.is_invalid() => w = p,
+                _ => return Ok(()),
+            }
         }
-        // Up to its top-level window only: GetParent of a top-level window is its owner (a dialog's main window,
-        // which the dialog itself disables).
-        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetParent};
-        if unsafe { GetAncestor(w, GA_ROOT) } == w {
-            break;
-        }
-        match unsafe { GetParent(w) } {
-            Ok(p) if !p.is_invalid() => w = p,
-            _ => break,
-        }
-    }
+    };
+    takes_input()?;
     // A NUL would end the text early.
     if value.contains('\0') {
         return Err(format!("{r}: the value contains a NUL character, which a text box cannot hold; nothing was changed"));
@@ -319,7 +322,10 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
              ui_tree before going on"
         )
     };
-    send(EM_SETSEL, 0, -1).ok_or_else(before)?;
+    // Again right before writing: the limit query above ran the app's code, which may have opened a dialog.
+    takes_input()?;
+    send(EM_SETSEL, 0, -1)
+        .ok_or_else(|| format!("{r}: the app did not answer within 2 s; the text was not changed (its selection may have been)"))?;
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can
     // A password box does not give its text to another program: there is nothing to read back.
     if unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {
@@ -331,7 +337,11 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     }
     let mut buf = vec![0u16; len + 1];
     let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(after)?;
-    let now = String::from_utf16_lossy(&buf[..n.min(len)]);
+    // The whole text only if the length held while it was read (an app may still be changing it).
+    if n != len || send(WM_GETTEXTLENGTH, 0, 0) != Some(len) {
+        return Err(format!("{r}: the box's text kept changing while it was read back; check it with ui_tree before going on"));
+    }
+    let now = String::from_utf16_lossy(&buf[..len]);
     if now == value {
         Ok("value set and read back".into())
     } else {

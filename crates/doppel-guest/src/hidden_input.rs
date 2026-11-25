@@ -145,7 +145,9 @@ fn at_point_with(x: i32, y: i32, flags: CWP_FLAGS) -> Option<(HWND, POINT)> {
 fn top_at(x: i32, y: i32) -> Option<HWND> {
     crate::windows_list::visible(false).into_iter().find(|&h| unsafe {
         let mut r = RECT::default();
-        let click_through = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+        // Click-through needs both: WS_EX_TRANSPARENT alone does not make the real hit test pass a window over.
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let click_through = ex & WS_EX_TRANSPARENT.0 != 0 && ex & windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0 != 0;
         !click_through
             && !IsIconic(h).as_bool()
             && GetWindowRect(h, &mut r).is_ok()

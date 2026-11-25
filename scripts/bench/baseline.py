@@ -137,7 +137,7 @@ def run(b):
     time.sleep(0.5)  # a second event would come right after the first
     # A multi-line box reports a replaced selection as two changes (removal, insertion), like typing over a
     # selection; the single-line and rich boxes report one.
-    once = (1 <= state(st).get("changes", 0) - before <= 2 and state(st).get("lineChanges", 0) - line0 == 1
+    once = (state(st).get("changes", 0) - before == 2 and state(st).get("lineChanges", 0) - line0 == 1
             and state(st).get("richChanges", 0) - rich0 == 1)
     # The values themselves, not only the event counts, and each call reported as done.
     said_ok = all(not x.get("isError") for x in (r1, r2 if line else {"isError": True}, r3 if rich else {"isError": True}))

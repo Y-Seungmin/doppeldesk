@@ -164,6 +164,15 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> windows::core::Res
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
     unsafe { SetCursorPos(x, y)? };
+    // An app can hold the cursor in a rectangle (ClipCursor): then the press would land somewhere else.
+    let mut at = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at)? };
+    if (at.x, at.y) != (x, y) {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("nothing was clicked: the pointer cannot reach {x},{y} (an app holds it in an area; it stopped at {},{})", at.x, at.y),
+        ));
+    }
     for i in 0..if double { 2 } else { 1 } {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(60));
