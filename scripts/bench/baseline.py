@@ -18,6 +18,17 @@ EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 CODE = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Microsoft VS Code", "Code.exe")
 WORK = os.path.join(OUT, "bench")
 PAGE = "file:///" + os.path.join(HERE, "page.html").replace("\\", "/")
+
+
+def serve_here():
+    """This folder over http on 127.0.0.1 (no outside network): Edge offers to translate a foreign-language page
+    only over http(s), and that offer is what parks a render window out of sight (T26)."""
+    import functools, http.server, threading
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=HERE)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d/" % srv.server_address[1]
 FORM = os.path.join(HERE, "form.ps1")
 
 
@@ -462,6 +473,29 @@ def run(b):
         b.agent("key", keys="enter")
     got = wait(lambda: (page_state(b) or {}).get("alert") == "closed", 6)
     b.done(got, None, "ok ref=%s; find reply=%r" % (ok_ref, tree[:120]))
+    b.agent("key", keys="ctrl+w")
+
+    b.task("T26", "a ref click on a link after Edge offered to translate the page (F1): not refused, the link is followed")
+    base = serve_here()
+    # A browser of its own (as a fresh agent would start one): the profile of the tasks before has already been asked.
+    args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge-f1"), "--no-first-run", "--no-default-browser-check",
+            "--disable-sync", "--window-position=20,20", "--window-size=1400,900", "--new-window", base + "page.html"]
+    b.c.call("launch", command=EDGE, args=args)
+    wait(lambda: page_state(b) is not None, 30)
+    _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="Query")
+    qbox = ref_of(tree, r'Edit "Query"')
+    if qbox:
+        b.agent("click", ref=qbox)
+    b.agent("type_text", text="rust")
+    b.agent("key", keys="enter")  # the form goes to page two, which is French: Edge offers a translation
+    wait(lambda: any(w["title"].startswith("dd-bench page two") for w in b.windows()), 10)
+    time.sleep(1)
+    b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
+    _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
+    home = ref_of(tree, r'Hyperlink "Back home"')
+    _, txt, _ = b.agent("click", ref=home) if home else (None, "no ref", None)
+    back = wait(lambda: page_state(b) is not None, 8)
+    b.done(bool(back), "disabled" not in txt, "followed=%s reply=%r" % (bool(back), txt[:120]))
     b.agent("key", keys="ctrl+w")
 
     # ---------------- VS Code (Electron) Save As ----------------

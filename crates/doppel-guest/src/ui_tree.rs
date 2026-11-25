@@ -77,8 +77,16 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
         let walker = uia.RawViewWalker().ok()?;
         let mut cur = el.clone();
         for _ in 0..64 {
+            // Only a window that is part of a shown top-level window. Edge can leave a page's element pointing at a
+            // render window it has parked in a hidden, disabled top-level window (after offering to translate the
+            // page, 2026-11-25): taking that one made a ref click "blocked by a modal" with nothing modal open.
             if let Ok(h) = cur.CurrentNativeWindowHandle()
                 && !h.is_invalid()
+                && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                    HWND(h.0),
+                    windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
+                ))
+                .as_bool()
             {
                 return Some(HWND(h.0));
             }
