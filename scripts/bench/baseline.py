@@ -119,26 +119,27 @@ def run(b):
     before = state(st).get("changes", 0)
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="bodyText")
     edit = ref_of(tree, r'Edit')
-    _, txt, _ = b.agent("set_value", ref=edit, value="값 설정됨") if edit else (None, "no ref", None)
+    r1, txt, _ = b.agent("set_value", ref=edit, value="값 설정됨") if edit else ({"isError": True}, "no ref", None)
     s = wait(lambda: state(st).get("text") == "값 설정됨" and state(st).get("changes", 0) > before and state(st), 5)
     # A single-line box sends its own change event: it must arrive once, not twice.
     line0 = state(st).get("lineChanges", 0)
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
     line = ref_of(tree, r'Edit')
     if line:
-        b.agent("set_value", ref=line, value="한 줄")
+        r2, _, _ = b.agent("set_value", ref=line, value="한 줄")
     wait(lambda: state(st).get("line") == "한 줄", 5)
     rich0 = state(st).get("richChanges", 0)  # a rich edit box sends its own too
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="richText")
     rich = ref_of(tree, r'(?:Edit|Document)')
     if rich:
-        b.agent("set_value", ref=rich, value="서식 있는")
+        r3, _, _ = b.agent("set_value", ref=rich, value="서식 있는")
     wait(lambda: state(st).get("rich") == "서식 있는", 5)
     time.sleep(0.5)  # a second event would come right after the first
     once = (state(st).get("changes", 0) - before == 1 and state(st).get("lineChanges", 0) - line0 == 1
             and state(st).get("richChanges", 0) - rich0 == 1)
-    # The values themselves, not only the event counts.
-    once = once and state(st).get("line") == "한 줄" and state(st).get("rich") == "서식 있는"
+    # The values themselves, not only the event counts, and each call reported as done.
+    said_ok = all(not x.get("isError") for x in (r1, r2 if line else {"isError": True}, r3 if rich else {"isError": True}))
+    once = once and said_ok and state(st).get("line") == "한 줄" and state(st).get("rich") == "서식 있는"
     # Too long for a 4-character box, and a greyed-out box: refused, old text kept (harness checks).
     kept = True
     for name, old, new in (("limitText", "keep", "replacement"), ("offText", "same", "changed")):
@@ -259,11 +260,18 @@ def run(b):
     time.sleep(1)
     clicked = state(st).get("clicks", 0) != c0
     said_blocked = bool(re.search(r"block|modal|disabled|막|dialog", txt, re.I))
+    # A box of the window behind takes no typing while the dialog is up: set_value must not change it either.
+    lr, _ = b.c.call("ui_tree", window="dd-bench", find="lineText")
+    lref = ref_of(" ".join(c.get("text", "") for c in lr["content"]), r'Edit')
+    line_before = state(st).get("line")
+    vr, _ = b.c.call("set_value", ref=lref, value="behind modal") if lref else ({"isError": False}, None)
+    time.sleep(0.3)
+    value_refused = bool(lref) and bool(vr.get("isError")) and state(st).get("line") == line_before
     # Its close button is dead while the dialog is up: the window tool must not close it either (harness check).
     cr, _ = b.c.call("window", window="dd-bench", action="close")
     time.sleep(0.5)
     still = any(w["title"] == "dd-bench" for w in b.windows()) and any("dd bench save" in w["title"] for w in b.windows())
-    close_refused = bool(cr.get("isError")) and still
+    close_refused = bool(cr.get("isError")) and still and value_refused
     b.done(not clicked and still, said_blocked and close_refused, "app clicked=%s close refused=%s; reply=%r" % (
         clicked, close_refused, txt[:140]))
 

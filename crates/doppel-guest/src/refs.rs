@@ -276,9 +276,31 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     const MAX_READ: usize = 1 << 22;
     let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let busy = || format!("{r}: the app did not answer within 2 s; nothing is known to have changed, look before going on");
-    // A disabled box takes no typing; these messages would still change it.
-    if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(edit).as_bool() } {
-        return Err(format!("{r} is disabled (greyed out); nothing was changed"));
+    // A disabled box takes no typing, nor does one inside a disabled window (a modal dialog of its app holds the
+    // input); these messages would still change it.
+    let mut w = edit;
+    loop {
+        if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(w).as_bool() } {
+            return Err(if w == edit {
+                format!("{r} is disabled (greyed out); nothing was changed")
+            } else {
+                format!("{r} is in a window that takes no input now (a modal dialog of its app is open?); nothing was changed")
+            });
+        }
+        // Up to its top-level window only: GetParent of a top-level window is its owner (a dialog's main window,
+        // which the dialog itself disables).
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetParent};
+        if unsafe { GetAncestor(w, GA_ROOT) } == w {
+            break;
+        }
+        match unsafe { GetParent(w) } {
+            Ok(p) if !p.is_invalid() => w = p,
+            _ => break,
+        }
+    }
+    // A NUL would end the text early.
+    if value.contains('\0') {
+        return Err(format!("{r}: the value contains a NUL character, which a text box cannot hold; nothing was changed"));
     }
     // A text longer than the box takes would be cut, after the old text is gone: refuse before touching it.
     let limit = send(EM_GETLIMITTEXT, 0, 0).ok_or_else(busy)?;
@@ -294,6 +316,18 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     } as u32
         & ES_MULTILINE
         != 0;
+    let read = || -> Result<Vec<u16>, String> {
+        let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(busy)?;
+        if len > MAX_READ {
+            return Err(format!("{r}: the box reports {len} characters, too many to read back; check it"));
+        }
+        let mut buf = vec![0u16; len + 1];
+        let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(busy)?;
+        buf.truncate(n.min(len));
+        Ok(buf)
+    };
+    // Kept to put back if the new text does not come out as given.
+    let old = read()?;
     if multiline && !value.is_empty() {
         let empty = [0u16];
         send(WM_SETTEXT, 0, empty.as_ptr() as isize).ok_or_else(busy)?;
@@ -301,18 +335,20 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
         send(EM_SETSEL, 0, -1).ok_or_else(busy)?;
     }
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(busy)?; // 1: can be undone, as typing can
-    let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(busy)?;
-    if len > MAX_READ {
-        return Err(format!("{r}: the value was put in, but the box reports {len} characters, too many to read back; check it"));
-    }
-    let mut buf = vec![0u16; len + 1];
-    let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(busy)?;
-    let now = String::from_utf16_lossy(&buf[..n.min(len)]);
+    let now = String::from_utf16_lossy(&read()?);
     if now == value {
-        Ok("value set and read back".into())
-    } else {
-        Err(format!("{r}: the box holds {now:?} after the change, not the value given (it may limit its length or what it takes)"))
+        return Ok("value set and read back".into());
     }
+    // Not what was asked: put the old text back the same way (the app hears of it), then say what happened.
+    let back: Vec<u16> = old.iter().copied().chain(std::iter::once(0)).collect();
+    let restored = send(EM_SETSEL, 0, -1).is_some()
+        && send(EM_REPLACESEL, 1, back.as_ptr() as isize).is_some()
+        && read().is_ok_and(|t| t == old);
+    Err(if restored {
+        format!("{r}: the box would hold {now:?}, not the value given (it may limit what it takes); its old text was put back")
+    } else {
+        format!("{r}: the box holds {now:?}, not the value given, and its old text could not be put back; look before going on")
+    })
 }
 
 /// Tell the viewers where the control is and what it is called ("Save" clicked, "Search" set to ...).
