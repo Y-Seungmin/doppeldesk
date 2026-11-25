@@ -157,6 +157,12 @@ def run(b):
     ur, _ = b.c.call("set_value", ref=uref, value="test") if uref else ({"isError": False, "content": [{"text": ""}]}, None)
     time.sleep(0.3)
     kept = kept and bool(ur.get("isError")) and "TEST" in ur["content"][0]["text"] and state(st).get("upper") == "TEST"
+    # A WinForms combo box: the value goes into its own edit, and the app hears of it.
+    tr, _ = b.c.call("ui_tree", window="dd-bench", find="comboText")
+    cref = ref_of(" ".join(c.get("text", "") for c in tr["content"]), r'(?:ComboBox|Edit)')
+    cr2, _ = b.c.call("set_value", ref=cref, value="picked") if cref else ({"isError": True}, None)
+    time.sleep(0.3)
+    kept = kept and not cr2.get("isError") and state(st).get("combo") == "picked"
     once = once and kept
     b.done(bool(s) and once, once, "changes %s->%s, single-line %s->%s, rich %s->%s, refused+kept=%s" % (
         before, state(st).get("changes"), line0, state(st).get("lineChanges"), rich0, state(st).get("richChanges"), kept))

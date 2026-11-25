@@ -2,7 +2,7 @@ param([string]$Title = 'dd-bench', [string]$State, [switch]$Minimized, [switch]$
 # A test window for scripts/bench/baseline.py. Every change is written to $State as JSON, so the benchmark can check
 # what really happened without asking doppeldesk.
 Add-Type -AssemblyName System.Windows.Forms
-$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc' }
+$s = @{ text = ''; clicks = 0; picked = ''; saved = ''; changes = 0; line = ''; lineChanges = 0; rich = ''; richChanges = 0; offClicks = 0; limit = 'keep'; offText = 'same'; innerClicks = 0; upper = 'abc'; combo = '' }
 function Save-State { [IO.File]::WriteAllText($State, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
 $f = New-Object Windows.Forms.Form; $f.Text = $Title; $f.Width = 1250; $f.Height = 560
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(60, 50)
@@ -50,7 +50,10 @@ $inner.Add_Click({ $s.innerClicks++; Save-State }); $pn.Controls.Add($inner); $p
 # A box that turns what it gets into capitals: set_value must report what it holds, not claim the value given.
 $up = New-Object Windows.Forms.TextBox; $up.Name = 'upperText'; $up.Width = 80; $up.Text = 'abc'; $up.CharacterCasing = 'Upper'
 $up.Add_TextChanged({ $s.upper = $up.Text; Save-State })
-$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot, $pn, $up))
+# A WinForms combo box (class WindowsForms10.COMBOBOX...): set_value must reach its own edit.
+$cb = New-Object Windows.Forms.ComboBox; $cb.Name = 'comboText'; $cb.Width = 100; [void]$cb.Items.AddRange(@('one', 'two'))
+$cb.Add_TextChanged({ $s.combo = $cb.Text; Save-State })
+$panel.Controls.AddRange(@($go, $sa, $ln, $rt, $off, $lim, $ot, $pn, $up, $cb))
 $f.Controls.Add($t); $f.Controls.Add($panel); $f.Controls.Add($strip)
 if ($Second) {  # a second window of the same program, not owned by the first (T17: whose menu is it?)
   # Its Close is greyed out in the window menu, as some apps do while busy: the window tool must not close it.

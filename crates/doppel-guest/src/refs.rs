@@ -246,7 +246,7 @@ fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
     let own = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid()).map(|h| HWND(h.0))?;
     if is_edit(own) {
         Some(own)
-    } else if class(own).contains("combobox") {
+    } else if is_combo_class(&class(own)) {
         find_edit(own, 2)
     } else {
         None
@@ -363,9 +363,27 @@ fn note(el: &IUIAutomationElement, kind: &str, value: &str) {
     }
 }
 
+/// A combo box whose own edit holds its value: the Win32 one, the extended one (Save As file name), and WinForms'
+/// (its class carries a version: "WindowsForms10.COMBOBOX.app.0.378734a"). Not any class that merely contains
+/// "combobox": a custom control of that name may keep its own value apart from an inner edit (review, 2026-11-25).
+fn is_combo_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c == "combobox" || c == "comboboxex32" || c.starts_with("windowsforms10.combobox.")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{is_combo_class, parse};
+
+    #[test]
+    fn combo_classes_by_list() {
+        assert!(is_combo_class("ComboBox"));
+        assert!(is_combo_class("ComboBoxEx32"));
+        assert!(is_combo_class("WindowsForms10.COMBOBOX.app.0.378734a"));
+        assert!(!is_combo_class("SearchComboBox"));
+        assert!(!is_combo_class("MyComboBoxHost"));
+        assert!(!is_combo_class("WindowsForms10.EDIT.app.0.378734a"));
+    }
 
     #[test]
     fn parses_refs() {

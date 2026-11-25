@@ -93,6 +93,9 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
   The Sandbox has the same rule before it clicks: a spot inside a disabled window's rectangle is refused as blocked
   even where that window is see-through.
 - Only the primary monitor is shown and clicked; windows on another monitor are out of reach.
+- A reply describes the app as last read. An app that changes itself between two of the tool's steps (disables a box
+  right after it is selected, rewrites its text) can make the reply describe the moment before; look again when it
+  matters.
 - The clipboard is the user's own: `ctrl+c` would replace what they copied, `ctrl+v` paste it into your app. So
   `key` refuses the copy, cut and paste chords (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`) and
   `clipboard_get`/`clipboard_set` refuse to work unless the user turned them on (`DOPPEL_SHARED_CLIPBOARD=1`); type
