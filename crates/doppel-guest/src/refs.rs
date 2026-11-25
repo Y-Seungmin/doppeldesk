@@ -93,7 +93,9 @@ fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
         let p = p;
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = tx.send(p.0.Invoke().map_err(|e| e.to_string()));
+            // The thread may start late: no Invoke once the host has stopped waiting.
+            let r = crate::before_deadline().and_then(|()| p.0.Invoke().map_err(|e| e.to_string()));
+            let _ = tx.send(r);
         }
     });
     match rx.recv_timeout(INVOKE_WAIT) {

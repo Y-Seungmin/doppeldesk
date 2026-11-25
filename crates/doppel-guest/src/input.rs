@@ -177,6 +177,8 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> windows::core::Res
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
+        // Before each press (a double click's second one too): none once the host has stopped waiting.
+        crate::before_deadline().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
         send(down)?;
         std::thread::sleep(std::time::Duration::from_millis(40));
         send(up)?;

@@ -30,6 +30,9 @@ const QUOTE: usize = 60;
 struct State {
     name: Option<String>,
     value: Option<String>,
+    /// A slider's or progress bar's number (RangeValue), apart from `value`: a failed read of one must not look like
+    /// a change of the other.
+    range: Option<String>,
     toggle: Option<i32>,
     selected: Option<bool>,
     expanded: Option<i32>,
@@ -64,7 +67,7 @@ pub fn before(action: &Action, hidden: bool) -> Before {
     }
     .and_then(|el| state(&el).map(|s| (el, s)));
     let pixels = match action {
-        Action::Click { x, y, .. } => around(*x, *y, hidden).map(|px| (*x, *y, px)),
+        Action::Click { x, y, .. } => around(*x, *y, hidden, GRAB).map(|px| (*x, *y, px)),
         _ => None,
     };
     let shown = crate::windows_list::visible(false).into_iter().map(|h| h.0 as usize).collect();
@@ -80,12 +83,11 @@ pub fn after(b: &Before) -> Vec<String> {
         let f = focus();
         let moved = (f != 0 && f != b.focus).then(|| format!("focus moved to {}", label_of_window(f)));
         let now = popups();
+        // Gone, hidden or cloaked: `visible` leaves all three out.
+        let showing: Vec<usize> = crate::windows_list::visible(false).into_iter().map(|h| h.0 as usize).collect();
         let menus = if now.iter().any(|p| !b.popups.contains(p) && !b.shown.contains(p)) {
             Some("a pop-up window opened (a menu, drop-down or the like; ui_tree lists it first)".to_string())
-        } else if b.popups.iter().any(|&p| {
-            let p = HWND(p as *mut _);
-            unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p)).as_bool() || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(p).as_bool() }
-        }) {
+        } else if b.popups.iter().any(|p| !showing.contains(p)) {
             Some("a pop-up window closed".to_string())
         } else {
             None
@@ -103,7 +105,7 @@ pub fn after(b: &Before) -> Vec<String> {
                     && t0.elapsed() < WAIT =>
             {
                 last_tick = tick;
-                around(*x, *y, b.hidden).is_some_and(|now| differs(px, &now)).then_some((*x, *y))
+                around(*x, *y, b.hidden, WAIT.saturating_sub(t0.elapsed())).is_some_and(|now| differs(px, &now)).then_some((*x, *y))
             }
             _ => None,
         };
@@ -175,16 +177,11 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
         let enabled = given(UIA_IsEnabledPropertyId).filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         Some(State {
             name,
-            value: el
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .ok()
-                .and_then(|p| p.CurrentValue().ok())
-                .map(|v| v.to_string())
-                .or_else(|| {
-                    // A slider or progress bar has a number instead (RangeValue).
-                    use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
-                    el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
-                }),
+            value: el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string()),
+            range: {
+                use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
+                el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
+            },
             toggle: el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok().and_then(|p| p.CurrentToggleState().ok()).map(|t| t.0),
             selected: el
                 .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -232,6 +229,8 @@ fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> Option<String> {
         let v: String = full.chars().take(QUOTE).collect();
         let more = if v.len() < full.len() { format!(" (first {QUOTE} of {} characters)", full.chars().count()) } else { String::new() };
         format!("{who} now reads {v:?}{more} (read back)")
+    } else if moved(&a.range, &b.range) {
+        format!("{who} is now at {} (read back)", b.range.clone().unwrap_or_default())
     } else if moved(&a.enabled, &b.enabled) {
         format!("{who} is now {} (read back)", if b.enabled == Some(true) { "enabled" } else { "disabled" })
     } else if moved(&a.name, &b.name) {
@@ -253,7 +252,7 @@ fn label_of_window(h: usize) -> String {
 const GRAB: Duration = Duration::from_millis(150);
 
 /// The picture (BGRA) in a box around (x, y), from a capture of the agent desktop; None when the capture is slow.
-fn around(x: i32, y: i32, hidden: bool) -> Option<Vec<u8>> {
+fn around(x: i32, y: i32, hidden: bool, wait: Duration) -> Option<Vec<u8>> {
     // One capture at a time: one that is still stuck on a slow window means no picture now, not another thread.
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -269,7 +268,7 @@ fn around(x: i32, y: i32, hidden: bool) -> Option<Vec<u8>> {
         BUSY.store(false, std::sync::atomic::Ordering::Release);
         return None;
     }
-    let (w, h, px) = rx.recv_timeout(GRAB).ok()??;
+    let (w, h, px) = rx.recv_timeout(wait.min(GRAB)).ok()??;
     let (w, h) = (w as i32, h as i32);
     let (x0, y0, x1, y1) = (x.saturating_sub(BOX).max(0), y.saturating_sub(BOX).max(0), x.saturating_add(BOX).min(w), y.saturating_add(BOX).min(h));
     if x0 >= x1 || y0 >= y1 {
