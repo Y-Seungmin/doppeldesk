@@ -5,7 +5,6 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
 
 /// The titled windows (handle, title), front to back, and the front window.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -28,9 +27,7 @@ pub fn snap() -> Snap {
 }
 
 fn title(h: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
-    String::from_utf16_lossy(&buf[..n])
+    crate::windows_list::title_of(h) // the whole title: a change after the first 255 characters still counts
 }
 
 /// After an action that may open or retitle a window: look again for up to `wait`, stopping at the first change.

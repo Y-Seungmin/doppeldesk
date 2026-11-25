@@ -45,7 +45,11 @@ pub static DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Err when the host has stopped waiting for this request: send no input then.
 pub fn before_deadline() -> Result<(), String> {
-    let d = DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    before(DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The same for a deadline taken earlier (a helper thread keeps its own request's, which the next request replaces).
+pub fn before(d: u64) -> Result<(), String> {
     if d != 0 && doppel_proto::now_ms() > d {
         Err("expired before it could run (the agent desktop was busy); nothing was done".into())
     } else {

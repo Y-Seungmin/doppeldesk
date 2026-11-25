@@ -89,12 +89,13 @@ unsafe impl Send for SendInvoke {}
 fn invoke(p: IUIAutomationInvokePattern) -> Result<String, String> {
     let (tx, rx) = mpsc::channel();
     let p = SendInvoke(p);
+    let deadline = crate::DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed); // this request's, kept
     std::thread::spawn(move || {
         let p = p;
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             // The thread may start late: no Invoke once the host has stopped waiting.
-            let r = crate::before_deadline().and_then(|()| p.0.Invoke().map_err(|e| e.to_string()));
+            let r = crate::before(deadline).and_then(|()| p.0.Invoke().map_err(|e| e.to_string()));
             let _ = tx.send(r);
         }
     });
