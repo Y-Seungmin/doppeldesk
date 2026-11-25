@@ -221,9 +221,15 @@ fn tick(hwnd: HWND) {
             notice = Some(announce(&fresh));
             announced = fresh.iter().map(|x| x.key()).collect();
         }
-        // Forget sessions that went away (a session started again in the same folder has a new start); one
-        // without a name yet is announced once it has one.
-        s.known = s.sessions.iter().filter(|x| x.named || s.known.contains(&x.key())).map(Session::key).collect();
+        // Keep a session's key while its folder still holds the same start, even if its guest paused a while; a
+        // session started again in the same folder has a new start. One without a name yet is announced once it has one.
+        let mut known: Vec<(PathBuf, SystemTime)> = s.known.iter().filter(|(d, t)| modified(&d.join(doppel_proto::READY_NAME)) == Some(*t)).cloned().collect();
+        for x in s.sessions.iter().filter(|x| x.named) {
+            if !known.contains(&x.key()) {
+                known.push(x.key());
+            }
+        }
+        s.known = known;
         let (colour, strong) = look(&s.sessions);
         if s.look != Some((colour, strong)) {
             let icon = make_icon(colour, strong);

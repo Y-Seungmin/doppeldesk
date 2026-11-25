@@ -216,9 +216,8 @@ def run(b):
         # The same item by coordinates: the menu takes the click and runs nothing, and the reply must say so.
         gt = " ".join(c.get("text", "") for c in gr["content"])
         g = rect_of(gt, r'MenuItem "(?:삭제|Delete)[^"]*"')
-        if g:
-            cr, _ = b.c.call("click", x=g[0] + g[2] // 2, y=g[1] + g[3] // 2)
-            refused = refused and "greyed" in cr["content"][0]["text"]
+        cr, _ = b.c.call("click", x=g[0] + g[2] // 2, y=g[1] + g[3] // 2) if g else (None, None)
+        refused = refused and bool(g) and "greyed" in cr["content"][0]["text"]
     if item:
         b.agent("click", ref=item)
         time.sleep(0.5)  # an agent's next call comes later than this script's; give the menu time to close
@@ -333,7 +332,7 @@ def run(b):
     b.agent("launch", command=EDGE, args=args)
     up = wait(lambda: page_state(b) is not None, 30)
     time.sleep(2)
-    _, tree, _ = b.agent("ui_tree", window="dd-bench")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench {")
     lines = tree.count("\n")
     b.done(bool(up) and lines > 0, None, "%d lines, %d chars" % (lines, len(tree)))
 
@@ -360,7 +359,7 @@ def run(b):
     b.done(d is not None and d <= 8, None, "dot at %s, distance %s css px" % (dot, d))
 
     b.task("T4", "ctrl+a then type replaces the text in a field (select-all shortcut on our desktop)")
-    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Field")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="Field")
     fld = ref_of(tree, r'Edit "Field"')
     if fld:
         b.agent("click", ref=fld)
@@ -370,16 +369,16 @@ def run(b):
     b.done(got, None, "field=%r" % (page_state(b) or {}).get("field"))
 
     b.task("T13", "a JS alert opens; close it and continue")
-    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Show alert")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="Show alert")
     btn = ref_of(tree, r'Button "Show alert"')
     if btn:
         b.agent("click", ref=btn)
     wait(lambda: (page_state(b) or {}).get("alert") == "open", 5)
     time.sleep(1)
-    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="확인")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="확인")
     ok_ref = ref_of(tree, r'Button "(?:OK|확인)"')
     if not ok_ref:
-        _, tree, _ = b.agent("ui_tree", window="dd-bench", find="OK")
+        _, tree, _ = b.agent("ui_tree", window="dd-bench {", find="OK")
         ok_ref = ref_of(tree, r'Button "(?:OK|확인)"')
     if ok_ref:
         b.agent("click", ref=ok_ref)

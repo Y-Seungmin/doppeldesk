@@ -118,8 +118,9 @@ fn close_refused(h: HWND, name: &str) -> Option<String> {
             || GetWindowLongW(h, GWL_STYLE) as u32 & WS_SYSMENU.0 == 0;
         let menu = GetSystemMenu(h, false);
         let greyed = !menu.is_invalid() && {
+            // Not there at all (removed from the window menu) also turns the close button off.
             let st = GetMenuState(menu, SC_CLOSE as u32, MF_BYCOMMAND);
-            st != u32::MAX && st & (MF_GRAYED.0 | MF_DISABLED.0) != 0
+            st == u32::MAX || st & (MF_GRAYED.0 | MF_DISABLED.0) != 0
         };
         (no_close || greyed).then(|| {
             format!(

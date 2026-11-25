@@ -60,26 +60,34 @@ fn make_lparam(x: i32, y: i32) -> isize {
 /// Click-through windows (WS_EX_TRANSPARENT overlays) are passed over, and a disabled child hands its mouse input to
 /// its parent, as the real hit test does.
 fn at_point(x: i32, y: i32) -> Option<(HWND, POINT)> {
-    // Not CWP_SKIPDISABLED: it can pick an enabled sibling lying under the disabled control instead of its parent.
-    let (mut h, _) = at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)?;
-    unsafe {
-        while !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() && GetAncestor(h, GA_ROOT) != h {
-            match windows::Win32::UI::WindowsAndMessaging::GetParent(h) {
-                Ok(p) if !p.is_invalid() => h = p,
-                _ => break,
-            }
-        }
-        let mut p = POINT { x, y };
-        let _ = ScreenToClient(h, &mut p);
-        Some((h, p))
-    }
+    hit(x, y).map(|(h, p, _)| (h, p))
 }
 
-/// The disabled control under (x, y), if one is there: its clicks go to its parent, so it does nothing itself.
+/// The disabled child under (x, y), if one is there: its clicks go to its parent, so it (and anything inside it)
+/// does nothing itself.
 fn disabled_at(x: i32, y: i32) -> Option<HWND> {
-    let (h, _) = at_point_with(x, y, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)?;
-    let disabled = unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() };
-    (disabled && unsafe { GetAncestor(h, GA_ROOT) } != h).then_some(h)
+    hit(x, y).and_then(|(_, _, d)| d)
+}
+
+/// Walk down from the top-level window at (x, y) the way the real hit test does: not into a disabled child (nor
+/// CWP_SKIPDISABLED, which can pick an enabled sibling lying under it), so the click stays with that child's
+/// parent, and an enabled button inside a disabled panel gets nothing. Returns the target, the point in its client
+/// coordinates, and the disabled child stopped at.
+fn hit(x: i32, y: i32) -> Option<(HWND, POINT, Option<HWND>)> {
+    let top = top_at(x, y)?;
+    let mut h = top;
+    loop {
+        let mut p = POINT { x, y };
+        let _ = unsafe { ScreenToClient(h, &mut p) };
+        let c = unsafe { ChildWindowFromPointEx(h, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+        if c.is_invalid() || c == h {
+            return Some((h, p, None));
+        }
+        if unsafe { !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(c).as_bool() } {
+            return Some((h, p, Some(c)));
+        }
+        h = c;
+    }
 }
 
 /// What a click at (x, y) on a disabled control or a greyed-out menu item did, for the reply: nothing.
@@ -120,17 +128,7 @@ fn greyed_menu_item_at(x: i32, y: i32) -> Option<String> {
 }
 
 fn at_point_with(x: i32, y: i32, flags: CWP_FLAGS) -> Option<(HWND, POINT)> {
-    let top = crate::windows_list::visible(false).into_iter().find(|&h| unsafe {
-        let mut r = RECT::default();
-        let click_through = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
-        !click_through
-            && !IsIconic(h).as_bool()
-            && GetWindowRect(h, &mut r).is_ok()
-            && x >= r.left
-            && x < r.right
-            && y >= r.top
-            && y < r.bottom
-    })?;
+    let top = top_at(x, y)?;
     let mut h = top;
     loop {
         let mut p = POINT { x, y };
@@ -141,6 +139,21 @@ fn at_point_with(x: i32, y: i32, flags: CWP_FLAGS) -> Option<(HWND, POINT)> {
         }
         h = c;
     }
+}
+
+/// The front-most top-level window at (x, y) that takes mouse input (not a click-through overlay, not minimized).
+fn top_at(x: i32, y: i32) -> Option<HWND> {
+    crate::windows_list::visible(false).into_iter().find(|&h| unsafe {
+        let mut r = RECT::default();
+        let click_through = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+        !click_through
+            && !IsIconic(h).as_bool()
+            && GetWindowRect(h, &mut r).is_ok()
+            && x >= r.left
+            && x < r.right
+            && y >= r.top
+            && y < r.bottom
+    })
 }
 
 /// A standard Win32 button control (class "Button", or a WinForms "WindowsForms10.BUTTON..." one).

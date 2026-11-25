@@ -72,6 +72,25 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
     }
 }
 
+/// Whether the element UI Automation finds at (x, y) is `el` or inside it. None when it cannot tell.
+pub fn element_at_is(el: &IUIAutomationElement, x: i32, y: i32) -> Option<bool> {
+    let uia = UIA.with(|u| u.clone())?;
+    unsafe {
+        let mut cur = uia.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
+        let walker = uia.RawViewWalker().ok()?;
+        for _ in 0..64 {
+            if uia.CompareElements(&cur, el).is_ok_and(|b| b.as_bool()) {
+                return Some(true);
+            }
+            match walker.GetParentElement(&cur) {
+                Ok(p) => cur = p,
+                Err(_) => return Some(false),
+            }
+        }
+        Some(false)
+    }
+}
+
 pub struct Tree {
     pub text: String,
     pub nodes: usize,

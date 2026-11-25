@@ -173,6 +173,13 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
                 ));
             }
         }
+        // Inside one window too (a web page's overlay has no window of its own): the element there must be the ref.
+        if crate::ui_tree::element_at_is(&el, x, y) == Some(false) {
+            return Err(format!(
+                "nothing was clicked: something else is over the middle of {r} ({x},{y}) (an overlay or another \
+                 control); close or move it first, or ui_tree again"
+            ));
+        }
         if hidden {
             crate::hidden_input::click(x, y, button, double)?;
         } else {
@@ -259,7 +266,9 @@ fn tell_edit_changed(el: &IUIAutomationElement) -> Option<bool> {
         // A single-line box set directly already sent EN_CHANGE itself; a second one would count the change twice.
         // Multi-line boxes never send it, and a combo box hides its own edit's one.
         let multiline = GetWindowLongW(edit, GWL_STYLE) as u32 & ES_MULTILINE != 0;
-        if edit == own && !multiline {
+        // ...except an edit inside a combo box: the combo box sends no CBN_EDITCHANGE for it (seen by review).
+        let in_combo = GetParent(edit).is_ok_and(is_combo);
+        if edit == own && !multiline && !in_combo {
             return None;
         }
         let Ok(parent) = GetParent(edit) else { return Some(false) };

@@ -134,14 +134,16 @@ impl Sandbox {
 /// Close every Windows Sandbox process. There is no API for one instance, and only one can run anyway.
 pub fn stop() -> Result<(), String> {
     kill();
-    wait_gone()
-}
-
-pub fn kill() {
-    // The server pid beside the mailbox: a guest started by hand afterwards must not count as this server's session.
+    wait_gone()?;
+    // The server pid beside the mailbox, once the Sandbox is gone (a failed stop keeps the session listed): a guest
+    // started by hand afterwards must not count as this server's session.
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let _ = std::fs::remove_file(PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME));
     }
+    Ok(())
+}
+
+pub fn kill() {
     for p in SANDBOX_PROCESSES {
         let _ = Command::new("taskkill").args(["/F", "/IM", p]).output(); // fails for the ones not running
     }

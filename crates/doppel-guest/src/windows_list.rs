@@ -30,12 +30,17 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     true.into()
 }
 
-/// Front-most window whose title contains `title` (case-insensitive).
+/// The front-most window titled exactly `title`, else the front-most whose title contains it (case-insensitive):
+/// "Report" must not pick "Report Preview" in front of "Report".
 pub fn find(title: &str) -> Result<HWND, String> {
     let want = title.to_lowercase();
-    list()?
-        .iter()
-        .find(|w| w["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want)))
+    let wins = list()?;
+    let titled = |w: &&Value, exact: bool| {
+        w["title"].as_str().is_some_and(|t| if exact { t.to_lowercase() == want } else { t.to_lowercase().contains(&want) })
+    };
+    wins.iter()
+        .find(|w| titled(w, true))
+        .or_else(|| wins.iter().find(|w| titled(w, false)))
         .and_then(|w| w["hwnd"].as_u64())
         .map(|h| HWND(h as usize as *mut _))
         .ok_or_else(|| format!("no window title contains {title:?} (see list_windows)"))
