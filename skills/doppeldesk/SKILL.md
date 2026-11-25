@@ -36,9 +36,14 @@ Tell the user which backend you got (the `session_start` reply says), because it
    `"ctrl+s"`, `"alt+f4"`, `"enter"`), `scroll` (`dy` in notches, positive is down), `drag`, `launch`. `window`
    restores, minimizes, maximizes, raises, closes or moves a window by title and reads it back; a minimized window
    shows `ui_tree` only its title bar, so restore it first.
-4. **Check that it worked** before the next step. Action results already end with what changed (`→ opened "Save
-   As"`, `"Untitled" is now "notes.txt"`, `closed "..."`, `front: "..."`), so often there is nothing more to look
-   at. Otherwise: the title in `list_windows`, a control's `value=` in `ui_tree`, or a `screenshot`. Apps take a
+4. **Check that it worked** before the next step. `click`, `key` and `type_text` replies end with a graded effect
+   (looked for up to 0.3 s): `→ confirmed: CheckBox "Dark mode" is now on (read back)` (the control's own state
+   changed), `→ changed: opened "Save As"; focus moved to Edit "Search"` (windows, menus, focus), `→ changed (pixels
+   only): ...` (only the picture near a coordinate click changed: weak), or `→ unverified: nothing visible changed`
+   with a `Next:` hint. Unverified means not seen, not failed: the app may act later or show it only in pixels, so
+   look (or `wait_for`) before acting again, and do not repeat a click blindly. Other actions end with what changed
+   (`→ opened "Save As"`, `"Untitled" is now "notes.txt"`, `closed "..."`, `front: "..."`). When that is not
+   enough: the title in `list_windows`, a control's `value=` in `ui_tree`, or a `screenshot`. Apps take a
    moment to react: rather than looking again and again, `wait_for` a window `title` (or `title_gone`, or a
    `control`, which also answers with its rectangle), or `idle: true` when you know no name to wait for (it returns
    once the screen has stopped changing), with a `timeout_ms`.

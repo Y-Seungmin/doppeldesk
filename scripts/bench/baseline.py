@@ -207,6 +207,27 @@ def run(b):
     b.done(got, None, "picked=%r, split=%s, tree=%s" % (state(st).get("picked"), sp, tree.strip().replace("\n", " / ")[:160]))
     b.agent("key", keys="escape")
 
+    b.task("T20", "effect: a ref click on a checkbox is confirmed with its new state; a click on plain text is unverified")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Dark mode")
+    chk = ref_of(tree, r'CheckBox "Dark mode"')
+    _, t1, _ = b.agent("click", ref=chk) if chk else (None, "", None)
+    on = wait(lambda: state(st).get("dark") is True, 3)
+    confirmed = "confirmed" in t1 and "on" in t1.split("confirmed", 1)[-1]
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Just text")
+    lr = rect_of(tree, r'Text "Just text"')
+    _, t2, _ = b.agent("click", x=lr[0] + lr[2] // 2, y=lr[1] + lr[3] // 2) if lr else (None, "", None)
+    unverified = "unverified" in t2 and "Next:" in t2 and "confirmed" not in t2 and "changed:" not in t2
+    b.done(bool(on) and confirmed and unverified, confirmed and unverified, "checkbox=%r | text=%r" % (t1[-80:], t2[-120:]))
+    if state(st).get("dark"):
+        b.c.call("click", ref=chk)  # back off, for a rerun
+
+    b.task("T21", "effect: a coordinate click into a text box reports the focus moved there")
+    _, tree, _ = b.agent("ui_tree", window="dd-bench", find="lineText")
+    lt = rect_of(tree, r'Edit')
+    _, t3, _ = b.agent("click", x=lt[0] + lt[2] // 2, y=lt[1] + lt[3] // 2) if lt else (None, "", None)
+    focus = "changed:" in t3 and "focus" in t3
+    b.done(focus, focus, "reply=%r" % t3[-120:])
+
     b.task("T18", "a coordinate click on a greyed-out button: nothing happens, and the reply says so")
     _, tree, _ = b.agent("ui_tree", window="dd-bench", find="Off")
     r = rect_of(tree, r'Button "Off"')

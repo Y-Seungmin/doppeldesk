@@ -53,6 +53,22 @@ thread_local! {
     });
 }
 
+/// The guest's UI Automation client.
+pub fn uia() -> Option<IUIAutomation> {
+    UIA.with(|u| u.clone())
+}
+
+/// How a control is named in a reply: its role and name, or its id when it has no name (`Edit id="lineText"`).
+pub fn short_label(el: &IUIAutomationElement) -> String {
+    let n = unsafe { Node::read(el, false) };
+    let name: String = n.name.chars().take(PATH_NAME).collect();
+    if name.is_empty() && !n.id.is_empty() {
+        format!("{} id={}", n.role, serde_json::Value::from(n.id.as_str()))
+    } else {
+        format!("{} {}", n.role, serde_json::Value::from(name))
+    }
+}
+
 /// The nearest window an element lives in: its own, else its closest ancestor's (a browser's DOM button has none of
 /// its own). Not the window at its middle, which may be another program's window covering it.
 pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {

@@ -68,6 +68,11 @@ pub fn parse(r: &str) -> Option<(u32, usize)> {
     Some((snap.parse().ok()?, idx.parse().ok().filter(|&i| i > 0)?))
 }
 
+/// The element a ref names (for the effect check around a ref click).
+pub fn element(r: &str) -> Result<IUIAutomationElement, String> {
+    get(r)
+}
+
 fn get(r: &str) -> Result<IUIAutomationElement, String> {
     let (snap, idx) = parse(r).ok_or_else(|| format!("{r:?} is not a ref; refs look like @4.12 and come from ui_tree"))?;
     let el = TABLE.with_borrow(|t| t.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1).cloned()));

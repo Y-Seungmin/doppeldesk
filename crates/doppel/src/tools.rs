@@ -555,6 +555,14 @@ fn done(msg: impl Into<String>) -> CallToolResult {
 /// The result text, then what became of earlier calls that timed out (see `Mailbox::collect_late`).
 /// What an action changed (windows opened, closed, renamed, the front one), as the guest reported it.
 fn changes(r: &doppel_proto::Response) -> String {
+    // Clicks, keys and typing: a graded line per kind of effect, then a Next hint when nothing was seen.
+    if let Some(lines) = r.data.get("effect").and_then(|c| c.as_array()) {
+        return lines
+            .iter()
+            .filter_map(|l| l.as_str())
+            .map(|l| if l.starts_with("Next:") { format!("\n{l}") } else { format!("\n→ {l}") })
+            .collect();
+    }
     match r.data.get("changes").and_then(|c| c.as_array()) {
         Some(c) if !c.is_empty() => format!("\n→ {}", c.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("; ")),
         _ => String::new(),

@@ -10,6 +10,7 @@
 
 mod capture;
 mod changes;
+mod effects;
 mod clipboard;
 mod hidden_input;
 mod input;
@@ -142,14 +143,16 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
     // again. A click, key or launch may take a moment to show its window; look a little longer for those.
     let wait = match &action {
         Action::Launch { .. } => Some(Duration::from_millis(1000)),
-        Action::Click { .. } | Action::ClickRef { .. } | Action::Key { .. } => Some(Duration::from_millis(80)),
-        Action::TypeText { .. } | Action::Scroll { .. } | Action::Drag { .. } | Action::SetValue { .. } | Action::Window { .. } => {
+        // Clicks, keys and typing get the graded effect instead (effects.rs).
+        Action::Click { .. } | Action::ClickRef { .. } | Action::Key { .. } | Action::TypeText { .. } => None,
+        Action::Scroll { .. } | Action::Drag { .. } | Action::SetValue { .. } | Action::Window { .. } => {
             Some(Duration::ZERO)
         }
         _ => None,
     }
     .filter(|_| seq != 0); // not for input from the person at the viewer
     let before = wait.map(|_| changes::snap());
+    let effect_before = (seq != 0 && effects::applies(&action)).then(|| effects::before(&action, hidden));
     match &action {
         Action::Click { x, y, button, double } => {
             let kind = match (button, double) {
@@ -270,6 +273,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool) -> Response {
                 if !c.is_empty() {
                     res.data.insert("changes".into(), c.into());
                 }
+            }
+            if let Some(b) = &effect_before {
+                res.data.insert("effect".into(), effects::after(b).into());
             }
         }
     }
