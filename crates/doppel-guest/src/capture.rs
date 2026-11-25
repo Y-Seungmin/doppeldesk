@@ -29,6 +29,8 @@ use windows::core::{Interface, PCWSTR, w};
 pub struct Shot {
     pub width: u32,
     pub height: u32,
+    /// Screen pixels the image covers before scaling (the region, or the whole screen).
+    pub source: (u32, u32),
     pub bytes: u64,
     pub t_capture_ms: u128,
     pub t_encode_ms: u128,
@@ -226,7 +228,7 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool, crop:
     let t_capture_ms = t0.elapsed().as_millis();
     let (ow, oh) = if scale < 1.0 { (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1)) } else { (w, h) };
     let bytes = encode_jpeg(path, w, h, &buf, (ow, oh), quality)?;
-    Ok(Shot { width: ow, height: oh, bytes, t_capture_ms, t_encode_ms: t0.elapsed().as_millis() - t_capture_ms })
+    Ok(Shot { width: ow, height: oh, source: (w, h), bytes, t_capture_ms, t_encode_ms: t0.elapsed().as_millis() - t_capture_ms })
 }
 
 /// A top-down BGRA picture as a JPEG file of `out` size (scaled down with Fant if smaller). Returns its size in bytes.

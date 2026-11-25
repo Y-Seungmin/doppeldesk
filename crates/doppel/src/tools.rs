@@ -598,6 +598,22 @@ fn changes(r: &doppel_proto::Response) -> String {
     }
 }
 
+/// For a scaled screenshot: how many screen pixels one image pixel stands for, from the sizes really returned
+/// (whole pixels, so not exactly the scale asked for). Empty at full size or from a helper that does not say.
+fn per_pixel(d: &serde_json::Map<String, serde_json::Value>) -> String {
+    let size = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_u64()).filter(|n| *n > 0);
+    let src = d.get("source").and_then(|v| v.as_array());
+    let (Some(sw), Some(sh), Some(w), Some(h)) =
+        (size(src.and_then(|a| a.first())), size(src.and_then(|a| a.get(1))), size(d.get("width")), size(d.get("height")))
+    else {
+        return String::new();
+    };
+    if (sw, sh) == (w, h) {
+        return String::new();
+    }
+    format!("; 1 image pixel = {:.3} x {:.3} screen pixels ({sw}x{sh} scaled)", sw as f64 / w as f64, sh as f64 / h as f64)
+}
+
 fn with_notes(msg: String) -> String {
     let notes = crate::mailbox::take_notes();
     if notes.is_empty() { msg } else { format!("{msg}\n\nNote: {}.", notes.join("; ")) }
@@ -680,7 +696,8 @@ impl Doppel {
     #[tool(
         description = "Capture the agent desktop as JPEG: all of it, one window (window=title), or a part (region=[x,y,w,h], \
 screen pixels, or window-relative with window) at full resolution; the reply names the rectangle returned, so a point \
-on the image is that rectangle's corner plus its offset (divided by scale).",
+on the image is that rectangle's corner plus its offset, times the screen pixels per image pixel the reply gives when \
+scaled.",
         annotations(read_only_hint = true)
     )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
@@ -699,6 +716,7 @@ on the image is that rectangle's corner plus its offset (divided by scale).",
                         text.push_str(&format!(" (clamped from {asked})"));
                     }
                 }
+                text.push_str(&per_pixel(&r.data));
                 CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(with_notes(text))])
             }
             Err(e) => fail(e),
@@ -943,6 +961,17 @@ impl ServerHandler for Doppel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_pixel_uses_the_sizes_returned() {
+        let d = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            per_pixel(&d(serde_json::json!({"width": 9, "height": 9, "source": [99, 99]}))),
+            "; 1 image pixel = 11.000 x 11.000 screen pixels (99x99 scaled)"
+        );
+        assert_eq!(per_pixel(&d(serde_json::json!({"width": 99, "height": 99, "source": [99, 99]}))), "");
+        assert_eq!(per_pixel(&d(serde_json::json!({"width": 9, "height": 9}))), "");
+    }
 
     #[test]
     fn reads_the_default_backend() {

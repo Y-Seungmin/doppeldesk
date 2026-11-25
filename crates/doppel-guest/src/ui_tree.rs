@@ -218,7 +218,6 @@ struct Walk {
     /// For elements the control view shows no children for: legacy menus (WinForms tool strip drop-downs) list
     /// their items only in the raw view.
     raw: IUIAutomationTreeWalker,
-    max_depth: u32,
     find: Option<String>,
     out: String,
     nodes: usize,
@@ -228,13 +227,172 @@ struct Walk {
     saw_document: bool,
     /// Saw a menu that lists no items to UI Automation (legacy WinForms tool strip drop-downs).
     blind_menu: bool,
-    /// Tree mode: list offscreen controls too.
-    offscreen: bool,
-    /// Tree mode: offscreen controls that would have had a line and were left out.
-    left_out: usize,
-    /// Tree mode: lines printed (`nodes` counts the controls looked at).
-    lines: usize,
     snap: u32,
+}
+
+/// Where tree mode takes its controls from: UI Automation, or a made-up tree in the tests.
+trait TreeSource {
+    type El;
+    /// Role, name, id, value, state and rectangle.
+    fn read(&self, el: &Self::El) -> Node;
+    fn first_child(&self, el: &Self::El) -> Option<Self::El>;
+    fn next_sibling(&self, el: &Self::El) -> Option<Self::El>;
+    /// A ref for the line about to be printed ("@4.12").
+    fn add_ref(&self, el: &Self::El) -> String;
+}
+
+/// UI Automation's control view; a menu that lists nothing there is read from the raw view (legacy WinForms tool
+/// strip drop-downs list their items only there), and one that lists nothing in either is noted.
+struct UiaSource {
+    walker: IUIAutomationTreeWalker,
+    raw: IUIAutomationTreeWalker,
+    snap: u32,
+    blind_menu: std::cell::Cell<bool>,
+}
+
+impl TreeSource for UiaSource {
+    /// The element, and whether its siblings come from the raw view.
+    type El = (IUIAutomationElement, bool);
+
+    fn read(&self, el: &Self::El) -> Node {
+        unsafe { Node::read(&el.0, true) }
+    }
+
+    fn first_child(&self, el: &Self::El) -> Option<Self::El> {
+        if let Ok(c) = unsafe { self.walker.GetFirstChildElement(&el.0) } {
+            return Some((c, false));
+        }
+        if !unsafe { el.0.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
+            return None;
+        }
+        let raw = unsafe { self.raw.GetFirstChildElement(&el.0) }.ok().map(|c| (c, true));
+        if raw.is_none() {
+            self.blind_menu.set(true);
+        }
+        raw
+    }
+
+    fn next_sibling(&self, el: &Self::El) -> Option<Self::El> {
+        let w = if el.1 { &self.raw } else { &self.walker };
+        unsafe { w.GetNextSiblingElement(&el.0) }.ok().map(|c| (c, el.1))
+    }
+
+    fn add_ref(&self, el: &Self::El) -> String {
+        crate::refs::add(self.snap, &el.0)
+    }
+}
+
+/// Where a control sits in tree mode: `indent`, the printed indentation (a folded container or a left-out
+/// offscreen control gives its place to its children), and `level`, what the depth limit counts (a left-out
+/// offscreen control is a level, as it is with offscreen: true; a folded container is not).
+#[derive(Clone, Copy)]
+struct Pos {
+    indent: u32,
+    level: u32,
+}
+
+/// Tree mode: one line per control, offscreen ones left out unless asked for.
+struct TreeWalk {
+    max_depth: u32,
+    /// List offscreen controls too.
+    offscreen: bool,
+    max_lines: usize,
+    max_nodes: usize,
+    out: String,
+    /// Lines printed, `...` lines included.
+    lines: usize,
+    /// Controls looked at.
+    nodes: usize,
+    truncated: bool,
+    /// Offscreen controls that would have had a line and were left out.
+    left_out: usize,
+    saw_document: bool,
+    /// The indentation of the `...` line printed last, while no other line came after it: left-out siblings that
+    /// all reach the depth limit share one.
+    last_more: Option<u32>,
+}
+
+impl TreeWalk {
+    fn new(max_depth: u32, offscreen: bool) -> TreeWalk {
+        TreeWalk {
+            max_depth,
+            offscreen,
+            max_lines: MAX_NODES,
+            max_nodes: WALK_NODES,
+            out: String::new(),
+            lines: 0,
+            nodes: 0,
+            truncated: false,
+            left_out: 0,
+            saw_document: false,
+            last_more: None,
+        }
+    }
+
+    fn print(&mut self, indent: u32, text: &str) -> bool {
+        if self.lines >= self.max_lines {
+            self.truncated = true;
+            return false;
+        }
+        self.lines += 1;
+        let _ = writeln!(self.out, "{}{text}", "  ".repeat(indent as usize));
+        true
+    }
+
+    /// `real` is the actual nesting.
+    fn visit<S: TreeSource>(&mut self, s: &S, el: &S::El, pos: Pos, real: u32) {
+        if self.lines >= self.max_lines || self.nodes >= self.max_nodes {
+            self.truncated = true;
+            return;
+        }
+        self.nodes += 1;
+        let mut n = s.read(el);
+        self.saw_document |= n.role == "Document";
+        // A link's value is its URL: long, and rarely what the agent needs from a whole tree (find still shows it).
+        if n.role == "Hyperlink" {
+            n.value = None;
+        }
+        // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
+        // window itself always shows.
+        let fold = real > 0 && n.is_empty_container();
+        let hide = real > 0 && n.offscreen && !self.offscreen && !fold;
+        if hide {
+            self.left_out += 1;
+        }
+        let kids = if fold {
+            Pos { indent: pos.indent, level: pos.level }
+        } else if hide {
+            Pos { indent: pos.indent, level: pos.level + 1 }
+        } else {
+            let line = format!("{} {}", s.add_ref(el), n.line());
+            if !self.print(pos.indent, &line) {
+                return;
+            }
+            self.last_more = None;
+            Pos { indent: pos.indent + 1, level: pos.level + 1 }
+        };
+        if real >= HARD_DEPTH {
+            return;
+        }
+        let mut child = s.first_child(el);
+        if kids.level > self.max_depth {
+            if child.is_some() && self.last_more != Some(kids.indent) {
+                if !self.print(kids.indent, "...") {
+                    return;
+                }
+                self.last_more = Some(kids.indent);
+            }
+            return;
+        }
+        // One sibling at a time, so the limits stop the walk before the rest is even listed.
+        while let Some(c) = child {
+            self.visit(s, &c, kids, real + 1);
+            if self.truncated {
+                return;
+            }
+            child = s.next_sibling(&c);
+        }
+    }
 }
 
 /// `window`: case-insensitive title substring, front-most match first; None = the foreground window.
@@ -272,10 +430,28 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let snap = crate::refs::begin();
         loop {
             crate::refs::clear(snap);
+            if find.is_none() {
+                let src = UiaSource { walker: walker.clone(), raw: raw.clone(), snap, blind_menu: std::cell::Cell::new(false) };
+                let mut t = TreeWalk::new(depth, offscreen);
+                let top = Pos { indent: 0, level: 0 };
+                // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
+                for pe in &popups {
+                    let _ = writeln!(t.out, "(open popup in front of the window:)");
+                    t.visit(&src, &(pe.clone(), false), top, 0);
+                }
+                t.visit(&src, &(root.clone(), false), top, 0);
+                tries += 1;
+                if !chromium || t.saw_document || tries >= CHROMIUM_TRIES {
+                    let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
+                    let blind_menu = src.blind_menu.get();
+                    return Ok(Tree { text: t.out, nodes: t.nodes, truncated: t.truncated, minimized, blind_menu, left_out: t.left_out });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
             let mut w = Walk {
                 walker: walker.clone(),
                 raw: raw.clone(),
-                max_depth: depth,
                 find: find.clone(),
                 out: String::new(),
                 nodes: 0,
@@ -284,29 +460,17 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 path: Vec::new(),
                 saw_document: false,
                 blind_menu: false,
-                offscreen,
-                left_out: 0,
-                lines: 0,
                 snap,
             };
             // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
             for pe in &popups {
-                if w.find.is_some() {
-                    w.search(pe, 0);
-                } else {
-                    let _ = writeln!(w.out, "(open popup in front of the window:)");
-                    w.visit(pe, 0, 0);
-                }
+                w.search(pe, 0);
             }
-            if w.find.is_some() {
-                w.search(&root, 0);
-            } else {
-                w.visit(&root, 0, 0);
-            }
+            w.search(&root, 0);
             tries += 1;
             if !chromium || w.saw_document || tries >= CHROMIUM_TRIES {
                 let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
-                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: w.left_out });
+                return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu: w.blind_menu, left_out: 0 });
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -335,52 +499,6 @@ impl Walk {
     unsafe fn note_blind_menu(&mut self, el: &IUIAutomationElement, kids: &[IUIAutomationElement]) {
         if kids.is_empty() && unsafe { el.CurrentControlType() }.is_ok_and(|t| t == UIA_MenuControlTypeId) {
             self.blind_menu = true;
-        }
-    }
-
-    /// Tree mode. `depth` is the shown depth (folded layers do not add to it), `real` the actual nesting.
-    unsafe fn visit(&mut self, el: &IUIAutomationElement, depth: u32, real: u32) {
-        if self.lines >= MAX_NODES || self.nodes >= WALK_NODES {
-            self.truncated = true;
-            return;
-        }
-        self.nodes += 1;
-        let mut n = unsafe { Node::read(el, true) };
-        self.saw_document |= n.role == "Document";
-        // A link's value is its URL: long, and rarely what the agent needs from a whole tree (find still shows it).
-        if n.role == "Hyperlink" {
-            n.value = None;
-        }
-        // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
-        // window itself always shows.
-        let hide = real > 0 && n.offscreen && !self.offscreen && !n.is_empty_container();
-        if hide {
-            self.left_out += 1;
-        }
-        let fold = real > 0 && n.is_empty_container();
-        if !fold && !hide {
-            let r = crate::refs::add(self.snap, el);
-            self.lines += 1;
-            let _ = writeln!(self.out, "{}{r} {}", "  ".repeat(depth as usize), n.line());
-        }
-        if real >= HARD_DEPTH {
-            return;
-        }
-        // A left-out offscreen control still counts as a level, as it would with offscreen: true.
-        let child_depth = if fold { depth } else { depth + 1 };
-        if child_depth > self.max_depth {
-            if !hide && unsafe { self.walker.GetFirstChildElement(el) }.is_ok() {
-                let _ = writeln!(self.out, "{}...", "  ".repeat(child_depth as usize));
-            }
-            return;
-        }
-        let kids = unsafe { self.children(el) };
-        unsafe { self.note_blind_menu(el, &kids) };
-        for c in kids {
-            unsafe { self.visit(&c, child_depth, real + 1) };
-            if self.truncated {
-                return;
-            }
         }
     }
 
@@ -460,5 +578,131 @@ mod tests {
         assert_eq!(n.line(), r#"Button "Save \"all\"" id="btn" disabled [1,2,3,4]"#);
         let long = node("Document", &"x".repeat(60), "");
         assert_eq!(long.label(), format!("Document \"{}\"...", "x".repeat(40)));
+    }
+
+    /// A made-up tree: each control's node, its parent, its children; counts sibling lookups.
+    struct Fake {
+        nodes: Vec<(Node, Option<usize>, Vec<usize>)>,
+        siblings: std::cell::Cell<usize>,
+    }
+
+    impl Fake {
+        fn new(root: Node) -> Fake {
+            Fake { nodes: vec![(root, None, Vec::new())], siblings: std::cell::Cell::new(0) }
+        }
+        fn add(&mut self, parent: usize, n: Node) -> usize {
+            self.nodes.push((n, Some(parent), Vec::new()));
+            let i = self.nodes.len() - 1;
+            self.nodes[parent].2.push(i);
+            i
+        }
+        fn off(role: &'static str, name: &str) -> Node {
+            Node { offscreen: true, ..node(role, name, "") }
+        }
+    }
+
+    impl super::TreeSource for Fake {
+        type El = usize;
+        fn read(&self, el: &usize) -> Node {
+            let n = &self.nodes[*el].0;
+            Node { role: n.role, name: n.name.clone(), id: n.id.clone(), value: n.value.clone(), offscreen: n.offscreen, ..Default::default() }
+        }
+        fn first_child(&self, el: &usize) -> Option<usize> {
+            self.nodes[*el].2.first().copied()
+        }
+        fn next_sibling(&self, el: &usize) -> Option<usize> {
+            self.siblings.set(self.siblings.get() + 1);
+            let kids = &self.nodes[self.nodes[*el].1?].2;
+            kids.get(kids.iter().position(|k| k == el)? + 1).copied()
+        }
+        fn add_ref(&self, el: &usize) -> String {
+            format!("@1.{el}")
+        }
+    }
+
+    fn walk(f: &Fake, depth: u32, offscreen: bool) -> super::TreeWalk {
+        let mut t = super::TreeWalk::new(depth, offscreen);
+        t.visit(f, &0, super::Pos { indent: 0, level: 0 }, 0);
+        t
+    }
+
+    /// Visible group A, offscreen group B, onscreen button C inside B.
+    fn a_b_c() -> Fake {
+        let mut f = Fake::new(node("Window", "W", ""));
+        f.add(0, node("Group", "A", ""));
+        let b = f.add(0, Fake::off("Group", "B"));
+        f.add(b, node("Button", "C", ""));
+        f
+    }
+
+    #[test]
+    fn a_child_of_a_left_out_parent_takes_its_place_not_the_sibling_above() {
+        let t = walk(&a_b_c(), 6, false);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  @1.3 Button \"C\"\n");
+        assert_eq!(t.left_out, 1);
+        // With offscreen: true, B shows and C is under it.
+        let t = walk(&a_b_c(), 6, true);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  @1.2 Group \"B\" offscreen\n    @1.3 Button \"C\"\n");
+    }
+
+    #[test]
+    fn at_the_depth_limit_a_left_out_parent_still_says_there_is_more() {
+        // depth 1: B is a level, so C (level 2) is past it, as with offscreen: true; the `...` takes B's place.
+        let t = walk(&a_b_c(), 1, false);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  ...\n");
+        let t = walk(&a_b_c(), 1, true);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  @1.2 Group \"B\" offscreen\n    ...\n");
+    }
+
+    #[test]
+    fn left_out_siblings_at_the_depth_limit_share_one_more_line() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        f.add(0, node("Group", "A", ""));
+        for i in 0..5 {
+            let b = f.add(0, Fake::off("Group", &format!("B{i}")));
+            f.add(b, node("Button", "x", ""));
+        }
+        let d = f.add(0, node("Group", "D", ""));
+        f.add(d, node("Button", "y", ""));
+        let b = f.add(0, Fake::off("Group", "E"));
+        f.add(b, node("Button", "z", ""));
+        let t = walk(&f, 1, false);
+        // One `...` for B0-B4 (in their place, after A), D's own under D, one for E after D's.
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Group \"A\"\n  ...\n  @1.12 Group \"D\"\n    ...\n  ...\n");
+        assert_eq!(t.left_out, 6);
+    }
+
+    #[test]
+    fn more_lines_count_toward_the_line_limit() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        for i in 0..20 {
+            let g = f.add(0, node("Group", &format!("G{i}"), ""));
+            f.add(g, node("Button", "x", ""));
+        }
+        let mut t = super::TreeWalk::new(1, false);
+        t.max_lines = 10;
+        t.visit(&f, &0, super::Pos { indent: 0, level: 0 }, 0);
+        assert!(t.truncated);
+        assert_eq!(t.out.lines().count(), 10);
+    }
+
+    #[test]
+    fn the_walk_limit_stops_before_listing_the_rest_of_the_siblings() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        for _ in 0..10_000 {
+            f.add(0, Fake::off("Button", "hidden"));
+        }
+        f.add(0, node("Button", "Save", ""));
+        let mut t = super::TreeWalk::new(6, false);
+        t.max_nodes = 3000;
+        t.visit(&f, &0, super::Pos { indent: 0, level: 0 }, 0);
+        assert!(t.truncated);
+        assert_eq!(t.nodes, 3000);
+        assert!(f.siblings.get() <= 3000, "{} sibling lookups", f.siblings.get());
+        // Hidden controls do not use up the line limit: with room to walk, Save shows after 10,000 left out.
+        let mut t = super::TreeWalk::new(6, false);
+        t.max_nodes = 20_000;
+        t.visit(&f, &0, super::Pos { indent: 0, level: 0 }, 0);
+        assert!(!t.truncated && t.out.contains("Button \"Save\"") && t.lines == 2);
     }
 }

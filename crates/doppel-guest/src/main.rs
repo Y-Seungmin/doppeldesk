@@ -199,6 +199,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                     d.insert("file".into(), name.into());
                     d.insert("width".into(), shot.width.into());
                     d.insert("height".into(), shot.height.into());
+                    d.insert("source".into(), vec![shot.source.0, shot.source.1].into());
                     d.insert("bytes".into(), shot.bytes.into());
                     d.insert("t_capture_ms".into(), (shot.t_capture_ms as u64).into());
                     d.insert("t_encode_ms".into(), (shot.t_encode_ms as u64).into());

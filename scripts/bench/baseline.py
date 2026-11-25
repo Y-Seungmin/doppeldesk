@@ -404,6 +404,9 @@ def run(b):
     cr, ctxt, cimg = b.agent("screenshot", region=[W - 120, H - 100, 300, 300])
     clamp_ok = (bool(cimg) and Image.open(io.BytesIO(cimg[0])).size == (120, 100)
                 and "clamped" in ctxt and "%d,%d,120,100" % (W - 120, H - 100) in ctxt)
+    if clamp_ok and full_im:  # the pixels of the screen's bottom-right corner, not just the size and the numbers
+        cpart = Image.open(io.BytesIO(cimg[0])).convert("RGB")
+        clamp_ok = sum(ImageStat.Stat(ImageChops.difference(cpart, full_im.crop((W - 120, H - 100, W, H)))).mean) / 3 < 12
     bad = [b.c.call("screenshot", region=[W + 500, H + 500, 10, 10])[0], b.c.call("screenshot", region=[10, 10, 0, 50])[0]]
     wb = next((w for w in b.windows() if w["title"] == "dd-bench"), None)
     wr, wtxt, wimg = b.agent("screenshot", window="dd-bench", region=[0, 0, 200, 100])
@@ -536,19 +539,23 @@ def run(b):
         b.agent("click", ref=qbox)
     b.agent("type_text", text="rust")
     b.agent("key", keys="enter")  # the form goes to page two, which is French: Edge offers a translation
-    two = wait(lambda: any(w["title"].startswith("dd-bench page two") for w in b.windows()), 10)
+    two = wait(lambda: next((w for w in b.windows() if w["title"].startswith("dd-bench page two")), None), 10)
     time.sleep(1)
     # F1 only shows once Edge has offered a translation: its button in the address bar (Korean or English UI).
     offer = None
     for word in ("번역", "ranslat"):
         _, ftxt, _ = b.agent("ui_tree", window="dd-bench page two", find=word)
-        offer = offer or next((l for l in ftxt.splitlines() if l.startswith("@") and "Hyperlink" not in l), None)
+        # A button of that name on screen (the address bar's), not a menu item or something scrolled away.
+        offer = offer or next((l for l in ftxt.splitlines()
+                               if re.match(r'@\S+ Button "[^"]*(번역|[Tt]ranslat)', l) and " offscreen " not in l), None)
     b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
     _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
     home = ref_of(tree, r'Hyperlink "Back home"')
     _, txt, _ = b.agent("click", ref=home) if home else (None, "no ref", None)
     # Only a click from page two counts: staying on page one (form not sent) or finding no link is a failure.
-    back = bool(two and home and offer) and wait(lambda: page_state(b) is not None, 8)
+    # Followed in that same window: it is page one again (another page-one window left open would not count).
+    back = bool(two and home and offer) and wait(
+        lambda: any(w["hwnd"] == two["hwnd"] and w["title"].startswith("dd-bench {") for w in b.windows()), 8)
     b.done(bool(back), "disabled" not in txt,
            "page two=%s offer=%r home ref=%s followed=%s reply=%r" % (bool(two), (offer or "")[:60], home, bool(back), txt[:120]))
     b.agent("key", keys="ctrl+w")
