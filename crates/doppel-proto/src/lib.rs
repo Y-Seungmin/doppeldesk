@@ -286,6 +286,9 @@ pub enum Action {
         /// Tree mode: also list controls UI Automation reports as offscreen (left out by default).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         offscreen: bool,
+        /// Tree mode: only what changed since the previous tree of the same window with the same options.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        since: bool,
     },
     /// Restore, minimize, maximize, raise, close or move a top-level window found by title substring; `rect`
     /// (x, y, w, h) only for `move`. The guest reads the window back and fails when it did not change.

@@ -254,7 +254,11 @@ def run(b):
         b.agent("set_value", ref=line_old, value="since one")
     time.sleep(0.5)
     sr, diff, _ = b.agent("ui_tree", window="dd-bench", since=True)
-    small = len(diff) < len(full) * 0.10
+    # Only what changed: no line for a control that did not change, and few lines (a whole-tree size share means
+    # little on a small form, where one changed line is already a tenth of it).
+    lines = [l for l in diff.splitlines() if l[:2] in ("+ ", "- ", "~ ")]
+    small = (len(lines) <= 4 and not any(re.search(r'"Go"|id="bodyText"|"Save as', l) for l in lines)
+             and len(diff) < len(full) / 2)
     changed = bool(re.search(r'(?m)^~.*id="lineText".*since one', diff)) and bool(re.search(r'(?m)^-.*"Vanish"', diff))
     new_line = ref_of(diff, r'Edit "[^"]*" id="lineText"')
     ok_new = ok_old = stale = False
@@ -482,7 +486,8 @@ def run(b):
     left = int(m.group(1)) if m else -1
     marked = len(re.findall(r" offscreen \[", ot))
     keeps = 'Edit "Search the big page"' in dt and 'Hyperlink "Top link 1"' in dt and "Bottom link" not in dt
-    good = len(dt) <= 20000 and keeps and left > 0 and left == marked and "Bottom link" in ot
+    whole = "stopped at the node limit" not in ot  # the count can only be checked against an untruncated tree
+    good = len(dt) <= 20000 and keeps and left > 0 and whole and left == marked and "Bottom link" in ot
     b.done(good, None, "default=%d chars, left out %d (marked %d), keeps=%s, all=%d chars" % (len(dt), left, marked, keeps, len(ot)))
     b.c.call("window", window="dd-bench big page", action="close")
 

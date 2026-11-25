@@ -27,7 +27,8 @@ const INVOKE_WAIT: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct Table {
     next: u32,
-    snaps: VecDeque<(u32, Vec<IUIAutomationElement>)>,
+    /// None: a control a `since` tree reported gone; its ref is refused as stale.
+    snaps: VecDeque<(u32, Vec<Option<IUIAutomationElement>>)>,
 }
 
 thread_local! {
@@ -55,10 +56,32 @@ pub fn clear(snap: u32) {
 pub fn add(snap: u32, el: &IUIAutomationElement) -> String {
     TABLE.with_borrow_mut(|t| match t.snaps.iter_mut().find(|s| s.0 == snap) {
         Some(s) => {
-            s.1.push(el.clone());
+            s.1.push(Some(el.clone()));
             format!("@{snap}.{}", s.1.len())
         }
         None => String::new(),
+    })
+}
+
+/// Whether snapshot `snap` is still one of the kept ones.
+pub fn kept(snap: u32) -> bool {
+    TABLE.with_borrow(|t| t.snaps.iter().any(|s| s.0 == snap))
+}
+
+/// Renew a base snapshot after a `since` tree: point its refs at the controls as found now (`Some`) or mark them
+/// gone (`None`), and count it as used just now, so the refs of unchanged controls keep working. False when the
+/// snapshot is no longer kept.
+pub fn renew(snap: u32, updates: Vec<(usize, Option<IUIAutomationElement>)>) -> bool {
+    TABLE.with_borrow_mut(|t| {
+        let Some(pos) = t.snaps.iter().position(|s| s.0 == snap) else { return false };
+        let mut s = t.snaps.remove(pos).unwrap_or_default();
+        for (idx, el) in updates {
+            if let Some(slot) = s.1.get_mut(idx - 1) {
+                *slot = el;
+            }
+        }
+        t.snaps.push_back(s);
+        true
     })
 }
 
@@ -77,6 +100,7 @@ fn get(r: &str) -> Result<IUIAutomationElement, String> {
     let (snap, idx) = parse(r).ok_or_else(|| format!("{r:?} is not a ref; refs look like @4.12 and come from ui_tree"))?;
     let el = TABLE.with_borrow(|t| t.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1).cloned()));
     let el = el.ok_or_else(|| format!("stale ref {r}: it is not from one of the last {KEEP} ui_tree calls; run ui_tree again"))?;
+    let el = el.ok_or_else(|| format!("stale ref {r}: that control went away (a since tree listed it as gone); run ui_tree again"))?;
     // Reading the rectangle fails once the control is gone (UIA_E_ELEMENTNOTAVAILABLE).
     unsafe { el.CurrentBoundingRectangle() }.map_err(|_| format!("stale ref {r}: that control is gone; run ui_tree again"))?;
     Ok(el)
