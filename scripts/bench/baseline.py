@@ -477,7 +477,8 @@ def run(b):
     ot = " ".join(x.get("text", "") for x in b.c.call("ui_tree", window="dd-bench big page", offscreen=True)[0]["content"])
     m = re.search(r"(\d+) offscreen", dt)
     left = int(m.group(1)) if m else -1
-    marked = len(re.findall(r" offscreen \[", ot))
+    # (every line marked offscreen, with or without a rectangle after the mark)
+    marked = len(re.findall(r" offscreen(?: \[[^\]]*\])?$", ot, re.M))
     keeps = 'Edit "Search the big page"' in dt and 'Hyperlink "Top link 1"' in dt and "Bottom link" not in dt
     whole = "stopped at the node limit" not in ot  # the count can only be checked against an untruncated tree
     # Nothing onscreen missing: every link the whole tree shows as onscreen is in the default tree, which is whole too.
@@ -500,7 +501,8 @@ def run(b):
         f.write(head.replace("dd-bench big page", "dd-bench huge page"))
         for k in range(10):
             f.write(body.replace('id="s', 'id="r%d-s' % k))
-        f.write("</body></html>")
+        f.write('<p><a href="#">zz-last-link-on-the-page</a></p></body></html>')
+    links = open(huge, encoding="utf-8").read().count("<a ")
     b.c.call("launch", command=EDGE, args=big_args[:-1] + ["file:///" + huge.replace("\\", "/")])
     wait(lambda: any(w["title"].startswith("dd-bench huge page") for w in b.windows()), 20)
     time.sleep(2)
@@ -513,9 +515,14 @@ def run(b):
     t0 = time.time()
     _, tt, _ = b.agent("ui_tree", window="dd-bench huge page")
     tree_s = time.time() - t0
-    whole = "stopped at the node limit" not in ft and searched > 5000
+    # Searched to the end: no limit note, more controls than the page has links (each is one) and than the live
+    # limit, and the last link on the page is found (the walk goes in page order, so a walk cut short misses it).
+    _, lt, _ = b.agent("ui_tree", window="dd-bench huge page", find="zz-last-link-on-the-page")
+    last = len(re.findall(r'^@\S+ Hyperlink "zz-last-link-on-the-page"', lt, re.M)) == 1 and "stopped at the node limit" not in lt
+    whole = "stopped at the node limit" not in ft and searched > max(5000, links) and last
     good = whole and find_s < 2.0 and tree_s < 2.0 and 'Edit "Search the big page"' in tt
-    b.done(good, None, "find %.2f s over %d controls (whole=%s), tree %.2f s, %d chars" % (find_s, searched, whole, tree_s, len(tt)))
+    b.done(good, None, "find %.2f s over %d controls (%d links, last found=%s, whole=%s), tree %.2f s, %d chars" % (
+        find_s, searched, links, last, whole, tree_s, len(tt)))
     b.c.call("window", window="dd-bench huge page", action="close")
 
     b.task("T12", "screenshot sizes")

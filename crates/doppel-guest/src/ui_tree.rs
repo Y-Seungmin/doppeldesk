@@ -305,14 +305,10 @@ struct UiaSource {
 }
 
 impl UiaSource {
-    /// The top of a walk: the whole control view under `el` in one cached request, else `el` read live.
-    fn top(&self, el: &IUIAutomationElement) -> UEl {
-        if let Some(cr) = &self.request
-            && let Ok(c) = unsafe { el.BuildUpdatedCache(cr) }
-        {
-            return UEl::Cached(c, None);
-        }
-        UEl::Live(el.clone(), false)
+    /// The top of a walk as the whole control view under `el` in one cached request; None: it has to be read live.
+    fn cached(&self, el: &IUIAutomationElement) -> Option<UEl> {
+        let c = unsafe { el.BuildUpdatedCache(self.request.as_ref()?) }.ok()?;
+        Some(UEl::Cached(c, None))
     }
 
     /// The first raw-view child of a menu that lists none in the control view; none in either: a blind menu.
@@ -411,6 +407,40 @@ impl TreeSource for UiaSource {
     }
 }
 
+/// The open popups in front of a window, front-most first.
+struct Popups<E> {
+    tops: Vec<E>,
+    /// There were more popup windows than POPUP_CHECKS: the rest were not looked at.
+    unread: bool,
+}
+
+/// The popup windows that get checked, front-most first, and whether some are left unchecked.
+fn checked_popups<T>(mut all: Vec<T>) -> (Vec<T>, bool) {
+    let unread = all.len() > POPUP_CHECKS;
+    all.truncate(POPUP_CHECKS);
+    (all, unread)
+}
+
+/// Of `n` controls or matches, what open popups may use: a quarter (rounded up) is kept for the window asked for.
+fn popup_share(n: usize) -> usize {
+    n - n.div_ceil(4)
+}
+
+/// The controls one request has looked at so far, over all its tries (a Chromium window may be read several times).
+struct Spent {
+    all: usize,
+    popups: usize,
+}
+
+impl Spent {
+    /// What the next try may look at under `limit` (which depends on how that try reads): in all, and of that in
+    /// popups. Popups get three quarters of the limit over the whole request, and of what this try has left.
+    fn left(&self, limit: usize) -> (usize, usize) {
+        let all = limit.saturating_sub(self.all);
+        (all, popup_share(limit).saturating_sub(self.popups).min(popup_share(all)))
+    }
+}
+
 /// Where a control sits in tree mode: `indent`, the printed indentation (a folded container or a left-out
 /// offscreen control gives its place to its children), and `level`, what the depth limit counts (a left-out
 /// offscreen control is a level, as it is with offscreen: true; a folded container is not).
@@ -427,11 +457,15 @@ struct TreeWalk {
     offscreen: bool,
     max_lines: usize,
     max_nodes: usize,
+    /// Of max_nodes, what open popups may use.
+    max_popup_nodes: usize,
     out: String,
     /// Lines printed, `...` lines included.
     lines: usize,
     /// Controls looked at.
     nodes: usize,
+    /// Of those, in open popups.
+    popup_nodes: usize,
     truncated: bool,
     /// Offscreen controls that would have had a line and were left out.
     left_out: usize,
@@ -450,9 +484,11 @@ impl TreeWalk {
             offscreen,
             max_lines: MAX_NODES,
             max_nodes: WALK_NODES,
+            max_popup_nodes: popup_share(WALK_NODES),
             out: String::new(),
             lines: 0,
             nodes: 0,
+            popup_nodes: 0,
             truncated: false,
             left_out: 0,
             saw_document: false,
@@ -472,25 +508,30 @@ impl TreeWalk {
     }
 
     /// The open popups in front of a window (they are usually what the agent just opened), then the window. Popups
-    /// get at most POPUP_LINES of the lines and three quarters of the controls-looked-at limit, so a long drop-down
-    /// never leaves the window asked for out; whatever stops at a limit marks the reply as stopped at the node limit.
-    fn window<S: TreeSource>(&mut self, s: &S, popups: &[S::El], root: &S::El) {
+    /// get at most POPUP_LINES of the lines and max_popup_nodes of the controls looked at, so a long drop-down never
+    /// leaves the window asked for out; whatever is cut (popups not read at all included) marks the reply as stopped
+    /// at the node limit.
+    fn window<S: TreeSource>(&mut self, s: &S, popups: &Popups<S::El>, root: &S::El) {
         let top = Pos { indent: 0, level: 0 };
-        let all = self.max_lines;
+        let (all, all_nodes) = (self.max_lines, self.max_nodes);
         self.max_lines = all.min(POPUP_LINES);
-        let all_nodes = self.max_nodes;
-        self.max_nodes = all_nodes - all_nodes / 4;
-        let mut cut = false;
-        for p in popups {
-            // No room left for this popup (or its heading): it is cut too.
-            if !self.print(0, "(open popup in front of the window:)") {
+        self.max_nodes = all_nodes.min(self.max_popup_nodes);
+        let mut cut = popups.unread;
+        for p in &popups.tops {
+            // A popup shows only with room for its heading and its top line; without, it and the rest are cut.
+            if self.lines + 2 > self.max_lines || self.nodes >= self.max_nodes {
                 cut = true;
                 break;
             }
+            self.print(0, "(open popup in front of the window:)");
             self.visit(s, p, top, 0);
-            cut |= self.truncated;
-            self.truncated = false;
+            if self.truncated {
+                cut = true;
+                break;
+            }
         }
+        self.truncated = false;
+        self.popup_nodes = self.nodes;
         self.max_lines = all;
         self.max_nodes = all_nodes;
         self.visit(s, root, top, 0);
@@ -571,8 +612,9 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let desktop = uia.GetRootElement().map_err(|e| e.to_string())?;
         // Popups UI Automation does not already place under the window (it does for owned WinForms drop-downs),
         // and only ones with something in them: the IME indicator and menu shadows are empty panes. At most
-        // POPUP_CHECKS, front-most first; each checked one counts toward the walk limit like a control looked at.
-        let candidates: Vec<HWND> = crate::windows_list::popups_of(hwnd).into_iter().take(POPUP_CHECKS).collect();
+        // POPUP_CHECKS, front-most first; each checked one counts toward the walk limit like a control looked at,
+        // and any left unchecked make the reply say it stopped.
+        let (candidates, unread) = checked_popups(crate::windows_list::popups_of(hwnd));
         let checked = candidates.len();
         let popups: Vec<IUIAutomationElement> = candidates
             .into_iter()
@@ -592,35 +634,45 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let view = uia.ControlViewCondition().map_err(|e| e.to_string())?;
         let src = UiaSource { walker, raw, snap: 0, blind_menu: std::cell::Cell::new(false), request: cache_request(&uia, &view) };
         let mut tries = 0;
-        // Controls this request may still look at, over all tries; set once the first copy says cached or live.
-        let mut budget: Option<usize> = None;
+        // The limits are per request: every try takes what the earlier ones looked at off its own limit.
+        let live = if find.is_some() { FIND_NODES } else { WALK_NODES };
+        let mut spent = Spent { all: checked, popups: checked };
         let snap = crate::refs::begin();
         let src = UiaSource { snap, ..src };
         loop {
             crate::refs::clear(snap);
             src.blind_menu.set(false);
-            let top = src.top(&root);
-            let limit = if matches!(top, UEl::Cached(..)) { CACHED_NODES } else if find.is_some() { FIND_NODES } else { WALK_NODES };
-            let left = *budget.get_or_insert(limit.saturating_sub(checked));
-            let pops: Vec<UEl> = popups.iter().map(|p| src.top(p)).collect();
+            // One try reads the window and its popups the same way: all from cached copies, or (when one of the
+            // requests fails) all live, under the live limit.
+            let cached = src.cached(&root).and_then(|top| Some((top, popups.iter().map(|p| src.cached(p)).collect::<Option<Vec<_>>>()?)));
+            let (top, tops, limit) = match cached {
+                Some((top, tops)) => (top, tops, CACHED_NODES),
+                None => (UEl::Live(root.clone(), false), popups.iter().map(|p| UEl::Live(p.clone(), false)).collect(), live),
+            };
+            let pops = Popups { tops, unread };
+            let (left, popup_left) = spent.left(limit);
             tries += 1;
             let minimized = windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool();
+            // A try that ran into a limit is the last, and so is one after which the next might read live past the
+            // live limit.
+            let last = |saw_document: bool, truncated: bool, spent: &Spent| {
+                !chromium || saw_document || truncated || spent.all >= live || tries >= CHROMIUM_TRIES
+            };
             if let Some(f) = &find {
                 let mut w = FindWalk::new(f.clone());
-                w.max_nodes = left;
+                (w.max_nodes, w.max_popup_nodes) = (left, popup_left);
                 w.window(&src, &pops, &top);
-                budget = Some(left - w.nodes.min(left));
-                if !chromium || w.saw_document || w.truncated || budget == Some(0) || tries >= CHROMIUM_TRIES {
+                spent = Spent { all: spent.all + w.nodes, popups: spent.popups + w.popup_nodes };
+                if last(w.saw_document, w.truncated, &spent) {
                     let blind_menu = src.blind_menu.get();
                     return Ok(Tree { text: w.out, nodes: w.nodes, truncated: w.truncated, minimized, blind_menu, left_out: 0, too_deep: false });
                 }
             } else {
                 let mut t = TreeWalk::new(depth, offscreen);
-                t.max_nodes = left;
+                (t.max_nodes, t.max_popup_nodes) = (left, popup_left);
                 t.window(&src, &pops, &top);
-                budget = Some(left - t.nodes.min(left));
-                // A walk that ran into a limit is not tried again: the limits are per request, not per try.
-                if !chromium || t.saw_document || t.truncated || budget == Some(0) || tries >= CHROMIUM_TRIES {
+                spent = Spent { all: spent.all + t.nodes, popups: spent.popups + t.popup_nodes };
+                if last(t.saw_document, t.truncated, &spent) {
                     let blind_menu = src.blind_menu.get();
                     return Ok(Tree {
                         text: t.out,
@@ -642,8 +694,14 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
 struct FindWalk {
     find: String,
     max_nodes: usize,
+    /// Of max_nodes, what open popups may use.
+    max_popup_nodes: usize,
+    max_matches: usize,
     out: String,
+    /// Controls looked at.
     nodes: usize,
+    /// Of those, in open popups.
+    popup_nodes: usize,
     matches: usize,
     truncated: bool,
     path: Vec<String>,
@@ -655,8 +713,11 @@ impl FindWalk {
         FindWalk {
             find,
             max_nodes: FIND_NODES,
+            max_popup_nodes: popup_share(FIND_NODES),
+            max_matches: MAX_MATCHES,
             out: String::new(),
             nodes: 0,
+            popup_nodes: 0,
             matches: 0,
             truncated: false,
             path: Vec::new(),
@@ -664,31 +725,31 @@ impl FindWalk {
         }
     }
 
-    /// The open popups first (usually what the agent just opened), then the window. Popups may use three quarters of
-    /// the controls-looked-at limit, so the window is always searched too.
-    fn window<S: TreeSource>(&mut self, s: &S, popups: &[S::El], root: &S::El) {
-        let all = self.max_nodes;
-        self.max_nodes = all - all / 4;
-        let mut cut = false;
-        for p in popups {
+    /// The open popups first (usually what the agent just opened), then the window. Popups may use max_popup_nodes
+    /// of the controls looked at and three quarters of the matches, so the window is always searched too; whatever
+    /// is cut (popups not read at all included) marks the reply as stopped at the node limit.
+    fn window<S: TreeSource>(&mut self, s: &S, popups: &Popups<S::El>, root: &S::El) {
+        let (all, all_matches) = (self.max_nodes, self.max_matches);
+        self.max_nodes = all.min(self.max_popup_nodes);
+        self.max_matches = popup_share(all_matches);
+        let mut cut = popups.unread;
+        for p in &popups.tops {
             self.search(s, p, 0);
-            cut |= self.truncated && self.matches < MAX_MATCHES;
-            if self.matches >= MAX_MATCHES {
+            if self.truncated {
+                cut = true;
                 break;
             }
-            self.truncated = false;
         }
+        self.truncated = false;
+        self.popup_nodes = self.nodes;
         self.max_nodes = all;
-        if self.matches < MAX_MATCHES {
-            self.search(s, root, 0);
-        } else {
-            self.truncated = true;
-        }
+        self.max_matches = all_matches;
+        self.search(s, root, 0);
         self.truncated |= cut;
     }
 
     fn search<S: TreeSource>(&mut self, s: &S, el: &S::El, real: u32) {
-        if self.nodes >= self.max_nodes || self.matches >= MAX_MATCHES {
+        if self.nodes >= self.max_nodes || self.matches >= self.max_matches {
             self.truncated = true;
             return;
         }
@@ -805,6 +866,17 @@ mod tests {
         }
     }
 
+    fn pops(tops: &[usize]) -> super::Popups<usize> {
+        super::Popups { tops: tops.to_vec(), unread: false }
+    }
+
+    /// A popup's top beside the window `f` already has (walked from there on its own, not a child of the window).
+    fn popup(f: &mut Fake, role: &'static str, name: &str) -> usize {
+        let p = f.add(0, node(role, name, ""));
+        f.nodes[0].2.retain(|k| *k != p);
+        p
+    }
+
     fn walk(f: &Fake, depth: u32, offscreen: bool) -> super::TreeWalk {
         let mut t = super::TreeWalk::new(depth, offscreen);
         t.visit(f, &0, super::Pos { indent: 0, level: 0 }, 0);
@@ -892,7 +964,7 @@ mod tests {
             f.add(p, node("MenuItem", &format!("item {i}"), ""));
         }
         let mut t = super::TreeWalk::new(6, false);
-        t.window(&f, &[p], &0);
+        t.window(&f, &pops(&[p]), &0);
         assert!(t.truncated, "the popup was cut, so the reply says it stopped");
         assert!(t.out.contains("Window \"W\"") && t.out.contains("Button \"Save\""), "{}", &t.out[t.out.len() - 200..]);
         assert!(t.lines <= super::MAX_NODES);
@@ -902,7 +974,7 @@ mod tests {
         g.nodes[0].2.retain(|k| *k != q);
         g.add(q, node("MenuItem", "one", ""));
         let mut t = super::TreeWalk::new(6, false);
-        t.window(&g, &[q], &0);
+        t.window(&g, &pops(&[q]), &0);
         assert!(!t.truncated);
         assert_eq!(t.out, "(open popup in front of the window:)\n@1.1 Menu \"Short\"\n  @1.2 MenuItem \"one\"\n@1.0 Window \"W\"\n");
     }
@@ -919,7 +991,7 @@ mod tests {
         }
         let mut t = super::TreeWalk::new(6, false);
         t.max_nodes = 3000;
-        t.window(&f, &[p], &0);
+        t.window(&f, &pops(&[p]), &0);
         assert!(t.truncated);
         assert!(t.out.contains("Window \"W\"") && t.out.contains("Button \"Save\""), "{}", t.out);
         assert!(t.nodes <= 3000);
@@ -938,7 +1010,7 @@ mod tests {
         }
         f.add(p, node("MenuItem", "Save all", ""));
         let mut w = super::FindWalk::new("save".into());
-        w.window(&f, &[p], &0);
+        w.window(&f, &pops(&[p]), &0);
         assert_eq!(
             w.out,
             "@1.105 MenuItem \"Save all\"  in Menu \"Recent\"\n@1.2 Button \"Save as\" id=\"saveAs\"  in Group \"Tools\" < Window \"W\"\n@1.3 Button \"Save\"  in Window \"W\"\n"
@@ -946,8 +1018,8 @@ mod tests {
         assert!(!w.truncated);
         // A popup that would take the whole limit leaves a quarter of it for the window.
         let mut w = super::FindWalk::new("save".into());
-        w.max_nodes = 40;
-        w.window(&f, &[p], &0);
+        (w.max_nodes, w.max_popup_nodes) = (40, 30);
+        w.window(&f, &pops(&[p]), &0);
         assert!(w.truncated && w.out.contains("Button \"Save as\"") && w.out.contains("Button \"Save\""), "{}", w.out);
     }
 
@@ -994,5 +1066,109 @@ mod tests {
         t.max_nodes = 20_000;
         t.visit(&f, &0, super::Pos { indent: 0, level: 0 }, 0);
         assert!(!t.truncated && t.out.contains("Button \"Save\"") && t.lines == 2);
+    }
+
+    #[test]
+    fn popups_left_unread_make_both_modes_say_they_stopped() {
+        // More popup windows than are checked: the first POPUP_CHECKS are kept, the rest flagged.
+        let (kept, unread) = super::checked_popups((0..super::POPUP_CHECKS + 1).collect());
+        assert!(unread && kept == (0..super::POPUP_CHECKS).collect::<Vec<_>>());
+        let (kept, unread) = super::checked_popups((0..super::POPUP_CHECKS).collect());
+        assert!(!unread && kept.len() == super::POPUP_CHECKS);
+        // Whatever is in the unread ones is not in the reply, so the reply has to say it stopped: tree mode, and
+        // find mode even with no match at all.
+        let mut f = Fake::new(node("Window", "W", ""));
+        let p = popup(&mut f, "Menu", "Front");
+        let some_unread = super::Popups { tops: vec![p], unread: true };
+        let mut t = super::TreeWalk::new(6, false);
+        t.window(&f, &some_unread, &0);
+        assert!(t.truncated && t.out.contains("Menu \"Front\"") && t.out.contains("Window \"W\""));
+        let mut w = super::FindWalk::new("only in popup 33".into());
+        w.window(&f, &some_unread, &0);
+        assert!(w.truncated && w.out.is_empty() && w.nodes == 2);
+        let mut w = super::FindWalk::new("only in popup 33".into());
+        w.window(&f, &pops(&[p]), &0);
+        assert!(!w.truncated && w.out.is_empty());
+    }
+
+    #[test]
+    fn a_popup_with_no_room_gets_no_heading() {
+        // The first popup ends on line POPUP_LINES - 1 (heading, top, items): the second has room for a heading but
+        // not for its top line, so neither is printed and the window comes next.
+        let mut f = Fake::new(node("Window", "W", ""));
+        let p = popup(&mut f, "Menu", "First");
+        for i in 0..super::POPUP_LINES - 3 {
+            f.add(p, node("MenuItem", &format!("item {i}"), ""));
+        }
+        let q = popup(&mut f, "Menu", "Second");
+        f.add(q, node("MenuItem", "x", ""));
+        let mut t = super::TreeWalk::new(6, false);
+        t.window(&f, &pops(&[p, q]), &0);
+        let lines: Vec<&str> = t.out.lines().collect();
+        assert_eq!(lines.len(), super::POPUP_LINES);
+        assert_eq!(lines[super::POPUP_LINES - 2], format!("  @1.{} MenuItem \"item {}\"", super::POPUP_LINES - 2, super::POPUP_LINES - 4));
+        assert_eq!(lines[super::POPUP_LINES - 1], "@1.0 Window \"W\"");
+        assert_eq!(t.out.matches("(open popup").count(), 1);
+        assert!(t.truncated && !t.out.contains("Second"));
+        // One line shorter and the second popup fits: heading and top line, its item cut.
+        let mut g = Fake::new(node("Window", "W", ""));
+        let p = popup(&mut g, "Menu", "First");
+        for i in 0..super::POPUP_LINES - 4 {
+            g.add(p, node("MenuItem", &format!("item {i}"), ""));
+        }
+        let q = popup(&mut g, "Menu", "Second");
+        g.add(q, node("MenuItem", "x", ""));
+        let mut t = super::TreeWalk::new(6, false);
+        t.window(&g, &pops(&[p, q]), &0);
+        let end = format!("(open popup in front of the window:)\n@1.{q} Menu \"Second\"\n@1.0 Window \"W\"\n");
+        assert!(t.truncated && t.out.ends_with(&end), "{}", &t.out[t.out.len() - 200..]);
+        // No controls left for popups (earlier tries used their share): no heading either.
+        let mut t = super::TreeWalk::new(6, false);
+        t.max_popup_nodes = 0;
+        t.window(&g, &pops(&[p, q]), &0);
+        assert!(t.truncated && t.popup_nodes == 0);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n");
+    }
+
+    #[test]
+    fn find_keeps_matches_for_the_window() {
+        // A popup with more matches than there is room for, and one in the window asked for.
+        let mut f = Fake::new(node("Window", "W", ""));
+        f.add(0, node("Button", "Save document", ""));
+        let p = popup(&mut f, "Menu", "Recent");
+        for i in 0..super::MAX_MATCHES {
+            f.add(p, node("MenuItem", &format!("Save {i}"), ""));
+        }
+        let mut w = super::FindWalk::new("save".into());
+        w.window(&f, &pops(&[p]), &0);
+        assert!(w.truncated, "the popup had more matches than it may give");
+        assert_eq!(w.out.matches("MenuItem").count(), super::popup_share(super::MAX_MATCHES));
+        assert_eq!(w.matches, super::popup_share(super::MAX_MATCHES) + 1);
+        assert!(w.out.ends_with("@1.1 Button \"Save document\"  in Window \"W\"\n"), "{}", w.out);
+        // A popup whose matches all fit is not cut.
+        let mut g = Fake::new(node("Window", "W", ""));
+        g.add(0, node("Button", "Save document", ""));
+        let p = popup(&mut g, "Menu", "Recent");
+        for i in 0..super::popup_share(super::MAX_MATCHES) {
+            g.add(p, node("MenuItem", &format!("Save {i}"), ""));
+        }
+        let mut w = super::FindWalk::new("save".into());
+        w.window(&g, &pops(&[p]), &0);
+        assert!(!w.truncated && w.matches == super::popup_share(super::MAX_MATCHES) + 1);
+    }
+
+    #[test]
+    fn the_limits_hold_over_all_the_tries_of_a_request() {
+        let cached = super::CACHED_NODES;
+        // First try: everything, three quarters of it for popups.
+        assert_eq!(super::Spent { all: 0, popups: 0 }.left(cached), (cached, cached - cached / 4));
+        // Popups that used 10,000 in an earlier try get the rest of their three quarters, not three more quarters.
+        assert_eq!(super::Spent { all: 10_200, popups: 10_000 }.left(cached), (cached - 10_200, cached - cached / 4 - 10_000));
+        // A later try that reads live gets the live limit less what was looked at before, so no request reads more
+        // than the live limit live; popups get three quarters of what the try has left at most.
+        assert_eq!(super::Spent { all: 2_000, popups: 100 }.left(super::WALK_NODES), (1_000, 750));
+        assert_eq!(super::Spent { all: 4_000, popups: 0 }.left(super::WALK_NODES), (0, 0));
+        // The window asked for is never left with nothing while the try has anything.
+        assert_eq!(super::Spent { all: super::WALK_NODES - 1, popups: 0 }.left(super::WALK_NODES), (1, 0));
     }
 }
