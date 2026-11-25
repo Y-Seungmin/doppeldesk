@@ -18,6 +18,8 @@ u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 u.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
 u.GetMenuItemCount.argtypes = [w.HMENU]
 u.GetMenuState.argtypes = [w.HMENU, w.UINT, w.UINT]
+u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+u.GetForegroundWindow.restype = w.HWND
 WM_APP, WM_CONTEXTMENU, WM_CANCELMODE, WM_CLOSE, MN_GETHMENU = 0x8000, 0x007B, 0x001F, 0x0010, 0x01E1
 NIN_SELECT, MF_BYPOSITION, MF_GRAYED, MF_DISABLED = 0x400, 0x400, 0x1, 0x2
 results = []
@@ -38,22 +40,38 @@ def icon_shown(h):
     return shell.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(r)) == 0
 
 
-def windows_of(cls):
+def pid_of(h):
+    pid = w.DWORD()
+    u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    return pid.value
+
+
+def windows_of(cls, pid=None):
+    """Visible top-level windows of a class; with `pid`, only that process's (#32768 is every program's menu)."""
     out = []
     def cb(h, _):
         name = ctypes.create_unicode_buffer(64)
         u.GetClassNameW(h, name, 64)
-        if name.value == cls and u.IsWindowVisible(h):
+        if name.value == cls and u.IsWindowVisible(h) and (pid is None or pid_of(h) == pid):
             out.append(h)
         return True
     u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
     return out
 
 
-def menu_lines(tray):
-    """Open the tray's menu, read its items (text, greyed, not selectable), close it again."""
+def menu_lines(tray, again=True):
+    """Open the tray's menu, read its items (text, greyed, not selectable), close it again. Only the tray's own menu
+    window counts (another program's open menu is not it). When no menu opens at all, say so with the window then in
+    front, and try once more: that miss was seen (2026-11-25: 1 run in 3, not reproduced in 22 reads) and must not
+    read as an empty menu; a menu that never opens fails both tries."""
+    mine = pid_of(tray)
     u.PostMessageW(tray, WM_APP + 1, 0, WM_CONTEXTMENU)
-    popup = wait(lambda: (windows_of("#32768") or [None])[0], 5)
+    popup = wait(lambda: (windows_of("#32768", mine) or [None])[0], 5, step=0.05)
+    if not popup:
+        front = u.GetForegroundWindow()
+        print("     (the tray menu did not open within 5 s; front window: pid %d, %s)" % (
+            pid_of(front) if front else 0, "trying once more" if again else "giving up"), flush=True)
+        return menu_lines(tray, False) if again else []
     hmenu = u.SendMessageW(popup, MN_GETHMENU, 0, 0)
     items = []
     for i in range(u.GetMenuItemCount(hmenu)):
@@ -62,7 +80,7 @@ def menu_lines(tray):
         st = u.GetMenuState(hmenu, i, MF_BYPOSITION)
         items.append((buf.value, bool(st & MF_GRAYED), bool(st & (MF_GRAYED | MF_DISABLED))))
     u.PostMessageW(tray, WM_CANCELMODE, 0, 0)
-    wait(lambda: not windows_of("#32768") or None, 5)
+    wait(lambda: not windows_of("#32768", mine) or None, 5)
     return items
 
 

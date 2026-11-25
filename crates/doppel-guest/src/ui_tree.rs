@@ -19,6 +19,8 @@ use windows::Win32::UI::Accessibility::{
 
 /// Lines in tree mode: enough for a busy dialog; for more, the agent narrows with depth or find.
 const MAX_NODES: usize = 800;
+/// Of those, what open popups may use: the rest is kept for the window asked for.
+const POPUP_LINES: usize = 600;
 /// Find mode prints little, so it may look at far more of the tree.
 const FIND_NODES: usize = 5000;
 /// Controls tree mode looks at: offscreen ones left out still cost a look, so this is apart from the line limit
@@ -81,7 +83,8 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
         let walker = uia.RawViewWalker().ok()?;
         let mut cur = el.clone();
         let mut first = None;
-        for step in 0..64 {
+        // Up to the desktop (a bound only against a provider whose parents never end).
+        for step in 0..1024 {
             // A window that is part of a shown top-level window first. Edge can leave a page's element pointing at a
             // render window it has parked in a hidden, disabled top-level window (after offering to translate the
             // page, 2026-11-25): taking that one made a ref click "blocked by a modal" with nothing modal open.
@@ -98,7 +101,7 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
                     HWND(h.0),
                     windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
                 );
-                if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(root).as_bool() {
+                if crate::windows_list::shown(root) {
                     return Some(HWND(h.0));
                 }
                 first.get_or_insert(HWND(h.0));
@@ -350,6 +353,29 @@ impl TreeWalk {
         true
     }
 
+    /// The open popups in front of a window (they are usually what the agent just opened), then the window. Popups
+    /// get at most POPUP_LINES of the lines, so a long drop-down never leaves the window asked for out; whatever
+    /// stops at a limit marks the reply as stopped at the node limit.
+    fn window<S: TreeSource>(&mut self, s: &S, popups: &[S::El], root: &S::El) {
+        let top = Pos { indent: 0, level: 0 };
+        let all = self.max_lines;
+        self.max_lines = all.min(POPUP_LINES);
+        let mut cut = false;
+        for p in popups {
+            // No room left for this popup (or its heading): it is cut too.
+            if !self.print(0, "(open popup in front of the window:)") {
+                cut = true;
+                break;
+            }
+            self.visit(s, p, top, 0);
+            cut |= self.truncated;
+            self.truncated = false;
+        }
+        self.max_lines = all;
+        self.visit(s, root, top, 0);
+        self.truncated |= cut;
+    }
+
     /// `real` is the actual nesting.
     fn visit<S: TreeSource>(&mut self, s: &S, el: &S::El, pos: Pos, real: u32) {
         if self.lines >= self.max_lines || self.nodes >= self.max_nodes {
@@ -424,7 +450,10 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let desktop = uia.GetRootElement().map_err(|e| e.to_string())?;
         // Popups UI Automation does not already place under the window (it does for owned WinForms drop-downs),
         // and only ones with something in them: the IME indicator and menu shadows are empty panes.
-        let popups: Vec<IUIAutomationElement> = crate::windows_list::popups_of(hwnd)
+        let candidates = crate::windows_list::popups_of(hwnd);
+        // Each candidate checked costs a few reads: they count toward the walk limit like controls looked at.
+        let checked = candidates.len();
+        let popups: Vec<IUIAutomationElement> = candidates
             .into_iter()
             .filter_map(|p| uia.ElementFromHandle(p).ok())
             .filter(|e| {
@@ -441,7 +470,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let chromium = String::from_utf16_lossy(&class[..n]) == CHROMIUM_CLASS;
         let mut tries = 0;
         // Controls tree mode may still look at in this request, over all tries.
-        let mut budget = WALK_NODES;
+        let mut budget = WALK_NODES.saturating_sub(checked);
         let snap = crate::refs::begin();
         loop {
             crate::refs::clear(snap);
@@ -449,14 +478,8 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
                 let src = UiaSource { walker: walker.clone(), raw: raw.clone(), snap, blind_menu: std::cell::Cell::new(false) };
                 let mut t = TreeWalk::new(depth, offscreen);
                 t.max_nodes = budget;
-                let top = Pos { indent: 0, level: 0 };
-                // Its open menus and drop-downs first: they are in front, and usually what the agent just opened.
-                for pe in &popups {
-                    if t.print(0, "(open popup in front of the window:)") {
-                        t.visit(&src, &(pe.clone(), false), top, 0);
-                    }
-                }
-                t.visit(&src, &(root.clone(), false), top, 0);
+                let pops: Vec<_> = popups.iter().map(|p| (p.clone(), false)).collect();
+                t.window(&src, &pops, &(root.clone(), false));
                 tries += 1;
                 budget -= t.nodes.min(budget);
                 // A walk that ran into a limit is not tried again: the limits are per request, not per try.
@@ -722,6 +745,31 @@ mod tests {
         t.max_lines = 1;
         t.visit(&chain(super::HARD_DEPTH as usize), &0, super::Pos { indent: 0, level: 0 }, 0);
         assert!(t.truncated && t.lines == 1);
+    }
+
+    #[test]
+    fn a_long_popup_leaves_room_for_the_window() {
+        let mut f = Fake::new(node("Window", "W", ""));
+        f.add(0, node("Button", "Save", ""));
+        let p = f.add(0, node("Menu", "Long", "")); // stands for a popup's top: walked from here on its own
+        f.nodes[0].2.retain(|k| *k != p); // not a child of the window
+        for i in 0..2000 {
+            f.add(p, node("MenuItem", &format!("item {i}"), ""));
+        }
+        let mut t = super::TreeWalk::new(6, false);
+        t.window(&f, &[p], &0);
+        assert!(t.truncated, "the popup was cut, so the reply says it stopped");
+        assert!(t.out.contains("Window \"W\"") && t.out.contains("Button \"Save\""), "{}", &t.out[t.out.len() - 200..]);
+        assert!(t.lines <= super::MAX_NODES);
+        // A short popup and the window both fit, nothing cut.
+        let mut g = Fake::new(node("Window", "W", ""));
+        let q = g.add(0, node("Menu", "Short", ""));
+        g.nodes[0].2.retain(|k| *k != q);
+        g.add(q, node("MenuItem", "one", ""));
+        let mut t = super::TreeWalk::new(6, false);
+        t.window(&g, &[q], &0);
+        assert!(!t.truncated);
+        assert_eq!(t.out, "(open popup in front of the window:)\n@1.1 Menu \"Short\"\n  @1.2 MenuItem \"one\"\n@1.0 Window \"W\"\n");
     }
 
     #[test]

@@ -56,16 +56,19 @@ pub fn hidden_exact(title: &str) -> bool {
     all.into_iter().any(|h| !shown.contains(&h) && title_of(h).to_lowercase() == want)
 }
 
+/// Whether a window is really shown: visible and not cloaked by DWM (hidden UWP frames, other virtual desktops).
+pub fn shown(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4) };
+    unsafe { IsWindowVisible(hwnd) }.as_bool() && cloaked == 0
+}
+
 /// Visible, uncloaked top-level windows on this thread's desktop, front to back (EnumWindows gives Z order).
 /// `titled` also drops untitled ones (menus, tooltips), which a screenshot still needs.
 pub fn visible(titled: bool) -> Vec<HWND> {
     let mut all: Vec<HWND> = Vec::new();
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)) };
-    all.retain(|&hwnd| unsafe {
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-        IsWindowVisible(hwnd).as_bool() && cloaked == 0 && (!titled || GetWindowTextLengthW(hwnd) > 0)
-    });
+    all.retain(|&hwnd| shown(hwnd) && (!titled || unsafe { GetWindowTextLengthW(hwnd) } > 0));
     all
 }
 

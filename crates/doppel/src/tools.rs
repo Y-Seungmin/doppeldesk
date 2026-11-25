@@ -601,7 +601,7 @@ fn changes(r: &doppel_proto::Response) -> String {
 /// For a scaled screenshot: the image's size and the screen pixels it shows, as the whole numbers really returned
 /// (the image size is rounded down, so the ratio is not exactly the scale asked for, and a rounded factor would put
 /// a point on a wide screen a pixel off). Empty at full size or from a helper that does not say.
-fn per_pixel(d: &serde_json::Map<String, serde_json::Value>) -> String {
+fn per_pixel(d: &serde_json::Map<String, serde_json::Value>, asked: bool) -> String {
     let size = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_u64()).filter(|n| *n > 0);
     let src = d.get("source").and_then(|v| v.as_array());
     let (Some(sw), Some(sh), Some(w), Some(h)) =
@@ -609,7 +609,8 @@ fn per_pixel(d: &serde_json::Map<String, serde_json::Value>) -> String {
     else {
         return String::new();
     };
-    if (sw, sh) == (w, h) {
+    // Asked for a smaller picture: always say what came back (a tiny region may not shrink at all).
+    if (sw, sh) == (w, h) && !asked {
         return String::new();
     }
     format!("; scaled: these {w}x{h} image pixels show {sw}x{sh} screen pixels (screen offset = image x * {sw}/{w}, image y * {sh}/{h})")
@@ -701,6 +702,7 @@ on the image is that rectangle's corner plus its offset (when scaled, the offset
         annotations(read_only_hint = true)
     )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
+        let a_scaled = a.scale.is_some_and(|s| s < 1.0);
         let action = Action::Screenshot { scale: a.scale, quality: a.quality, region: a.region, window: a.window };
         match self.ask(action, Duration::from_secs(30)).await {
             Ok((r, jpeg)) => {
@@ -716,7 +718,7 @@ on the image is that rectangle's corner plus its offset (when scaled, the offset
                         text.push_str(&format!(" (clamped from {asked})"));
                     }
                 }
-                text.push_str(&per_pixel(&r.data));
+                text.push_str(&per_pixel(&r.data, a_scaled));
                 CallToolResult::success(vec![ContentBlock::image(b64, "image/jpeg"), ContentBlock::text(with_notes(text))])
             }
             Err(e) => fail(e),
@@ -969,11 +971,15 @@ mod tests {
     fn per_pixel_uses_the_sizes_returned() {
         let d = |v: serde_json::Value| v.as_object().unwrap().clone();
         assert_eq!(
-            per_pixel(&d(serde_json::json!({"width": 9, "height": 9, "source": [99, 99]}))),
+            per_pixel(&d(serde_json::json!({"width": 9, "height": 9, "source": [99, 99]})), true),
             "; scaled: these 9x9 image pixels show 99x99 screen pixels (screen offset = image x * 99/9, image y * 99/9)"
         );
-        assert_eq!(per_pixel(&d(serde_json::json!({"width": 99, "height": 99, "source": [99, 99]}))), "");
-        assert_eq!(per_pixel(&d(serde_json::json!({"width": 9, "height": 9}))), "");
+        assert_eq!(per_pixel(&d(serde_json::json!({"width": 99, "height": 99, "source": [99, 99]})), false), "");
+        assert_eq!(per_pixel(&d(serde_json::json!({"width": 9, "height": 9})), true), "");
+        assert_eq!(
+            per_pixel(&d(serde_json::json!({"width": 1, "height": 1, "source": [1, 1]})), true),
+            "; scaled: these 1x1 image pixels show 1x1 screen pixels (screen offset = image x * 1/1, image y * 1/1)"
+        );
     }
 
     #[test]

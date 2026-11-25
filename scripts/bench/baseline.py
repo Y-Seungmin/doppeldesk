@@ -418,7 +418,8 @@ def run(b):
         clamp_px = "busy=%.1f here=%.1f beside=%.1f" % (busy, here, beside)
         clamp_ok = busy > 8 and "clamped" in ttxt and "0,0,120,100" in ttxt and here < 12 and beside > here + 5
     # Each refusal for its own reason, not just any error.
-    said = lambda r, words: bool(r.get("isError")) and words in " ".join(c.get("text", "") for c in r["content"])
+    said = lambda r, words: (bool(r.get("isError")) and words in " ".join(c.get("text", "") for c in r["content"])
+                             and not any(c.get("type") == "image" for c in r["content"]))
     off, _ = b.c.call("screenshot", region=[W + 500, H + 500, 10, 10])
     zero, _ = b.c.call("screenshot", region=[10, 10, 0, 50])
     wb = next((w for w in b.windows() if w["title"] == "dd-bench"), None)
@@ -479,8 +480,14 @@ def run(b):
     marked = len(re.findall(r" offscreen \[", ot))
     keeps = 'Edit "Search the big page"' in dt and 'Hyperlink "Top link 1"' in dt and "Bottom link" not in dt
     whole = "stopped at the node limit" not in ot  # the count can only be checked against an untruncated tree
+    # Nothing onscreen missing: every link the whole tree shows as onscreen is in the default tree, which is whole too.
+    onscreen = set(re.findall(r'Hyperlink ("[^"]*")(?! offscreen)[^\n]*', ot))
+    onscreen = {n for n in onscreen if re.search(r'Hyperlink %s(?:(?! offscreen)[^\n])*\[' % re.escape(n), ot)}
+    missing = sorted(n for n in onscreen if "Hyperlink " + n not in dt)
+    keeps = keeps and not missing and "stopped at the node limit" not in dt
     good = len(dt) <= 20000 and keeps and left > 0 and whole and left == marked and "Bottom link" in ot
-    b.done(good, None, "default=%d chars, left out %d (marked %d), keeps=%s, all=%d chars" % (len(dt), left, marked, keeps, len(ot)))
+    b.done(good, None, "default=%d chars, left out %d (marked %d), keeps=%s, onscreen links=%d missing=%s, all=%d chars" % (
+        len(dt), left, marked, keeps, len(onscreen), missing[:3], len(ot)))
     b.c.call("window", window="dd-bench big page", action="close")
 
     b.task("T12", "screenshot sizes")
@@ -565,7 +572,8 @@ def run(b):
         # item or something scrolled away.
         offer = offer or next((l for l in ftxt.splitlines()
                                if re.match(r'@\S+ Button "[^"]*(번역|[Tt]ranslat)', l) and " offscreen " not in l
-                               and "  in ToolBar" in l and "Document" not in l), None)
+                               and "  in ToolBar" in l and "Document" not in l
+                               and re.search(r'\[-?\d+,-?\d+,[1-9]\d*,[1-9]\d*\]', l)), None)
     b.agent("scroll", x=700, y=500, dy=5)  # the link is further down
     _, tree, _ = b.agent("ui_tree", window="dd-bench page two", find="Back home")
     home = ref_of(tree, r'Hyperlink "Back home"')

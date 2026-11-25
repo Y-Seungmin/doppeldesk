@@ -163,10 +163,22 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
     let mut bound = [0, 0, sw, sh]; // x0, y0, x1, y1
     let mut origin = (0, 0);
     if let Some(t) = window {
-        let h = crate::windows_list::find(t)?;
-        // The window asked for is hidden; another whose title only contains the words is not it.
-        let partial = crate::windows_list::title_of(h).to_lowercase() != t.to_lowercase();
-        if (partial && crate::windows_list::hidden_exact(t)) || unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
+        // A window titled exactly that but not shown: say so, rather than "not found" or a window whose title only
+        // contains the words (which `window action=restore` with this title would pick too).
+        let hidden = crate::windows_list::hidden_exact(t);
+        let h = match crate::windows_list::find(t) {
+            Ok(h) => h,
+            Err(_) if hidden => return Err(format!("nothing captured: the window titled {t:?} is hidden (not shown on the agent desktop)")),
+            Err(e) => return Err(e),
+        };
+        let other = crate::windows_list::title_of(h);
+        if hidden && other.to_lowercase() != t.to_lowercase() {
+            return Err(format!(
+                "nothing captured: the window titled {t:?} is hidden (not shown on the agent desktop); {other:?} only contains \
+                 those words: pass its whole title to capture it"
+            ));
+        }
+        if unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } {
             return Err(format!("nothing captured: the window {t:?} is minimized or hidden (window action=restore first)"));
         }
         let mut r = RECT::default();
