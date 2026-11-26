@@ -287,10 +287,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Whether the session on screen (still among the sessions found) is kept though another one shows news: while
+/// the person is in control of it, or while it showed something new in the last 5 s (`quiet_for`: since then).
+fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
+    control || quiet_for.is_some_and(|t| t < Duration::from_secs(5))
+}
+
 /// A problem as the status line says it. Those from the agent desktop and from sending (`view::send_control`) are
 /// English texts, shared with `doppel view`; this window speaks Korean. One that is not known is shown as it is.
 fn problem_ko(p: &str) -> String {
-    const KNOWN: [(&str, &str); 11] = [
+    const KNOWN: [(&str, &str); 13] = [
+        ("the viewer had already given up on it", "에이전트 화면이 바빠서 입력이 제때 실행되지 못함, 실행된 것 없음"),
+        ("that input was meant for an earlier session", "이전 세션에 보낸 입력이라 실행되지 않음"),
         ("another viewer is in control", "다른 보기 창이 조작 중이라 실행되지 않음"),
         ("your control of the agent desktop had ended", "조작이 이미 끝나 있었음(5초 동안 소식이 없었거나 세션이 넘어감), 실행된 것 없음 · Ctrl+]로 다시 잡기"),
         ("this viewer was given control already", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기"),
@@ -345,7 +353,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let mut changed = false;
     // Stay on the session shown while it is alive; otherwise take whichever has news.
     let current = s.shown.as_ref().map(|(_, d, _)| d.clone());
-    let current_alive = s.sources.iter().any(|x| Some(&x.dir) == current.as_ref() && x.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+    // While the person is in control of it, it is never left for another one's news, however long it shows
+    // nothing new: their clicks and keys must not lose their desktop (only when its folder is gone).
+    let current_alive = s.sources.iter().any(|x| Some(&x.dir) == current.as_ref() && stays(s.ctl.on, x.seen.map(|t| t.elapsed())));
     for i in 0..s.sources.len() {
         let (name, dir, seen_frame) = (s.sources[i].name.clone(), s.sources[i].dir.clone(), s.sources[i].frame);
         // Only JPEG frames are this viewer's: a Sixel frame (for doppel view) has another picture and size.
@@ -988,6 +998,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_session_in_control_is_not_left_for_news() {
+        let s = Duration::from_secs;
+        assert!(stays(false, Some(s(4))) && !stays(false, Some(s(5))) && !stays(false, None));
+        // In control of a desktop that shows nothing new (the person reads a page): kept, whatever another shows.
+        assert!(stays(true, Some(s(60))) && stays(true, None));
+    }
+
+    #[test]
     fn problems_are_said_in_korean() {
         // The texts as the guest (hold.rs, main.rs) and send_control give them.
         for en in [
@@ -997,6 +1015,8 @@ mod tests {
             "the agent is stopping this session; control was not taken",
             "input is run only from the viewer in control, with the token of its control; nothing was run. Take control first",
             "expired before it could run (the agent desktop was busy); nothing was done",
+            "the viewer had already given up on it (the agent desktop was busy); nothing was run",
+            "that input was meant for an earlier session; nothing was run",
             "this session's helper is from an older doppeldesk and cannot stop the agent while you are in control; control was not taken (start the session again with this version)",
             "the agent desktop did not give this viewer control",
             "some input got no answer",

@@ -261,7 +261,8 @@ impl Turns {
                     (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
                 },
                 asked: back.asked.or(first.asked),
-                lapsed: back.lapsed,
+                // "Done" with no control says nothing of how the control before it ended.
+                lapsed: if back.held_ms.is_some() { back.lapsed } else { first.lapsed },
             },
             None => back,
         };
@@ -635,6 +636,18 @@ mod tests {
         let b = back(t.release(A, 5_000));
         t.tell(b, &[]);
         assert!(t.note().unwrap().starts_with("the person had control of the agent desktop for 2 s (you asked: check it)"), "{}", t.note().unwrap());
+        // A control that lapsed, then a request answered with "done" and no control: the note still says the
+        // viewer went away, not that it handed back.
+        let mut t = Turns::default();
+        hold(&mut t, A, 0);
+        let b = t.tick(LAPSE_MS).back.unwrap();
+        assert!(b.lapsed);
+        t.tell(b, &[]);
+        t.ask("look at it", 6_000);
+        let b = back(t.answer(8_000));
+        t.tell(b, &[]);
+        let n = t.note().unwrap();
+        assert!(n.contains("(you asked: look at it)") && n.contains("went away without handing back") && !n.contains("handed it back"), "{n}");
         // Once the agent acted, the next turn of the person's is told by itself.
         t.acted();
         hold(&mut t, A, 20_000);

@@ -383,8 +383,9 @@ pub fn run() -> Result<(), String> {
             && (control || sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5))));
         let mut fresh = None;
         for s in sources.iter_mut() {
-            let other = Some(&s.dir) != current.as_ref();
-            if let Some(l) = read_live(&s.dir, false).filter(|l| !l.jpeg && (l.key() != s.frame || (quiet && other && beating(&s.dir, l.session)))) {
+            // Not the session on screen: another folder, or the same folder started again (a Sandbox mailbox).
+            let other = |l: &Live| shown_live.as_ref().is_none_or(|(d, old)| *d != s.dir || old.session != l.session);
+            if let Some(l) = read_live(&s.dir, false).filter(|l| !l.jpeg && (l.key() != s.frame || (quiet && other(l) && beating(&s.dir, l.session)))) {
                 s.seen = Some(Instant::now());
                 if !current_alive || Some(&s.dir) == current.as_ref() {
                     fresh = Some((s.name.clone(), s.dir.clone(), l));

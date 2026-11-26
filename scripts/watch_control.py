@@ -171,6 +171,12 @@ try:
         wait(lambda: form(c2), 30)
         c2.call("screenshot")
         time.sleep(1.5)
+        # The second session is on screen now: it asks for nobody, so there is no "done" button and a click where
+        # the first one's was answers nothing.
+        u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(dx, dy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(dx, dy))
+        r = c.call("hand_off", wait_s=2)[0]
+        note = " ".join(x["text"] for x in r["content"])
+        check("meanwhile the other session was on screen: no done button for the first", "asked the person" in note and "still so" in note, note[:120])
     finally:
         c2.call("session_stop"); c2.p.stdin.close(); c2.p.wait(10)
     time.sleep(7.5)  # its beat is 5 s old, the window looks once a second, reads the turn every 0.4 s
