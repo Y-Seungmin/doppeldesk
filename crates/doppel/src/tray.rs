@@ -223,6 +223,7 @@ fn remove_icon(hwnd: HWND) {
 /// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
 fn tick(hwnd: HWND) {
     let mut notice: Option<(String, String)> = None;
+    let mut call = false;
     let mut announced: Vec<(PathBuf, SystemTime)> = Vec::new();
     let mut called: Vec<(PathBuf, SystemTime)> = Vec::new();
     let mut nid = base_data(hwnd);
@@ -242,6 +243,7 @@ fn tick(hwnd: HWND) {
         let wait: Vec<(PathBuf, SystemTime)> = if held_back(notice.is_some(), !calls.is_empty()) { std::mem::take(&mut announced) } else { Vec::new() };
         if !calls.is_empty() {
             notice = Some(call_notice(&calls));
+            call = true;
             called = calls.iter().map(|x| x.key()).collect();
         }
         s.asking = s.sessions.iter().filter(|x| x.asks().is_some()).map(|x| x.key()).collect();
@@ -277,7 +279,7 @@ fn tick(hwnd: HWND) {
         nid.uFlags |= NIF_INFO;
         fill(&mut nid.szInfoTitle, &title);
         fill(&mut nid.szInfo, &body);
-        nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        nid.dwInfoFlags = notice_flags(call);
     }
     // Fails when the icon was never added (the notification area was not up yet): add it now.
     if nid.uFlags.0 != 0 && unsafe { !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
@@ -316,6 +318,13 @@ fn announce(fresh: &[&Session]) -> (String, String) {
 /// Whether the news of new sessions waits for the next scan: when a call for the person takes this scan's balloon.
 fn held_back(news: bool, call: bool) -> bool {
     news && call
+}
+
+/// News of a new session keeps out of the way in quiet time (Do Not Disturb, the first hour after setup). A call
+/// does not: the agent stands still until the person comes, and a balloon the shell drops in quiet time leaves
+/// no trace in the notification centre (first live test, 2026-11-26).
+fn notice_flags(call: bool) -> windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FLAGS {
+    if call { NIIF_INFO } else { NIIF_INFO | NIIF_RESPECT_QUIET_TIME }
 }
 
 /// The notice for agents that just started asking for the person.
@@ -689,6 +698,8 @@ mod tests {
         assert_eq!(look(&[busy.clone(), a.clone()]), (a.colour, true), "the one that waits for the person wins the icon");
         assert_eq!(tip(&[busy.clone(), a.clone()]), "doppeldesk · 세션 2개, 사람을 기다리는 세션 1개");
         assert_eq!(call_notice(&[&a, &a]).0, "에이전트 2개가 부름");
+        assert_eq!(notice_flags(true), NIIF_INFO, "a call is shown in quiet time too");
+        assert_eq!(notice_flags(false), NIIF_INFO | NIIF_RESPECT_QUIET_TIME);
         // A call in the same scan as news of a new session: the news waits, it is not dropped.
         assert!(held_back(true, true));
         assert!(!held_back(true, false) && !held_back(false, true) && !held_back(false, false));

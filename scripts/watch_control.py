@@ -158,6 +158,26 @@ try:
     r = c.call("hand_off", wait_s=8)[0]
     note = " ".join(x["text"] for x in r["content"])
     check("the done button answers the agent's request", "it is your turn again" in note and "without taking control" in note, note[:160])
+
+    # The window goes to another session that shows news, that one ends, and the first one, asking and showing
+    # nothing new, must come back on screen: its "done" button is there to press (first live test, 2026-11-26).
+    c.call("key", keys="shift")
+    c.call("hand_off", reason="come back to me")
+    time.sleep(5.5)  # quiet for 5 s: another session's news is taken
+    c2 = Client("watch-control-2")
+    try:
+        c2.call("session_start", backend="hidden")
+        c2.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
+        wait(lambda: form(c2), 30)
+        c2.call("screenshot")
+        time.sleep(1.5)
+    finally:
+        c2.call("session_stop"); c2.p.stdin.close(); c2.p.wait(10)
+    time.sleep(7.5)  # its beat is 5 s old, the window looks once a second, reads the turn every 0.4 s
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(dx, dy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(dx, dy))
+    r = c.call("hand_off", wait_s=8)[0]
+    note = " ".join(x["text"] for x in r["content"])
+    check("after another session ended, the one that asks is on screen again and its done button answers", "it is your turn again" in note and "come back to me" in note, note[:160])
 finally:
     if watch:
         watch.terminate(); watch.wait(5)

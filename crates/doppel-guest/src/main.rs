@@ -54,6 +54,9 @@ fn publish(dir: &Path, session: u64, turns: &hold::Turns) {
     }
 }
 
+/// The windows as they were when the first turn of the person's began that the agent has not been told of yet.
+static TOLD_FROM: std::sync::Mutex<Option<changes::Snap>> = std::sync::Mutex::new(None);
+
 /// The turn changed. Refs from before a person's control are void; when the agent may act again, it gets a note
 /// with what changed meanwhile.
 fn turn_changed(turns: &mut hold::Turns, before: &mut Option<changes::Snap>, change: hold::Change) {
@@ -61,8 +64,16 @@ fn turn_changed(turns: &mut hold::Turns, before: &mut Option<changes::Snap>, cha
         refs::void_all();
     }
     if let Some(back) = change.back {
-        let changed = before.take().map(|b| changes::diff(&b, &changes::snap())).unwrap_or_default();
-        turns.set_note(hold::note(&back, &changed));
+        // While the agent has not had the last note, what changed is counted from the start of the first turn it
+        // has not been told of, and the note is added to (`Turns::tell`), not replaced.
+        let mut told = TOLD_FROM.lock().unwrap_or_else(|e| e.into_inner());
+        if turns.note().is_none() {
+            *told = None;
+        }
+        let from = told.take().or(before.take());
+        let changed = from.as_ref().map(|b| changes::diff(b, &changes::snap())).unwrap_or_default();
+        turns.tell(back, &changed);
+        *told = from;
     }
     if turns.info().is_none() {
         *before = None; // the agent's turn: the next person's turn is compared with the windows as they are then

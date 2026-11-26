@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
-use crate::view::{Say, Source, read_hold, read_live, refresh, send_control};
+use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
 use doppel_proto::{Action, Button};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -287,6 +287,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// A problem as the status line says it. Those from the agent desktop and from sending (`view::send_control`) are
+/// English texts, shared with `doppel view`; this window speaks Korean. One that is not known is shown as it is.
+fn problem_ko(p: &str) -> String {
+    const KNOWN: [(&str, &str); 11] = [
+        ("another viewer is in control", "다른 보기 창이 조작 중이라 실행되지 않음"),
+        ("your control of the agent desktop had ended", "조작이 이미 끝나 있었음(5초 동안 소식이 없었거나 세션이 넘어감), 실행된 것 없음 · Ctrl+]로 다시 잡기"),
+        ("this viewer was given control already", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기"),
+        ("the agent is stopping this session", "에이전트가 세션을 끝내는 중이라 조작을 잡지 못함"),
+        ("input is run only from the viewer in control", "조작 중인 창의 입력만 실행됨 · Ctrl+]로 먼저 잡기"),
+        ("expired before it could run", "에이전트 화면이 바빠서 입력이 실행되지 못함"),
+        ("this session's helper is from an older doppeldesk", "이 세션의 도우미가 예전 버전이라 조작을 잡지 못함(이 버전으로 세션을 다시 시작)"),
+        ("the agent desktop did not give this viewer control", "에이전트 화면이 이 창에 조작을 주지 않음"),
+        ("some input got no answer", "입력에 답이 없음"),
+        ("could not write to the agent desktop's input file", "에이전트 화면에 입력을 보내지 못함"),
+        ("an input too big to send was dropped", "너무 큰 입력이라 보내지 않음"),
+    ];
+    match KNOWN.iter().find(|(en, _)| p.starts_with(en)) {
+        // The system's own words for why the file could not be written come after the last ": ".
+        Some((en, ko)) if en.starts_with("could not write") => match p.rsplit_once("): ") {
+            Some((_, why)) => format!("{ko}: {why}"),
+            None => ko.to_string(),
+        },
+        Some((_, ko)) => ko.to_string(),
+        None => p.to_string(),
+    }
+}
+
 fn client(hwnd: HWND) -> RECT {
     let mut r = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut r) };
@@ -296,10 +323,19 @@ fn client(hwnd: HWND) -> RECT {
 /// Beat, pick up new frames and actions, advance the pointer. True when the window needs repainting.
 fn tick(s: &mut State, hwnd: HWND) -> bool {
     let now = Instant::now();
+    // Nothing alive is on screen (looked at once a second): the session shown is gone or its guest stopped beating,
+    // or nothing was shown yet. Then a session that is alive is taken though it shows nothing new, the one that
+    // asks for the person last, so it stays (found in the first live test: the window kept a dead session's
+    // picture while the agent that had called waited in another).
+    let mut quiet = false;
     if now - s.last_beat >= Duration::from_secs(1) {
         s.last_beat = now;
         s.beat += 1;
         refresh(&mut s.sources, &s.local, true);
+        quiet = !s.ctl.on && s.shown.as_ref().is_none_or(|(_, d, l)| !s.sources.iter().any(|x| x.dir == *d) || !beating(d, l.session));
+        if quiet {
+            s.sources.sort_by_key(|x| asking(&x.dir));
+        }
         let r = client(hwnd);
         let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
         for src in &s.sources {
@@ -318,7 +354,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         if old.as_ref() == Some(&l) || (current_alive && Some(&dir) != current.as_ref()) {
             continue;
         }
-        if l.key() == seen_frame && old.is_none() {
+        if l.key() == seen_frame && old.is_none() && !(quiet && beating(&dir, l.session)) {
             continue; // a frame left behind by a stopped session
         }
         s.sources[i].seen = Some(now);
@@ -365,6 +401,11 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
                 // Three times, then the button stays lit until the window comes to the front (FLASHW_TRAY with a count).
                 let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_TRAY, uCount: 3, dwTimeout: 0 };
                 let _ = unsafe { FlashWindowEx(&info) };
+            }
+            // What went wrong before the turn changed is no longer what the line should say (a viewer refused
+            // because another was in control went on saying so after that one handed back).
+            if !s.ctl.on {
+                s.ctl.problem = None;
             }
             s.ctl.hold = hold;
             changed = true;
@@ -718,7 +759,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             (Some((name, ..)), Some((a, t))) => format!("{} · {} · {} · Ctrl+]: 조작", place(name), describe(a), ago(t.elapsed())),
         };
         let line = match &s.ctl.problem {
-            Some(p) => format!("{line} · ({p})"),
+            Some(p) => format!("{line} · ({})", problem_ko(p)),
             None => line,
         };
         text(dc, &mut bar, &line, COLORREF(0x00f0_f0f0), false);
@@ -945,6 +986,30 @@ pub fn describe(a: &LastAction) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problems_are_said_in_korean() {
+        // The texts as the guest (hold.rs, main.rs) and send_control give them.
+        for en in [
+            "another viewer is in control of this agent desktop; nothing was run",
+            "your control of the agent desktop had ended (the viewer was not heard from for 5 s, or the session moved on); nothing was run. Take control again",
+            "this viewer was given control already and did not send its token; nothing was run. That control ends by itself within 5 s: take control again then",
+            "the agent is stopping this session; control was not taken",
+            "input is run only from the viewer in control, with the token of its control; nothing was run. Take control first",
+            "expired before it could run (the agent desktop was busy); nothing was done",
+            "this session's helper is from an older doppeldesk and cannot stop the agent while you are in control; control was not taken (start the session again with this version)",
+            "the agent desktop did not give this viewer control",
+            "some input got no answer",
+            "an input too big to send was dropped",
+        ] {
+            let ko = problem_ko(en);
+            assert!(!ko.is_ascii() && !ko.contains("viewer") && !ko.contains("control"), "{en} -> {ko}");
+        }
+        assert_eq!(problem_ko("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
+                   "에이전트 화면에 입력을 보내지 못함: 지정된 경로를 찾을 수 없습니다. (os error 3)");
+        assert_eq!(problem_ko("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
+        assert_eq!(problem_ko("something new"), "something new");
+    }
 
     #[test]
     fn done_answers_only_the_request_it_was_drawn_for() {

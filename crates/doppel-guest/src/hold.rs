@@ -26,6 +26,8 @@ pub struct Turns {
     story: Option<Story>,
     /// For the agent now that it may act again; kept until one of its actions was started.
     note: Option<String>,
+    /// What that note tells, so a turn of the person's that ends before the agent had the note is added to it.
+    told: Option<Back>,
 }
 
 #[derive(Default)]
@@ -59,7 +61,7 @@ pub struct Change {
 }
 
 /// How a turn of the person's went, told when it is the agent's again.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Back {
     /// How long viewers were in control in all; None: the person answered the request without taking control.
     pub held_ms: Option<u64>,
@@ -242,8 +244,29 @@ impl Turns {
         ))
     }
 
+    #[cfg(test)]
     pub fn set_note(&mut self, note: String) {
         self.note = Some(note);
+    }
+
+    /// A turn of the person's ended (`back`); `changes`: what changed on the desktop since the first turn the
+    /// agent has not been told of. A note the agent has not had yet is not replaced but added to: the person may
+    /// hand back, take control again and hand back before the agent's next call, and it must hear of all of it
+    /// (what it asked, every control, everything that changed).
+    pub fn tell(&mut self, back: Back, changes: &[String]) {
+        let all = match self.told.take().filter(|_| self.note.is_some()) {
+            Some(first) => Back {
+                held_ms: match (first.held_ms, back.held_ms) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                },
+                asked: back.asked.or(first.asked),
+                lapsed: back.lapsed,
+            },
+            None => back,
+        };
+        self.note = Some(note(&all, changes));
+        self.told = Some(all);
     }
 
     /// What the agent is told with each reply until one of its actions was started.
@@ -254,6 +277,7 @@ impl Turns {
     /// An action of the agent's was started on the desktop: it has had the note.
     pub fn acted(&mut self) {
         self.note = None;
+        self.told = None;
     }
 
     /// The state, for the tray and the viewers (None: the agent's turn).
@@ -584,6 +608,39 @@ mod tests {
         // The stop did not happen and the agent goes on asking: viewers may take control again.
         t.ask("again", 4_000);
         assert_eq!(t.hold(A, 0, 5_000), Ok(true));
+    }
+
+    #[test]
+    fn a_note_the_agent_has_not_had_is_added_to_not_replaced() {
+        let mut t = Turns::default();
+        // Asked; the person takes control, presses the button, hands back.
+        t.ask("press Done", 0);
+        hold(&mut t, A, 1_000);
+        let b = back(t.release(A, 4_000));
+        t.tell(b, &["window renamed to done clicked".into()]);
+        // Before the agent's next call they take control again, unasked, and hand back.
+        hold(&mut t, A, 10_000);
+        let b = back(t.release(A, 19_000));
+        assert_eq!(b, Back { held_ms: Some(9_000), asked: None, lapsed: false });
+        t.tell(b, &["window renamed to done clicked".into()]);
+        let n = t.note().unwrap();
+        assert!(n.starts_with("the person had control of the agent desktop for 12 s (you asked: press Done) and handed it back"), "{n}");
+        assert!(n.contains("meanwhile: window renamed to done clicked"), "{n}");
+        // "Done" with no control, then a control: both are told.
+        let mut t = Turns::default();
+        t.ask("check it", 0);
+        let b = back(t.answer(2_000));
+        t.tell(b, &[]);
+        hold(&mut t, A, 3_000);
+        let b = back(t.release(A, 5_000));
+        t.tell(b, &[]);
+        assert!(t.note().unwrap().starts_with("the person had control of the agent desktop for 2 s (you asked: check it)"), "{}", t.note().unwrap());
+        // Once the agent acted, the next turn of the person's is told by itself.
+        t.acted();
+        hold(&mut t, A, 20_000);
+        let b = back(t.release(A, 21_000));
+        t.tell(b, &[]);
+        assert!(t.note().unwrap().starts_with("the person had control of the agent desktop for 1 s and handed it back"), "{}", t.note().unwrap());
     }
 
     #[test]

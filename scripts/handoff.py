@@ -219,6 +219,20 @@ try:
           re.search(r"Note: the person had control of the agent desktop for \d+ s \(you asked: sign in\)", t) and "without taking control" not in t, t[-220:])
     call(c, "key", keys="shift")
 
+    # --- the person hands back, takes control again unasked and hands back, all before the agent's next call:
+    # the agent hears of both turns in one note (the second must not replace the first)
+    call(c, "hand_off", reason="twice")
+    v.send(hold=True)
+    time.sleep(1.2)
+    v.send(release=True)
+    v.send(hold=True)
+    time.sleep(1.2)
+    v.send(release=True)
+    err, t = call(c, "hand_off")
+    m = re.search(r"Note: the person had control of the agent desktop for (\d+) s \(you asked: twice\) and handed it back", t)
+    check("two turns of the person's before the agent's next call are told in one note", not err and m and int(m.group(1)) >= 2, t[-200:])
+    call(c, "key", keys="shift")
+
     # --- input meant for another session holds nothing
     v.seq += 1
     body = json.dumps({"seq": v.seq, "session": 1, "actions": [], "viewer": v.viewer, "hold": True}).encode()

@@ -80,6 +80,19 @@ pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_pr
     alive.hold.filter(|_| alive.session == session)
 }
 
+/// Whether that session's guest is alive: its beat names the session and was written in the last 5 s. A viewer
+/// with nothing alive on screen takes such a session though it shows nothing new (an agent that asked for the
+/// person and waits changes nothing on its desktop).
+pub(crate) fn beating(dir: &std::path::Path, session: u64) -> bool {
+    let fresh = std::fs::metadata(dir.join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |a| a < Duration::from_secs(5)));
+    fresh && read_alive(dir).is_some_and(|a| a.session == session)
+}
+
+/// Whether a session asks for the person just now.
+pub(crate) fn asking(dir: &std::path::Path) -> bool {
+    read_alive(dir).and_then(|a| a.hold).is_some_and(|h| !h.person)
+}
+
 /// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced. The reason in it is
 /// shown to the person (a status line, a window, a balloon) and the file is only a file: it is made plain again.
 pub(crate) fn read_alive(dir: &std::path::Path) -> Option<doppel_proto::Alive> {
@@ -257,6 +270,8 @@ pub fn run() -> Result<(), String> {
     let mut outstanding: Option<(u64, Instant)> = None;
     let mut ctl_seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     let mut problem: Option<String> = None;
+    // Nothing alive is on screen (looked at once a second): a session that is alive is taken without a new frame.
+    let mut quiet = false;
     let viewer_id = doppel_proto::fresh_id();
     let mut say = Say::of(viewer_id);
     // Whose turn it is in the session on screen, when not the agent's.
@@ -342,6 +357,10 @@ pub fn run() -> Result<(), String> {
                 beat_into(&s.dir, false, viewer_id, &encode_view(&v));
             }
             hold = shown_live.as_ref().and_then(|(d, l)| read_hold(d, l.session));
+            quiet = !control && shown_live.as_ref().is_none_or(|(d, l)| !sources.iter().any(|s| s.dir == *d) || !beating(d, l.session));
+            if quiet {
+                sources.sort_by_key(|s| asking(&s.dir)); // the one that asks is looked at last, and stays
+            }
         }
         // Show the session already on screen; switch only when it has gone quiet and another one shows frames. While
         // the person has control, never switch: their clicks and keys must not land on another desktop.
@@ -364,7 +383,8 @@ pub fn run() -> Result<(), String> {
             && (control || sources.iter().any(|s| Some(&s.dir) == current.as_ref() && s.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5))));
         let mut fresh = None;
         for s in sources.iter_mut() {
-            if let Some(l) = read_live(&s.dir, false).filter(|l| l.key() != s.frame && !l.jpeg) {
+            let other = Some(&s.dir) != current.as_ref();
+            if let Some(l) = read_live(&s.dir, false).filter(|l| !l.jpeg && (l.key() != s.frame || (quiet && other && beating(&s.dir, l.session)))) {
                 s.seen = Some(Instant::now());
                 if !current_alive || Some(&s.dir) == current.as_ref() {
                     fresh = Some((s.name.clone(), s.dir.clone(), l));
@@ -373,6 +393,7 @@ pub fn run() -> Result<(), String> {
                 }
             }
         }
+        quiet = false; // looked once; again in a second
         // The frame counts as seen only once its picture was read (it may be mid-replace; retry next round).
         if let Some((name, dir, l)) = fresh
             && let Ok(six) = std::fs::read_to_string(dir.join(live_file(l.frame, false)))
@@ -696,6 +717,25 @@ mod tests {
         send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
         assert_eq!((sent().seq, sent().viewer, sent().hold, sent().release, sent().token), (106, 7, false, true, 43));
         assert!(!say.acked && !say.release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_beats_only_with_its_own_fresh_beat() {
+        let dir = std::env::temp_dir().join(format!("doppel-beating-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::beating(&dir, 9) && !super::asking(&dir), "no beat file");
+        let path = dir.join(doppel_proto::GUEST_ALIVE_NAME);
+        std::fs::write(&path, r#"{"session":9,"hold":{"person":false,"reason":"sign in","since_ms":5}}"#).unwrap();
+        assert!(super::beating(&dir, 9) && super::asking(&dir));
+        assert!(!super::beating(&dir, 8), "another session's beat");
+        std::fs::write(&path, r#"{"session":9,"hold":{"person":true,"reason":null,"since_ms":5}}"#).unwrap();
+        assert!(super::beating(&dir, 9) && !super::asking(&dir), "a person in control is not asked for");
+        // An old beat is a dead guest's.
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(6)).unwrap();
+        drop(f);
+        assert!(!super::beating(&dir, 9));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
