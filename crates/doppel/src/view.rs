@@ -71,6 +71,9 @@ impl Say {
     }
 }
 
+/// The most of `guest-alive.json` that is read (it holds a session id and a reason of 200 characters at most).
+const ALIVE_MAX: u64 = 64 * 1024;
+
 /// Whose turn it is in a session when not the agent's (`guest-alive.json`). None also for another session's file.
 pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_proto::Hold> {
     let alive = read_alive(dir)?;
@@ -80,7 +83,15 @@ pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_pr
 /// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced. The reason in it is
 /// shown to the person (a status line, a window, a balloon) and the file is only a file: it is made plain again.
 pub(crate) fn read_alive(dir: &std::path::Path) -> Option<doppel_proto::Alive> {
-    let mut alive: doppel_proto::Alive = serde_json::from_str(&std::fs::read_to_string(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?).ok()?;
+    use std::io::Read;
+    // The file comes from the agent desktop (a Sandbox guest can write anything there) and is read again and again
+    // by the viewers and the tray: never more than ALIVE_MAX of it is taken into memory, and a bigger one is no beat.
+    let mut raw = Vec::new();
+    std::fs::File::open(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?.take(ALIVE_MAX + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > ALIVE_MAX {
+        return None;
+    }
+    let mut alive: doppel_proto::Alive = serde_json::from_slice(&raw).ok()?;
     if let Some(r) = alive.hold.as_mut().and_then(|h| h.reason.as_mut()) {
         *r = doppel_proto::plain(r, doppel_proto::REASON_MAX);
     }
@@ -685,6 +696,23 @@ mod tests {
         send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
         assert_eq!((sent().seq, sent().viewer, sent().hold, sent().release, sent().token), (106, 7, false, true, 43));
         assert!(!say.acked && !say.release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_guests_beat_is_read_up_to_a_limit() {
+        let dir = std::env::temp_dir().join(format!("doppel-alive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(doppel_proto::GUEST_ALIVE_NAME);
+        let beat = r#"{"session":9,"hold":{"person":false,"reason":"sign\u001b[2J in","since_ms":5}}"#;
+        std::fs::write(&path, beat).unwrap();
+        let alive = super::read_alive(&dir).unwrap();
+        assert_eq!((alive.session, alive.hold.unwrap().reason.as_deref()), (9, Some("sign [2J in")));
+        // Valid JSON still, but far bigger than a beat ever is: not read into memory, no beat.
+        std::fs::write(&path, format!("{beat}{}", " ".repeat(super::ALIVE_MAX as usize))).unwrap();
+        assert!(super::read_alive(&dir).is_none());
+        std::fs::write(&path, format!("{beat}{}", " ".repeat(super::ALIVE_MAX as usize - beat.len()))).unwrap();
+        assert!(super::read_alive(&dir).is_some(), "exactly the limit is read");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

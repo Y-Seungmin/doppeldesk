@@ -138,6 +138,8 @@ struct Ctl {
     /// in control), and when that was last read.
     hold: Option<doppel_proto::Hold>,
     hold_read: Option<Instant>,
+    /// The session (folder and id) `hold` was read for: the "done" button is only for that one.
+    hold_of: Option<(PathBuf, u64)>,
 }
 
 /// The "done" button in the status line while the agent asks for the person: hands back without taking control.
@@ -146,8 +148,17 @@ fn done_rect(area: RECT) -> RECT {
 }
 
 /// The agent asked for the person and nobody is in control yet.
+/// Only for the session on screen: what was read for another one (the window has just switched) shows no request.
 fn asked(s: &State) -> Option<&doppel_proto::Hold> {
-    s.ctl.hold.as_ref().filter(|h| !h.person && !s.ctl.on)
+    let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+    s.ctl.hold.as_ref().filter(|h| !h.person && !s.ctl.on && here.is_some() && s.ctl.hold_of == here)
+}
+
+/// Whether a click on "done" answers: only when the request shown on the button (`shown`) is still the one the
+/// session has now (`now`, read at the click): the same asking, since the same time, for the same thing. Anything
+/// else (taken back, asked anew, a person in control, another session) is not what the person saw and pressed.
+fn done_answers(shown: Option<&doppel_proto::Hold>, now: Option<&doppel_proto::Hold>) -> bool {
+    shown.is_some_and(|s| !s.person) && shown == now
 }
 
 /// Button, agent desktop point, window point, double click.
@@ -344,6 +355,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     if s.ctl.hold_read.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
         s.ctl.hold_read = Some(now);
         let hold = s.shown.as_ref().and_then(|(_, d, l)| read_hold(d, l.session));
+        let of = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+        changed |= of != s.ctl.hold_of;
+        s.ctl.hold_of = of;
         if hold != s.ctl.hold {
             // The agent starts asking for the person: make the taskbar button flash (the window may be behind others).
             let asks = |h: &Option<doppel_proto::Hold>| h.as_ref().is_some_and(|h| !h.person);
@@ -414,8 +428,17 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         // "Done" without taking control: the person dealt with it some other way, or has nothing to do.
         let (b, (x, y)) = (done_rect(client(hwnd)), point());
         if x >= b.left && x < b.right && y >= b.top && y < b.bottom {
-            s.ctl.say.release = true;
-            s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+            // The button was drawn for one request of one session. Look again now: when that is no longer what the
+            // session asks, nothing is answered and the line is drawn anew with what it does ask.
+            let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
+            let fresh = here.as_ref().and_then(|(d, session)| read_hold(d, *session));
+            if s.ctl.hold_of == here && done_answers(s.ctl.hold.as_ref(), fresh.as_ref()) {
+                s.ctl.say.release = true;
+                s.ctl.pending_for = here;
+            } else {
+                (s.ctl.hold, s.ctl.hold_of, s.ctl.hold_read) = (fresh, here, Some(Instant::now()));
+                unsafe { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false); }
+            }
             return true;
         }
     }
@@ -922,6 +945,22 @@ pub fn describe(a: &LastAction) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_answers_only_the_request_it_was_drawn_for() {
+        let ask = |reason: &str, since_ms| doppel_proto::Hold { person: false, reason: Some(reason.into()), since_ms };
+        let a = ask("sign in to the mail account", 1_000);
+        assert!(done_answers(Some(&a), Some(&a.clone())));
+        // Taken back, asked anew (another time or another thing), or a person in control meanwhile: not answered.
+        assert!(!done_answers(Some(&a), None));
+        assert!(!done_answers(Some(&a), Some(&ask("sign in to the mail account", 2_000))));
+        assert!(!done_answers(Some(&a), Some(&ask("pay the invoice", 1_000))));
+        assert!(!done_answers(Some(&a), Some(&doppel_proto::Hold { person: true, ..a.clone() })));
+        // No request was shown, or a person's control was: no button to press.
+        assert!(!done_answers(None, Some(&a)) && !done_answers(None, None));
+        let held = doppel_proto::Hold { person: true, reason: None, since_ms: 1 };
+        assert!(!done_answers(Some(&held), Some(&held.clone())));
+    }
 
     fn act(kind: &str, x: Option<i32>, text: &str) -> LastAction {
         LastAction { n: 1, kind: kind.into(), x, y: x, rect: None, text: text.into() }

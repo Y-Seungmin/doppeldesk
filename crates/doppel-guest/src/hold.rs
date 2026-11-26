@@ -97,8 +97,14 @@ impl Turns {
     /// error (and nothing of the batch is run) when another viewer is in control, or when the token is of a control
     /// that has ended: the agent may have acted since, so what the person typed must not land there.
     pub fn hold(&mut self, viewer: u64, token: u64, now: u64) -> Result<bool, String> {
+        let current = self.token;
         if let Some(h) = self.holders.iter_mut().find(|h| h.0 == viewer) {
-            if token != 0 && token != self.token {
+            // A control is kept alive only with its token. Asking again (no token) while it lasts gives nothing and
+            // does not make it last longer: it ends by the lapse, and then it can be asked for anew.
+            if token == 0 {
+                return Err("this viewer was given control already and did not send its token; nothing was run. That control ends by itself within 5 s: take control again then".into());
+            }
+            if token != current {
                 return Err(ENDED.into());
             }
             h.1 = now;
@@ -500,9 +506,15 @@ mod tests {
         let second = t.holder().1;
         assert!(second != 0 && second != first);
         assert!(t.hold(A, first, 10_500).is_err());
-        assert_eq!(t.hold(A, second, 11_000), Ok(false));
+        // Without the token the viewer in control cannot keep it alive: heard at 10 000 last, it lapses at 15 000.
+        assert!(t.hold(A, 0, 14_000).unwrap_err().starts_with("this viewer was given control already"));
+        assert_eq!(t.tick(10_000 + LAPSE_MS - 1), Change::default());
+        assert!(t.tick(10_000 + LAPSE_MS).control_ended, "asking again did not make it last longer");
+        assert_eq!(t.hold(A, 0, 16_000), Ok(true));
+        let second = t.holder().1;
+        assert_eq!(t.hold(A, second, 17_000), Ok(false));
         // Another viewer cannot go on with a token either.
-        assert!(t.hold(B, second, 11_500).is_err());
+        assert!(t.hold(B, second, 17_500).is_err());
     }
 
     /// `_release`: a hand-back or "done" in the batch changes nothing about what is admitted (the token decides).

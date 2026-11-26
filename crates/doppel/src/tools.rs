@@ -483,6 +483,17 @@ fn stop_verdict(answer: Option<(&str, bool)>, beat_age: Option<Duration>) -> Res
     }
 }
 
+/// How old the guest's beat is, from reading the beat file's time. None (no beat) only when there is no such
+/// file. Any other error (access denied, a sharing violation), or a time in the future, says nothing about the
+/// guest being dead: it counts as a beat just now, so session_stop does not stop on it.
+fn beat_age(modified: std::io::Result<std::time::SystemTime>) -> Option<Duration> {
+    match modified {
+        Ok(t) => Some(t.elapsed().unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Duration::ZERO),
+    }
+}
+
 /// How long session_stop waits for the guest's answer, and how long without a beat makes a guest dead.
 const STOP_ASK: Duration = Duration::from_secs(5);
 
@@ -752,7 +763,7 @@ impl Doppel {
         let mb = s.mailbox();
         let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
         let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
-        let beat_age = std::fs::metadata(mb.dir().join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()).ok().map(|t| t.elapsed().unwrap_or_default());
+        let beat_age = beat_age(std::fs::metadata(mb.dir().join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()));
         if let Err(why) = stop_verdict(answer, beat_age) {
             return fail(why);
         }
@@ -1092,6 +1103,15 @@ mod tests {
         assert_eq!(stop_verdict(None, old), Ok(()));
         assert_eq!(stop_verdict(None, Some(STOP_ASK)), Ok(()));
         assert_eq!(stop_verdict(None, None), Ok(()));
+        // Only a beat file that is not there counts as no beat; one that cannot be looked at does not.
+        use std::io::{Error, ErrorKind};
+        assert_eq!(beat_age(Err(Error::from(ErrorKind::NotFound))), None);
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::TimedOut] {
+            assert_eq!(beat_age(Err(Error::from(kind))), Some(Duration::ZERO));
+            assert!(stop_verdict(None, beat_age(Err(Error::from(kind)))).is_err(), "{kind:?}");
+        }
+        assert_eq!(beat_age(Ok(std::time::SystemTime::now() + Duration::from_secs(60))), Some(Duration::ZERO), "a time in the future");
+        assert!(beat_age(Ok(std::time::SystemTime::now() - Duration::from_secs(60))).unwrap() >= Duration::from_secs(59));
         // A stale beat does not overrule the guest's own word.
         assert!(stop_verdict(Some(("person", false)), old).is_err());
     }
