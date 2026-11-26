@@ -462,23 +462,28 @@ pub struct HandOffArgs {
     pub wait_s: Option<u32>,
 }
 
-/// Why session_stop does not stop now, from whose turn it is ("asked", "person"; anything else: the agent's).
-/// Stopping would throw away what the person is doing, or the desktop they were asked to come to.
-fn stop_refusal(state: &str) -> Option<&'static str> {
-    match state {
-        "person" => Some(
-            "not stopped: the person has control of the agent desktop, and stopping it would throw away what they are \
-             doing. Wait for them to hand it back (hand_off with wait_s waits)",
-        ),
-        "asked" => Some(
-            "not stopped: you asked the person to come to this agent desktop and they have not answered. Take the \
-             request back first (hand_off cancel=true), or wait for them (hand_off with wait_s)",
-        ),
-        _ => None,
+/// Whether session_stop may stop now. `answer`: what the guest said to the one request that asks whose turn it is
+/// and has it give no more control (the turn, and whether it took that lock); None when no good answer came (no
+/// reply, an error sending, a reply that cannot be read). `beat_age`: how old the guest's last beat is (None: no
+/// beat file). Stops only when the guest said it is the agent's turn and that it gives no more control, or when
+/// the guest is dead (no answer and no beat for STOP_ASK). Everything else refuses: it never stops on a guess.
+fn stop_verdict(answer: Option<(&str, bool)>, beat_age: Option<Duration>) -> Result<(), String> {
+    match answer {
+        Some(("agent", true)) => Ok(()),
+        Some(("person", _)) => Err("not stopped: the person has control of the agent desktop, and stopping it would throw away what they are \
+             doing. Wait for them to hand it back (hand_off with wait_s waits)"
+            .into()),
+        Some(("asked", _)) => Err("not stopped: you asked the person to come to this agent desktop and they have not answered. Take the \
+             request back first (hand_off cancel=true), or wait for them (hand_off with wait_s)"
+            .into()),
+        None if beat_age.is_none_or(|d| d >= STOP_ASK) => Ok(()),
+        _ => Err("not stopped: the agent desktop is alive but did not confirm that it is your turn and that nobody can take \
+             control any more (it was busy, or the request did not get through). Try again; hand_off says whose turn it is"
+            .into()),
     }
 }
 
-/// How long session_stop waits for the guest to say whose turn it is, and how old its beat may be to count.
+/// How long session_stop waits for the guest's answer, and how long without a beat makes a guest dead.
 const STOP_ASK: Duration = Duration::from_secs(5);
 
 /// How long one hand_off request to the guest may take; hand_off returns within wait_s plus this.
@@ -741,22 +746,14 @@ impl Doppel {
         let mut guard = self.session.lock().await;
         let Some(s) = guard.as_mut() else { return done("no session was running") };
         // Not while it is the person's turn. One request asks the guest whose it is and, when it is the agent's, has
-        // it give no viewer control from then on: nobody can take control between the answer and the stop. When the
-        // guest does not answer in time (hung, or busy), its beat does, as long as it is fresh: a person in control
-        // is never stopped under. A guest that says nothing at all is stopped, so a dead session can always be
-        // ended; so is one too old to know the request (it has no turns to protect).
+        // it give no viewer control from then on: nobody can take control between the answer and the stop. Nothing
+        // but that answer stops a living session (`stop_verdict`); the guest is this server's own helper, of the
+        // same version, so it knows the request.
         let mb = s.mailbox();
-        let state = match mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await {
-            Ok(r) => r.data.get("state").and_then(|s| s.as_str()).unwrap_or("agent").to_string(),
-            Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => {
-                let beat = mb.dir().join(doppel_proto::GUEST_ALIVE_NAME);
-                let fresh = std::fs::metadata(&beat).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d < STOP_ASK);
-                let person = crate::view::read_alive(mb.dir()).and_then(|a| a.hold).is_some_and(|h| h.person);
-                if fresh && person { "person" } else { "agent" }.to_string()
-            }
-            Err(_) => "agent".to_string(),
-        };
-        if let Some(why) = stop_refusal(&state) {
+        let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
+        let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
+        let beat_age = std::fs::metadata(mb.dir().join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()).ok().map(|t| t.elapsed().unwrap_or_default());
+        if let Err(why) = stop_verdict(answer, beat_age) {
             return fail(why);
         }
         // Keep the session while it is not really gone, so session_stop can be called again.
@@ -1077,11 +1074,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_stop_is_refused_while_it_is_the_persons_turn() {
-        assert!(stop_refusal("person").unwrap().contains("the person has control"));
-        assert!(stop_refusal("asked").unwrap().contains("hand_off cancel=true"));
-        assert_eq!(stop_refusal("agent"), None);
-        assert_eq!(stop_refusal(""), None);
+    fn session_stop_stops_only_on_the_guests_word_or_a_dead_guest() {
+        let (fresh, old) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(60)));
+        // The guest said: the agent's turn, and no more control is given.
+        assert_eq!(stop_verdict(Some(("agent", true)), fresh), Ok(()));
+        // The person's turn, either way.
+        assert!(stop_verdict(Some(("person", false)), fresh).unwrap_err().contains("the person has control"));
+        assert!(stop_verdict(Some(("asked", false)), fresh).unwrap_err().contains("hand_off cancel=true"));
+        // The agent's turn without the lock taken, or a state nobody knows: not a confirmation.
+        assert!(stop_verdict(Some(("agent", false)), fresh).unwrap_err().contains("did not confirm"));
+        assert!(stop_verdict(Some(("", true)), fresh).is_err());
+        // No good answer (no reply, the request could not be sent, an unreadable reply) from a guest that still
+        // beats: refused whatever its beat last said, asked and person included.
+        assert!(stop_verdict(None, fresh).unwrap_err().contains("did not confirm"));
+        assert!(stop_verdict(None, Some(Duration::from_millis(4_999))).is_err());
+        // A dead guest (no beat for 5 s, or none at all) can always be stopped.
+        assert_eq!(stop_verdict(None, old), Ok(()));
+        assert_eq!(stop_verdict(None, Some(STOP_ASK)), Ok(()));
+        assert_eq!(stop_verdict(None, None), Ok(()));
+        // A stale beat does not overrule the guest's own word.
+        assert!(stop_verdict(Some(("person", false)), old).is_err());
     }
 
     #[test]

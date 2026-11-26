@@ -166,6 +166,8 @@ fn main() {
     // not run again; only posting is retried, until it works or the host moves on to a newer request.
     let mut unsent: Option<Response> = None;
     let mut unsent_ack: Option<ControlAck> = None;
+    // A batch that was read and could not be blanked in `ctl.json` yet (its bytes): tried again every round.
+    let mut unwiped: Option<Vec<u8>> = None;
     // Whose turn it is, and the windows as they were when it stopped being the agent's.
     let mut turns = hold::Turns::default();
     let mut before: Option<changes::Snap> = None;
@@ -206,25 +208,29 @@ fn main() {
                 }
             }
         }
+        // A batch that could not be blanked: again, unless the viewer has written another one over it meanwhile
+        // (that one is read below like any other).
+        if unwiped.as_ref().is_some_and(|old| wipe(&ctl, old)) {
+            unwiped = None;
+        }
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
-        if let Some(c) = read_shared(&ctl).and_then(|raw| decode_control(&raw, 0)).filter(|c| new_batch(&ctl_done, c.viewer, c.seq)) {
+        let batch = read_shared(&ctl).and_then(|raw| decode_control(&raw, 0).map(|c| (raw, c))).filter(|(_, c)| new_batch(&ctl_done, c.viewer, c.seq));
+        if let Some((raw, c)) = batch {
             // What the person typed is in that file as plain text: it is blanked as soon as it was read (the viewer
             // writes its next batch only after the answer to this one).
-            wipe(&ctl);
+            unwiped = (!wipe(&ctl, &raw)).then_some(raw);
             let now = doppel_proto::now_ms();
             let total = c.actions.len();
             // Nothing of a batch is applied when it is for another session, when its viewer has given up on it (a
-            // hold applied then would stop the agent for a person who was told it did not work), or when another
-            // viewer is in control.
+            // hold applied then would stop the agent for a person who was told it did not work), or when the turn
+            // does not let it (`Turns::admit`: input only from the viewer in control, with its token).
             let mut error = if c.session != session {
                 Some("that input was meant for an earlier session; nothing was run".to_string())
             } else if c.expires_ms != 0 && now > c.expires_ms {
                 Some("the viewer had already given up on it (the agent desktop was busy); nothing was run".to_string())
-            } else if c.hold && c.token == 0 && !c.actions.is_empty() {
-                // Asking for control and input in one batch: the person cannot have seen the desktop as theirs yet.
-                Some("control is asked for with no input in the same batch; nothing was run".to_string())
-            } else if c.hold {
-                match turns.hold(c.viewer, c.token, now) {
+            } else {
+                let b = hold::Batch { viewer: c.viewer, token: c.token, hold: c.hold, input: !c.actions.is_empty() };
+                match turns.admit(&b, now) {
                     Ok(started) => {
                         if started {
                             before.get_or_insert_with(changes::snap);
@@ -233,10 +239,6 @@ fn main() {
                     }
                     Err(e) => Some(e),
                 }
-            } else if !c.actions.is_empty() && turns.held() && !turns.holds(c.viewer) {
-                Some("another viewer is in control of this agent desktop; nothing was run".to_string())
-            } else {
-                None
             };
             let refused = error.is_some();
             // Stop at the first failure: later keys or clicks would land somewhere the person did not expect.
@@ -254,8 +256,10 @@ fn main() {
                 }
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
+            // With the token of its control it ends that control; with none it is "done" from a viewer not in control.
             if !refused && c.release {
-                let change = turns.release(c.viewer, doppel_proto::now_ms());
+                let now = doppel_proto::now_ms();
+                let change = if c.token != 0 { turns.release(c.viewer, now) } else { turns.answer(now) };
                 turn_changed(&mut turns, &mut before, change);
             }
             publish(&dir, session, &turns);
@@ -284,13 +288,20 @@ fn ran_batch(done: &mut Vec<(u64, u64)>, viewer: u64, seq: u64) {
     }
 }
 
-/// Blank `ctl.json` in place (it is never replaced: see doppel-proto). Best effort: a batch left there is not run
-/// twice anyway (`new_batch`).
-fn wipe(path: &Path) {
-    use std::io::Write;
-    if let Ok(mut f) = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path) {
-        let _ = f.write_all(&[b' '; doppel_proto::INBOX_LEN]);
+/// Blank `ctl.json` in place (it is never replaced: see doppel-proto) if it still holds the batch `read` (its
+/// bytes as they were read). True when nothing of that batch is left in the file: it was blanked, or a viewer has
+/// written another batch over it, which is left alone. False: it could not be done now, try again.
+fn wipe(path: &Path, read: &[u8]) -> bool {
+    use std::io::{Seek, SeekFrom, Write};
+    let Ok(mut f) = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path) else { return false };
+    let mut now = Vec::new();
+    if f.read_to_end(&mut now).is_err() {
+        return false;
     }
+    if now != read {
+        return true;
+    }
+    f.seek(SeekFrom::Start(0)).is_ok() && f.write_all(&vec![b' '; now.len().max(doppel_proto::INBOX_LEN)]).is_ok()
 }
 
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -> Response {
@@ -482,6 +493,31 @@ fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_batch_is_blanked_and_a_newer_one_is_left_alone() {
+        let path = std::env::temp_dir().join(format!("doppel-wipe-{}.json", std::process::id()));
+        let batch = |seq| doppel_proto::encode_control(&doppel_proto::Control { seq, viewer: 7, actions: vec![Action::TypeText { text: "hunter2".into() }], ..Default::default() }).unwrap();
+        let first = batch(1);
+        fs::write(&path, &first).unwrap();
+        // Someone holds the file so that it cannot be written: not blanked now, to be tried again.
+        let lock = OpenOptions::new().read(true).share_mode(0x1).open(&path).unwrap();
+        assert!(!wipe(&path, &first));
+        assert_eq!(fs::read(&path).unwrap(), first);
+        drop(lock);
+        // Tried again: blank, nothing of the typed text left.
+        assert!(wipe(&path, &first));
+        let after = fs::read(&path).unwrap();
+        assert!(after.len() == doppel_proto::INBOX_LEN && after.iter().all(|b| *b == b' '));
+        assert!(wipe(&path, &first), "already blank: nothing left to do");
+        // The blanking failed and the viewer wrote its next batch meanwhile: that one is not blanked, it is read.
+        let second = batch(2);
+        fs::write(&path, &second).unwrap();
+        assert!(wipe(&path, &first));
+        assert_eq!(fs::read(&path).unwrap(), second);
+        assert!(doppel_proto::decode_control(&fs::read(&path).unwrap(), 0).is_some_and(|c| c.seq == 2));
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn batch_numbers_are_each_viewers_own() {

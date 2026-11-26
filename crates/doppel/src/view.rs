@@ -66,7 +66,8 @@ impl Say {
     /// desktop back; leaving before the guest gave it says nothing (it would answer the agent's request for a
     /// person who never had the desktop; a hold the guest took meanwhile lapses by itself).
     pub(crate) fn turn(&mut self, on: bool) {
-        *self = Say { hold: on, release: !on && self.acked, ..Say::of(self.viewer) };
+        let had = !on && self.acked;
+        *self = Say { hold: on, release: had, token: if had { self.token } else { 0 }, ..Say::of(self.viewer) };
     }
 }
 
@@ -479,7 +480,8 @@ pub(crate) fn send_control(
         let expires_ms = doppel_proto::now_ms() + CONTROL_TIMEOUT.as_millis() as u64;
         // The hand-back goes with the last of the input, so nothing typed before it runs after it.
         let release = say.release && n == pending.len();
-        let token = if say.hold { say.token } else { 0 };
+        // The token of this viewer's control goes with all of it, the hand-back too; "done" without control has none.
+        let token = say.token;
         let batch = Control { seq: *seq + 1, session, expires_ms, actions: pending[..n].to_vec(), viewer: say.viewer, hold: say.hold, release, token };
         match encode_control(&batch) {
             Ok(raw) => {
@@ -489,7 +491,9 @@ pub(crate) fn send_control(
                         *outstanding = Some((*seq, Instant::now()));
                         pending.drain(..n);
                         say.last = Some(Instant::now());
-                        say.release &= !release;
+                        if release {
+                            (say.release, say.token) = (false, 0);
+                        }
                     }
                     // Nothing reached the guest: the agent is not stopped and no input went. Say so; the caller
                     // goes back to watching (a hand-back that could not be written is tried again).
@@ -679,7 +683,7 @@ mod tests {
         assert!(say.acked);
         say.turn(false);
         send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
-        assert_eq!((sent().seq, sent().viewer, sent().hold, sent().release), (106, 7, false, true));
+        assert_eq!((sent().seq, sent().viewer, sent().hold, sent().release, sent().token), (106, 7, false, true, 43));
         assert!(!say.acked && !say.release);
         let _ = std::fs::remove_dir_all(&dir);
     }

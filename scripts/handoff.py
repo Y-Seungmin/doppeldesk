@@ -46,7 +46,7 @@ class Viewer:
         seq = self.seq
         session = read_json(os.path.join(self.mb, "guest-alive.json"))["session"]
         batch = {"seq": seq, "session": session, "actions": list(actions), "viewer": self.viewer, "hold": hold, "release": release,
-                 "token": (self.token if token is None else token) if hold else 0}
+                 "token": self.token if token is None else token}
         if expired:
             batch["expires_ms"] = int(time.time() * 1000) - 1000  # the viewer gave up on it a second ago
         body = json.dumps(batch).encode()
@@ -114,7 +114,7 @@ try:
     # --- the person takes control at a viewer, does it, hands back
     ack = v.send([centre], hold=True)
     err, t = call(c, "hand_off")
-    check("asking for control with input in the same batch gives neither", "no input in the same batch" in str(ack.get("error")) and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
+    check("asking for control with input in the same batch gives neither", "input is run only from the viewer in control" in str(ack.get("error")) and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
     ack = v.send(hold=True)
     h = hold_now(mb)
     check("a viewer's hold puts a person in control", not ack.get("error") and h and h["person"] is True and h["reason"], str(h))
@@ -194,6 +194,13 @@ try:
     check("input sent on with the token of a control that ended is not run, and starts no control",
           "had ended" in str(ack.get("error")) and not ack.get("holder") and not err and json.loads(before.split("\n")[0]) == json.loads(after.split("\n")[0]),
           "%s / %s" % (ack, after[:60]))
+    # The same without saying hold, with the old token and with none (how viewers from before turns sent input):
+    # nobody is in control, so nothing of it runs.
+    acks = [v.send([{"action": "type_text", "text": "hunter2"}, {"action": "key", "keys": "alt+f4"}], token=tok) for tok in (old, 0)]
+    err, after = call(c, "list_windows")
+    check("input with no control behind it is not run, with an old token or with none",
+          "had ended" in str(acks[0].get("error")) and "input is run only from the viewer in control" in str(acks[1].get("error"))
+          and not err and json.loads(before.split("\n")[0]) == json.loads(after.split("\n")[0]), "%s / %s" % (acks, after[:60]))
 
     # --- asked, the viewer takes control and vanishes: the request stays open
     call(c, "hand_off", reason="sign in")
@@ -202,6 +209,9 @@ try:
     h = hold_now(mb)
     err, t = call(c, "list_windows")
     check("a viewer that vanishes does not answer the request", err and "waiting for the person (asked" in t and h and h["person"] is False, t[:60])
+    ack = v.send(release=True)  # it wakes up and its person presses Ctrl+]: the hand-back of a control that is gone
+    err, t = call(c, "hand_off")
+    check("the hand-back of a control that ended does not close the request", "had ended" in str(ack.get("error")) and not err and t.startswith("asked the person"), "%s / %s" % (ack, t[:40]))
     other.send(release=True)
     err, t = call(c, "hand_off")
     check("the hand-back ends it (from any viewer: it answers the request)", not err and t.startswith("it is your turn again"), t[:60])

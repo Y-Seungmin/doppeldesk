@@ -40,6 +40,15 @@ struct Story {
     lapsed: bool,
 }
 
+/// What a viewer's batch says, as far as the turn goes.
+pub struct Batch {
+    pub viewer: u64,
+    pub token: u64,
+    pub hold: bool,
+    /// It carries clicks or keys.
+    pub input: bool,
+}
+
 /// What an event did.
 #[derive(Debug, PartialEq, Default)]
 pub struct Change {
@@ -131,6 +140,35 @@ impl Turns {
     /// Whether this viewer is the one in control.
     pub fn holds(&self, viewer: u64) -> bool {
         self.holders.iter().any(|h| h.0 == viewer)
+    }
+
+    /// What a viewer's batch may do, decided before anything of it is done; an error refuses the whole batch.
+    /// Input is run, and a control kept or handed back, only for the viewer in control with the token of that
+    /// control: nothing else gets input onto the desktop, whatever the batch says and whoever sends it. With no
+    /// token a batch can only ask for control (`hold`, given when nobody has it) or say "done" (`release`, which
+    /// answers the agent's request and touches nobody's control), and carries no input.
+    /// Ok(true): a control starts with this batch.
+    pub fn admit(&mut self, b: &Batch, now: u64) -> Result<bool, String> {
+        let owner = b.token != 0 && b.token == self.token && self.holds(b.viewer);
+        if b.token != 0 && !owner {
+            return Err(ENDED.into());
+        }
+        if b.input && !owner {
+            return Err(if self.held() && !self.holds(b.viewer) {
+                "another viewer is in control of this agent desktop; nothing was run".into()
+            } else {
+                "input is run only from the viewer in control, with the token of its control; nothing was run. Take control first".into()
+            });
+        }
+        if b.hold { self.hold(b.viewer, b.token, now) } else { Ok(false) }
+    }
+
+    /// "Done" from a viewer that is not handing back a control: answers the agent's request, ends nobody's control.
+    pub fn answer(&mut self, now: u64) -> Change {
+        if self.asked.take().is_some() {
+            self.story().answered = true;
+        }
+        self.settle(now, false)
     }
 
     /// The person hands back from a viewer: ends that viewer's control (nobody else's) and answers the agent's
@@ -465,6 +503,59 @@ mod tests {
         assert_eq!(t.hold(A, second, 11_000), Ok(false));
         // Another viewer cannot go on with a token either.
         assert!(t.hold(B, second, 11_500).is_err());
+    }
+
+    /// `_release`: a hand-back or "done" in the batch changes nothing about what is admitted (the token decides).
+    fn batch(viewer: u64, token: u64, hold: bool, _release: bool, input: bool) -> Batch {
+        Batch { viewer, token, hold, input }
+    }
+
+    #[test]
+    fn input_runs_only_for_the_viewer_in_control_with_its_token() {
+        let mut t = Turns::default();
+        // Nobody in control: input is refused however the batch is put (the path viewers from before turns used).
+        assert!(t.admit(&batch(A, 0, false, false, true), 1_000).unwrap_err().starts_with("input is run only from the viewer in control"));
+        assert!(t.admit(&batch(0, 0, false, false, true), 1_000).is_err(), "a viewer with no id");
+        assert!(t.admit(&batch(A, 0, true, false, true), 1_000).is_err(), "asking for control and input in one batch");
+        assert!(t.admit(&batch(A, 77, false, false, true), 1_000).unwrap_err().starts_with("your control of the agent desktop had ended"));
+        assert!(t.refusal(1_000).is_none(), "none of that started a control");
+        // Asked for and given: from then on with the token.
+        assert_eq!(t.admit(&batch(A, 0, true, false, false), 2_000), Ok(true));
+        let token = t.holder().1;
+        assert_eq!(t.admit(&batch(A, token, true, false, true), 2_500), Ok(false));
+        assert_eq!(t.admit(&batch(A, token, false, true, true), 2_600), Ok(false), "the last input goes with the hand-back");
+        assert!(t.admit(&batch(A, 0, true, false, true), 2_700).is_err(), "the owner without its token");
+        assert!(t.admit(&batch(A, token + 1, true, false, true), 2_700).is_err());
+        assert!(t.admit(&batch(B, token, true, false, true), 2_700).is_err(), "the token in another viewer's batch");
+        assert!(t.admit(&batch(B, 0, false, false, true), 2_700).unwrap_err().starts_with("another viewer is in control"));
+        // The control lapses; what its viewer sends on, with or without `hold`, input or hand-back, is refused.
+        assert!(t.tick(2_600 + LAPSE_MS).control_ended);
+        for b in [batch(A, token, true, false, true), batch(A, token, false, false, true), batch(A, token, false, true, false), batch(A, token, true, false, false)] {
+            assert!(t.admit(&b, 9_000).unwrap_err().starts_with("your control of the agent desktop had ended"));
+        }
+        assert!(t.refusal(9_000).is_none());
+    }
+
+    #[test]
+    fn done_without_control_answers_and_a_dead_controls_hand_back_does_not() {
+        let mut t = Turns::default();
+        t.ask("sign in", 0);
+        // The "done" button: no control, no token, no input.
+        assert_eq!(t.admit(&batch(B, 0, false, true, false), 1_000), Ok(false));
+        let b = back(t.answer(1_000));
+        assert_eq!(b.held_ms, None);
+        // A control taken for a request lapses; its viewer's Ctrl+] afterwards does not close the request.
+        t.ask("sign in", 2_000);
+        assert_eq!(t.admit(&batch(A, 0, true, false, false), 3_000), Ok(true));
+        let token = t.holder().1;
+        t.tick(3_000 + LAPSE_MS);
+        assert!(t.admit(&batch(A, token, false, true, false), 9_000).is_err());
+        assert!(t.refusal(9_000).unwrap().starts_with("waiting for the person"));
+        // "Done" from another viewer while one is in control answers and leaves that control alone.
+        assert_eq!(t.admit(&batch(A, 0, true, false, false), 10_000), Ok(true));
+        assert_eq!(t.admit(&batch(B, 0, false, true, false), 10_500), Ok(false));
+        assert_eq!(t.answer(10_500), Change::default());
+        assert!(t.refusal(11_000).unwrap().starts_with("the person has control"));
     }
 
     #[test]
