@@ -4,22 +4,25 @@
 //! programs there run as the user, with the user's files and network.
 //!
 //! The guest and everything it starts sit in a job object that kills them all when its last handle closes, so a
-//! crashed or killed doppel.exe leaves nothing behind on the hidden desktop.
+//! crashed or killed doppel.exe leaves nothing behind on the hidden desktop. A packaged (Store) app is run outside
+//! that job by the system; when the session is stopped, such a process is ended too if it is certainly this
+//! session's (`stray`).
 
 use std::time::{Duration, Instant};
 
 use doppel_proto::READY_NAME;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, HDESK};
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+    CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess,
 };
-use windows::core::{HSTRING, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+use windows::core::{BOOL, HSTRING, PWSTR};
 
 use crate::mailbox::Mailbox;
 
@@ -31,6 +34,56 @@ pub struct Hidden {
     pub boot: Duration,
     job: HANDLE,
     desktop: HDESK,
+    /// When the session began, as a FILETIME number (100 ns since 1601), to tell its processes from older ones.
+    since: u64,
+}
+
+/// Whether the process `pid`, which has a window on the hidden desktop, is ended with the session although it
+/// is not in the job (a packaged app such as Paint: the system starts it outside). Only when it is certainly this
+/// session's: it was created after the session began, and it has no window on the user's own desktop. A process
+/// is never chosen by its name: the same app open on the user's desktop is another process and stays.
+fn stray(pid: u32, me: u32, on_the_users_desktop: &[u32], created: Option<u64>, since: u64) -> bool {
+    pid != me && !on_the_users_desktop.contains(&pid) && created.is_some_and(|c| c >= since)
+}
+
+unsafe extern "system" fn window_pid(h: HWND, to: LPARAM) -> BOOL {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let pids = &mut *(to.0 as *mut Vec<u32>);
+        if pid != 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    true.into()
+}
+
+fn filetime_now() -> u64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
+}
+
+impl Hidden {
+    /// End what `stray` names. Called when the session stops, while the hidden desktop's windows still exist.
+    unsafe fn end_strays(&self) {
+        unsafe {
+            let (mut ours, mut theirs) = (Vec::<u32>::new(), Vec::<u32>::new());
+            let _ = EnumDesktopWindows(Some(self.desktop), Some(window_pid), LPARAM(&mut ours as *mut _ as isize));
+            // This process lives on the user's desktop: EnumWindows lists that one.
+            let _ = EnumWindows(Some(window_pid), LPARAM(&mut theirs as *mut _ as isize));
+            for pid in ours {
+                let Ok(process) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+                let (mut created, mut x, mut y, mut z) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                let created = GetProcessTimes(process, &mut created, &mut x, &mut y, &mut z)
+                    .ok()
+                    .map(|_| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64);
+                if stray(pid, std::process::id(), &theirs, created, self.since) {
+                    let _ = TerminateProcess(process, 0);
+                }
+                let _ = CloseHandle(process);
+            }
+        }
+    }
 }
 
 // The handles are only used from behind the session lock.
@@ -39,6 +92,7 @@ unsafe impl Send for Hidden {}
 impl Drop for Hidden {
     fn drop(&mut self) {
         unsafe {
+            self.end_strays();
             let _ = TerminateJobObject(self.job, 0);
             let _ = CloseHandle(self.job);
             // Windows destroys the desktop once its last handle is closed and no thread uses it any more.
@@ -71,6 +125,7 @@ impl Hidden {
         let name = format!("doppeldesk-{}", std::process::id());
 
         let t0 = Instant::now();
+        let since = filetime_now();
         let (desktop, job) = unsafe {
             let desktop = CreateDesktopW(&HSTRING::from(&name), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL, None)
                 .map_err(|e| format!("CreateDesktop: {e}"))?;
@@ -84,7 +139,7 @@ impl Hidden {
             (desktop, job)
         };
         // From here Drop cleans up whatever happens.
-        let mut me = Hidden { mailbox, boot: Duration::ZERO, job, desktop };
+        let mut me = Hidden { mailbox, boot: Duration::ZERO, job, desktop, since };
         unsafe { me.spawn_guest(&guest, &name)? };
 
         let ready = me.mailbox.dir().join(READY_NAME);
@@ -161,5 +216,21 @@ unsafe fn kill_on_close_job() -> Result<HANDLE, String> {
             return Err(format!("job object: {e}"));
         }
         Ok(job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stray;
+
+    #[test]
+    fn only_what_is_certainly_the_sessions_is_ended_with_it() {
+        let (me, since) = (10, 1_000);
+        // Started during the session, a window on the hidden desktop only: this session's.
+        assert!(stray(77, me, &[5, 6], Some(1_000), since) && stray(77, me, &[], Some(2_000), since));
+        // The same app on the user's desktop is a process with a window there: it stays, whenever it started.
+        assert!(!stray(77, me, &[5, 77], Some(2_000), since));
+        // Older than the session (it only put a window here), a start time that cannot be read, this process.
+        assert!(!stray(77, me, &[], Some(999), since) && !stray(77, me, &[], None, since) && !stray(me, me, &[], Some(2_000), since));
     }
 }

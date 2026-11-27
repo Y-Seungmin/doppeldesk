@@ -911,7 +911,9 @@ Off on the hidden desktop unless the user allowed it, because that clipboard is 
     }
 
     #[tool(
-        description = "Start a program on the agent desktop (path, or a name found on its PATH such as notepad). Hidden desktop only: \
+        description = "Start a program on the agent desktop (path, or a name found on its PATH such as msedge). Hidden desktop only: \
+notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing would go into their documents); cmd, \
+powershell and pwsh get a console window of their own; \
 a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
 screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
 --user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance; Edge also \

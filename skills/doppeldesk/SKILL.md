@@ -66,6 +66,10 @@ resolution, and the reply names the screen rectangle returned (clamped to the sc
 point on the image is that rectangle's corner plus its offset. A smaller `scale` saves tokens when you
 only need to see the layout.
 
+`screenshot` answers with a JPEG image. Where tool calls are made from code (Claude Code's code mode, a script
+driving the CLI), the client hands you the picture as the path of a JPEG file it saved, not as inline data: open
+that file to look, and do not try to decode the reply as base64.
+
 ## Starting programs
 
 Use `launch` (a path, or a name on the PATH) rather than the Start menu, which the hidden desktop does not have.
@@ -79,6 +83,17 @@ text in a `cmd` window, or give PowerShell its job as arguments: `command: "powe
 "-Command", "Set-Content -Encoding UTF8 -Path ... -Value @('line 1','line 2')"]`. With no text editor, write a text file this way, then open it in Edge (`launch` msedge
 with the file path) and read it back with `ui_tree` before saying it is saved. Console text is not in `ui_tree`;
 read it from a `screenshot`.
+
+Console programs (hidden desktop): `launch` starts `cmd`, `powershell` and `pwsh` inside `conhost.exe`, which
+gives them a console window on the agent desktop (started plainly they get none); the reply names the shell's
+own process. Typing and keys work as above. Their replies say `unverified: nothing visible changed` every time,
+because a console's text is not a value that can be read back: that is expected there, so check with a
+`screenshot`.
+
+**No Notepad on the hidden desktop**: `launch` refuses it. Windows 11 Notepad reopens the user's own saved tabs,
+so what you type would go into their documents, and its process stays behind after `session_stop`. Do not reach
+it another way (a shell's `start`, a file association). Write text files with PowerShell as above; to edit one,
+use an editor with a profile folder of its own (VS Code, below) or the Sandbox backend.
 
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
 would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
