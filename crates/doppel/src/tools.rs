@@ -160,7 +160,7 @@ impl Doppel {
             (WindowOp::Move, ..) => return Err("move needs x, y, w and h".into()),
             _ => None,
         };
-        let (r, _) = self.ask(Action::Window { window: a.window, hwnd: None, op, rect }, Duration::from_secs(10)).await?;
+        let (r, _) = self.ask(Action::Window { window: a.window, hwnd: None, owner: None, op, rect }, Duration::from_secs(10)).await?;
         Ok(format!("{}{}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("done"), changes(&r)))
     }
 
@@ -280,6 +280,8 @@ impl Doppel {
                         }
                         // The window may not be open yet; keep waiting for it.
                         Err(e) if e.starts_with("no window title contains") => (None, e),
+                        // Busy for now (a page loading, a save): what is waited for may come when it answers again.
+                        Err(e) if e.contains(" does not answer ") => (None, e),
                         Err(e) if e.starts_with("no reply") || e.starts_with("late reply") => (None, last_seen.clone()),
                         Err(e) => return Err(e),
                     }

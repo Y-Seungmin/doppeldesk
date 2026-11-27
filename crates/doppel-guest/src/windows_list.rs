@@ -92,30 +92,22 @@ fn owner(h: HWND) -> (u32, u64) {
     }
 }
 
-/// Whose each window was when its handle was last told (to the viewers in `minimized`, to the agent in `list`):
-/// what `by_handle` holds a handle that comes back against. Kept here, not sent: a viewer cannot make it up.
-static TOLD: std::sync::Mutex<Vec<(u64, (u32, u64))>> = std::sync::Mutex::new(Vec::new());
-
-/// The windows `all` are the ones there are now, and `told` of them are being told by handle.
-fn remember(all: &[HWND], told: &[HWND]) {
-    let mut kept = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(n, _)| all.iter().any(|h| h.0 as usize as u64 == *n) && !told.iter().any(|h| h.0 as usize as u64 == *n));
-    kept.extend(told.iter().map(|&h| (h.0 as usize as u64, owner(h))));
-}
-
-/// Whether the window that has a handle now is the one that was told with it: told at all, and of the same
-/// process begun at the same time.
+/// Whether the window that has a handle now is the one a viewer was told of with it: of the same process, begun
+/// at the same time. Not when either beginning could not be read (0): two of those are no match, they are two
+/// things not known.
 fn same_owner(told: Option<(u32, u64)>, now: (u32, u64)) -> bool {
-    told == Some(now)
+    told == Some(now) && now.1 != 0
 }
 
 /// The minimized windows, front to back, for the viewers (`Live::minimized`).
 pub fn minimized() -> Vec<doppel_proto::Minimized> {
     let iconic = |h: &HWND| unsafe { IsIconic(*h).as_bool() };
-    let all = visible(true);
-    let some: Vec<HWND> = all.iter().copied().filter(iconic).take(doppel_proto::MINIMIZED_MAX).collect();
-    remember(&all, &some);
-    some.into_iter().map(|h| doppel_proto::Minimized { hwnd: h.0 as usize as u64, title: told(&title_of(h)) }).collect()
+    let some = visible(true).into_iter().filter(iconic).take(doppel_proto::MINIMIZED_MAX);
+    some.map(|h| {
+        let (pid, began) = owner(h);
+        doppel_proto::Minimized { hwnd: h.0 as usize as u64, title: told(&title_of(h)), pid, began }
+    })
+    .collect()
 }
 
 /// How the failure of an action starts that found what it was meant for no longer there (a window named by
@@ -127,14 +119,14 @@ pub const NOTHING_DONE: &str = "nothing done: ";
 /// and still has that title. The number came in a file: Windows uses a handle again for another window once
 /// this one is gone, and nothing says it is a window of this desktop at all. So it is looked for among the
 /// windows listed here and never used as it came. A window of another process that got the handle and has the
-/// same title is not it either: its process (id and beginning) must be the one the handle was told with.
-pub fn by_handle(hwnd: u64, title: &str) -> Result<HWND, String> {
+/// same title is not it either: its process (id and beginning) must be the one that came with the handle
+/// (`told_owner`: what the viewer was told when its button was drawn, so a list made since changes nothing).
+pub fn by_handle(hwnd: u64, title: &str, told_owner: Option<(u32, u64)>) -> Result<HWND, String> {
     let all = visible(true);
     let listed: Vec<(u64, String)> = all.iter().map(|&h| (h.0 as usize as u64, told(&title_of(h)))).collect();
     let h = known(&listed, hwnd, title).map(|i| all[i])?;
-    let was = TOLD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(n, _)| *n == hwnd).map(|(_, o)| *o);
-    if !same_owner(was, owner(h)) {
-        return Err(format!("{NOTHING_DONE}the window with that handle is not the one it was told for (another program's now, or never listed; see list_windows)"));
+    if !same_owner(told_owner, owner(h)) {
+        return Err(format!("{NOTHING_DONE}the window with that handle is not the one it was told as (another program's now, or whose it is could not be read)"));
     }
     Ok(h)
 }
@@ -282,9 +274,7 @@ pub fn click_blocked(h: HWND) -> Option<String> {
 pub fn list() -> Result<Vec<Value>, String> {
     let fg = foreground();
     let mut out = Vec::new();
-    let all = visible(true);
-    remember(&all, &all);
-    for hwnd in all {
+    for hwnd in visible(true) {
         unsafe {
 
             let mut r = RECT::default();
@@ -314,7 +304,9 @@ mod by_handle_tests {
         assert!(same_owner(Some((40, 1_000)), (40, 1_000)));
         assert!(!same_owner(Some((40, 1_000)), (41, 1_000)), "another process");
         assert!(!same_owner(Some((40, 1_000)), (40, 2_000)), "the same id, used again by a later process");
-        assert!(!same_owner(None, (40, 1_000)), "a handle that was never told");
+        assert!(!same_owner(None, (40, 1_000)), "a handle that came without whose it is");
+        // A beginning that could not be read is not known: two of them are no match.
+        assert!(!same_owner(Some((40, 0)), (40, 0)));
     }
 
     #[test]

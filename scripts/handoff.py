@@ -244,7 +244,19 @@ try:
 
     # --- the person at a viewer: a click where no window is, and the button of a minimized window
     w = next(x for x in windows(c) if x["process"].lower().startswith("powershell"))
-    restore = lambda **over: dict({"action": "window", "window": w["title"], "hwnd": w["hwnd"], "op": "restore"}, **over)
+    def began(pid):
+        """When the process began (FILETIME), as the guest tells it with a minimized window."""
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        h = k.OpenProcess(0x1000, False, pid)
+        t = (wintypes.FILETIME * 4)()
+        k.GetProcessTimes(wintypes.HANDLE(h), ctypes.byref(t[0]), ctypes.byref(t[1]), ctypes.byref(t[2]), ctypes.byref(t[3]))
+        k.CloseHandle(wintypes.HANDLE(h))
+        return t[0].dwHighDateTime << 32 | t[0].dwLowDateTime
+    owner = [w["pid"], began(w["pid"])]
+    restore = lambda **over: dict({"action": "window", "window": w["title"], "hwnd": w["hwnd"], "owner": owner, "op": "restore"}, **over)
     held = lambda ack: not ack.get("error") and ack.get("holder") == v.viewer
     box = {"action": "click", "x": w["x"] + w["w"] // 2, "y": w["y"] + w["h"] // 2}
     nowhere = {"action": "click", "x": w["x"] + w["w"] + 300, "y": w["y"] + w["h"] + 200}
@@ -267,6 +279,12 @@ try:
     check("a handle that is no window of the desktop restores nothing", held(ack), str(ack))
     ack = v.send([restore(window="another title")], hold=True)
     check("... nor a handle whose window has another title", held(ack), str(ack))
+    # Whose the window is comes with the handle and must still be so: another process's id, the same id begun at
+    # another time (a process id is used again), a beginning that was not read, or none at all.
+    for what, wrong in (("another process", [owner[0] + 4, owner[1]]), ("a process begun at another time", [owner[0], owner[1] + 1]),
+                        ("a beginning that was not read", [owner[0], 0]), ("no owner", None)):
+        ack = v.send([restore(owner=wrong)], hold=True)
+        check("... nor a handle told for %s" % what, held(ack), str(ack))  # still minimized: read below, after the hand-back
     v.send(release=True)
     check("... and the window is still minimized", form(c, w["title"])[0]["minimized"])
     v.send(hold=True)

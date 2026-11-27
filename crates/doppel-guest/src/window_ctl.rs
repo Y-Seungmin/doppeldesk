@@ -290,10 +290,10 @@ fn close_refused(h: HWND, name: &str) -> Option<String> {
     }
 }
 
-pub fn act(window: &str, hwnd: Option<u64>, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
+pub fn act(window: &str, hwnd: Option<u64>, owner: Option<(u32, u64)>, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
     let h = match hwnd {
         // Named by handle: that very window, if this desktop still has it under that title.
-        Some(n) => crate::windows_list::by_handle(n, window)?,
+        Some(n) => crate::windows_list::by_handle(n, window, owner)?,
         // An empty title matches every window: never close or move whichever happens to be in front.
         None if window.trim().is_empty() => return Err("name the window: part of its title (see list_windows)".into()),
         None => crate::windows_list::find(window)?,

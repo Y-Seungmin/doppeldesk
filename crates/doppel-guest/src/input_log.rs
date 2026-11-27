@@ -82,7 +82,7 @@ mod tests {
         let typed = describe(&Action::TypeText { text: "hunter2 비밀".into() });
         assert_eq!(typed, "type (10 characters)");
         assert_eq!(describe(&Action::Key { keys: "ctrl+shift+p".into() }), "key");
-        let title = describe(&Action::Window { window: "Secret plan".into(), hwnd: Some(7), op: doppel_proto::WindowOp::Restore, rect: None });
+        let title = describe(&Action::Window { window: "Secret plan".into(), hwnd: Some(7), owner: None, op: doppel_proto::WindowOp::Restore, rect: None });
         assert!(!title.contains("Secret") && title.contains("restore"), "{title}");
         assert_eq!(describe(&Action::Click { x: 3, y: 4, button: Button::Left, double: false, second: true }), "click 3,4 Left second");
     }

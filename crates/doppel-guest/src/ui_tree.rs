@@ -81,17 +81,49 @@ const TRANSACTION_MS: u32 = 3000;
 /// How long a window's program has to answer WM_NULL before it is taken as not answering.
 const ANSWER_MS: u32 = 1000;
 
-/// Whether the program of the window `h` (or of the top-level window it is in) takes messages now. Asked before
-/// UI Automation is: its first call into a program that hangs waits out the whole time limit, and this says so
-/// at once when Windows already knows the program hangs (SMTO_ABORTIFHUNG), after `ANSWER_MS` otherwise.
-pub fn answers(h: HWND) -> bool {
+/// Whether the thread of the window `h` takes messages now: WM_NULL, answered at once when Windows already knows
+/// the thread hangs (SMTO_ABORTIFHUNG), after `ANSWER_MS` at most otherwise.
+fn thread_answers(h: HWND) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
-    unsafe {
-        let root = GetAncestor(h, GA_ROOT);
-        let asked = if root.is_invalid() { h } else { root };
-        SendMessageTimeoutW(asked, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_MS, None).0 != 0
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_MS, None).0 != 0 }
+}
+
+/// Of the windows `all` (each with its thread), the first of each thread, in their order: one question per
+/// thread tells whether it takes messages, however many windows it has.
+fn one_of_each_thread<T: Copy>(all: &[(T, u32)]) -> Vec<T> {
+    let mut seen: Vec<u32> = Vec::new();
+    all.iter().filter(|(_, thread)| if seen.contains(thread) { false } else { seen.push(*thread); true }).map(|(w, _)| *w).collect()
+}
+
+/// Whether what UI Automation would ask about the window `h` takes messages now: its top-level window's thread,
+/// and its own when that is another one (a child window of another UI thread hangs by itself). Asked before
+/// UI Automation is: its first call into a thread that hangs waits out the whole time limit.
+pub fn answers(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let root = if root.is_invalid() { h } else { root };
+    let thread = |w: HWND| unsafe { GetWindowThreadProcessId(w, None) };
+    one_of_each_thread(&[(root, thread(root)), (h, thread(h))]).into_iter().all(thread_answers)
+}
+
+/// Whether the whole window `root` takes messages now: its own thread and every other thread that has a child
+/// window in it, each asked once.
+pub fn answers_all(root: HWND) -> bool {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowThreadProcessId};
+    unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> windows::core::BOOL {
+        let out = unsafe { &mut *(out.0 as *mut Vec<(HWND, u32)>) };
+        out.push((h, unsafe { GetWindowThreadProcessId(h, None) }));
+        // What is told apart is threads, and no window has thousands of those; a window with very many children
+        // is not walked to its end.
+        (out.len() < 4096).into()
     }
+    let mut all = vec![(root, unsafe { GetWindowThreadProcessId(root, None) })];
+    unsafe {
+        let _ = EnumChildWindows(Some(root), Some(collect), LPARAM(&mut all as *mut _ as isize));
+    }
+    one_of_each_thread(&all).into_iter().all(thread_answers)
 }
 
 /// The element of the window `h`. None also when its program does not answer (`answers`).
@@ -684,10 +716,12 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
     };
     unsafe {
         let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
-        if !answers(hwnd) {
+        if !answers_all(hwnd) {
+            // No word of a screenshot: a window that hangs holds that up as well (measured 2026-11-28: 15 s,
+            // until the window answered again).
             return Err(format!(
-                "\"{}\" does not answer (its program is busy or hangs); nothing was read. A screenshot still shows it; \
-                 try again later, or close it with the window tool",
+                "\"{}\" does not answer (its program is busy or hangs); nothing was read. Wait and try again \
+                 (wait_for with control= waits for it), or close it with the window tool; list_windows still works",
                 crate::windows_list::title_of(hwnd)
             ));
         }
@@ -899,6 +933,14 @@ impl FindWalk {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_thread_of_a_window_is_asked_once() {
+        // The top-level window's thread first, then each other thread at its first window; never one twice.
+        assert_eq!(super::one_of_each_thread(&[("root", 7), ("a", 7), ("b", 9), ("c", 7), ("d", 9), ("e", 3)]), ["root", "b", "e"]);
+        assert_eq!(super::one_of_each_thread(&[("root", 7), ("root", 7)]), ["root"]);
+        assert_eq!(super::one_of_each_thread::<&str>(&[]), Vec::<&str>::new());
+    }
+
     use super::Node;
 
     fn node(role: &'static str, name: &str, id: &str) -> Node {

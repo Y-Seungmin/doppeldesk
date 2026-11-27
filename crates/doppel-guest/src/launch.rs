@@ -86,28 +86,26 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 /// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first, and
 ///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
 fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
-    let shell = on_hidden(command, args)?;
+    let named_shell = on_hidden(command, args)?;
+    // Every program is looked for the same way and started by the whole path that was found: left to
+    // CreateProcess (or std's own search), a bare name is also looked for in the PATH's relative folders, which
+    // are the current folder's, and a file put there would be started in place of the registered program.
+    let Some(path) = found(command) else {
+        return Err(format!("{command}: program not found"));
+    };
+    // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
+    let shell = on_hidden(&path, args)? || named_shell;
     // The program the console window is listed under is conhost's child: that is the one to name.
-    let before = if shell || program(command) == "conhost" { processes() } else { None };
+    let before = if shell || program(&path) == "conhost" { processes() } else { None };
     let child = if shell {
-        let Some(shell) = found(command) else {
-            return Err(format!("{command}: {}", std::io::Error::from_raw_os_error(2)));
-        };
-        let line = command_line(&shell, args);
+        let line = command_line(&path, args);
         if line.encode_utf16().count() > 32_000 {
             return Err(format!("{command}: the command line is too long ({} characters; at most 32000)", line.chars().count()));
         }
         // Windows' own conhost by its path: by name, one in a folder that is earlier in PATH would be started.
         std::process::Command::new(std::path::Path::new(&system_dir()).join("conhost.exe")).arg(format!("%{LINE}%")).env(LINE, line).spawn()
     } else {
-        match std::process::Command::new(command).args(args).spawn() {
-            // Not in Windows' folders or on the PATH: a bare name may be a registered program (`msedge`).
-            Err(e) if e.kind() == ErrorKind::NotFound => match registered(command.trim().trim_matches('"')) {
-                Some(path) => std::process::Command::new(path).args(args).spawn(),
-                None => Err(e),
-            },
-            started => started,
-        }
+        std::process::Command::new(&path).args(args).spawn()
     }
     .map_err(|e| format!("{command}: {e}"))?;
     let mut child = child;
@@ -291,6 +289,15 @@ fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_found_under_another_name_is_judged_as_what_it_is() {
+        // A name registered for Notepad, or a path that ends in it, is Notepad: refused on the hidden desktop.
+        assert!(super::on_hidden("editor-alias", &[]).is_ok());
+        assert!(super::on_hidden(r"C:\Windows\System32\notepad.exe", &[]).is_err());
+        // ... and one registered for a shell is a shell (it gets a console).
+        assert_eq!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
+    }
+
     #[test]
     fn a_bare_name_is_looked_up_as_a_registered_program_and_nothing_else_is() {
         use super::{app_paths_key, registered_path};

@@ -237,6 +237,8 @@ struct Chip {
     at: RECT,
     hwnd: u64,
     title: String,
+    /// Whose window it was told as (`Minimized`): sent back with the press.
+    owner: (u32, u64),
 }
 
 /// The buttons on screen: what the last paint drew, for which session, and whether a press on one acts (drawn
@@ -254,7 +256,7 @@ struct Chips {
 fn chips(area: RECT, told: &[doppel_proto::Minimized]) -> Vec<Chip> {
     let rects = chip_rects(area, told.len().min(doppel_proto::MINIMIZED_MAX));
     let cut = |t: &str| -> String { t.chars().take(doppel_proto::MINIMIZED_TITLE).collect() };
-    rects.into_iter().zip(told).map(|(at, m)| Chip { at, hwnd: m.hwnd, title: cut(&m.title) }).collect()
+    rects.into_iter().zip(told).map(|(at, m)| Chip { at, hwnd: m.hwnd, title: cut(&m.title), owner: (m.pid, m.began) }).collect()
 }
 
 /// What a press at (x, y) is to the buttons drawn. None: on none of them. Some(None): on one that does nothing
@@ -761,7 +763,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 // Only a first press: the second of a double click would be on the button that moved there
                 // when the first brought its window back.
                 if let (Some(c), WM_LBUTTONDOWN) = (chip, msg) {
-                    ctl(s, Action::Window { window: c.title, hwnd: Some(c.hwnd), op: doppel_proto::WindowOp::Restore, rect: None });
+                    ctl(s, Action::Window { window: c.title, hwnd: Some(c.hwnd), owner: Some(c.owner), op: doppel_proto::WindowOp::Restore, rect: None });
                 }
                 (s.ctl.press, s.ctl.clicked) = (None, None);
                 return true;
@@ -1365,7 +1367,7 @@ mod tests {
     #[test]
     fn a_press_is_judged_by_the_buttons_that_were_drawn() {
         let area = RECT { left: 0, top: 0, right: 640, bottom: 400 + BAR };
-        let told = |ws: &[(u64, &str)]| ws.iter().map(|&(hwnd, t)| doppel_proto::Minimized { hwnd, title: t.into() }).collect::<Vec<_>>();
+        let told = |ws: &[(u64, &str)]| ws.iter().map(|&(hwnd, t)| doppel_proto::Minimized { hwnd, title: t.into(), pid: hwnd as u32 + 1, began: hwnd * 10 }).collect::<Vec<_>>();
         let list = chips(area, &told(&[(11, "A"), (22, "B"), (33, "C"), (44, "D")]));
         // Each button carries its own window's handle, in order, as many as fit.
         assert_eq!(list.iter().map(|c| (c.hwnd, c.title.as_str())).collect::<Vec<_>>(), [(11, "A"), (22, "B"), (33, "C")]);
@@ -1377,6 +1379,8 @@ mod tests {
         // The first button drawn is A's, whatever the list has become since (B alone would stand there now).
         assert_eq!(chip_pressed(&drawn, 7, true, x, y), Some(Some(&list[0])));
         assert_eq!(chip_pressed(&drawn, 7, true, list[1].at.left, list[1].at.top).and_then(|c| c.map(|c| c.hwnd)), Some(22));
+        // Whose it was told as goes with the button, to be sent back with the press.
+        assert_eq!(list[1].owner, (23, 220));
         // Beside the buttons: not theirs.
         assert_eq!(chip_pressed(&drawn, 7, true, list[2].at.right, y), None);
         assert_eq!(chip_pressed(&drawn, 7, true, x, list[0].at.top - 1), None);

@@ -100,7 +100,13 @@ fn get(r: &str) -> Result<IUIAutomationElement, String> {
 /// gone (the ref is stale), its program did not answer in time (the ref may still be good), its program ended or
 /// refuses the call, or something else (told with its number, not guessed at).
 fn unreadable(r: &str, code: i32) -> String {
-    match code as u32 {
+    not_answered(r, code).unwrap_or_else(|| format!("{r} could not be read (error {:#010X}); run ui_tree again", code as u32))
+}
+
+/// The failures that say the control or its program was not there to ask (gone, too slow, busy, ended), as
+/// `unreadable` tells them. None for any other: that one is about what was asked, not about asking.
+fn not_answered(r: &str, code: i32) -> Option<String> {
+    Some(match code as u32 {
         // UIA_E_ELEMENTNOTAVAILABLE
         0x8004_0201 => format!("stale ref {r}: that control is gone; run ui_tree again"),
         // UIA_E_TIMEOUT
@@ -114,8 +120,8 @@ fn unreadable(r: &str, code: i32) -> String {
         0x8001_0007 | 0x8001_0012 | 0x8001_0108 | 0x8007_06BA | 0x8007_06BE | 0x8007_06BF => {
             format!("stale ref {r}: its program does not answer any more (it ended or hangs); see list_windows, then run ui_tree again")
         }
-        other => format!("{r} could not be read (error {other:#010X}); run ui_tree again"),
-    }
+        _ => return None,
+    })
 }
 
 struct SendInvoke(IUIAutomationInvokePattern);
@@ -276,7 +282,8 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
     unsafe {
         let p = el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .map_err(|_| format!("{r} takes no value (no Value pattern); click it and use type_text"))?;
+            // Not there to ask (too slow, ended) is not "has none": typing instead would go wherever the focus is.
+            .map_err(|e| not_answered(r, e.code().0).unwrap_or_else(|| format!("{r} takes no value (no Value pattern); click it and use type_text")))?;
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
@@ -464,6 +471,10 @@ mod tests {
             assert!(say(gone).starts_with("stale ref @3.4: its program does not answer any more"), "{gone:#X}: {}", say(gone));
         }
         assert_eq!(say(0x8000_4005), "@3.4 could not be read (error 0x80004005); run ui_tree again");
+        // Asking for a pattern: only a failure of the asking is told as one; the rest means it has none.
+        assert!(super::not_answered("@3.4", 0x8013_1505u32 as i32).is_some_and(|m| m.contains("did not answer in time")));
+        assert_eq!(super::not_answered("@3.4", 0x8000_4002u32 as i32), None);
+        assert_eq!(super::not_answered("@3.4", 0), None);
     }
 
     use super::{is_combo_class, parse};

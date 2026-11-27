@@ -81,6 +81,11 @@ def frames(c):
         t0 = time.time()
         r, _ = c.call("ui_tree", window="dd owner")
         check("frames: ... and another window is read meanwhile", not r.get("isError") and time.time() - t0 < 4, "%.1f s" % (time.time() - t0))
+        # wait_for a control in it does not give up on "does not answer": it finds it when the window is back.
+        t0 = time.time()
+        r, _ = c.call("wait_for", window="dd", control="Still here", timeout_ms=25000)
+        check("frames: wait_for a control of the window that hangs waits until it answers", not r.get("isError") and "Still here" in text(r) and time.time() - t0 > 3,
+              "%.1f s: %s" % (time.time() - t0, text(r)[:80]))
     time.sleep(1)
     # A close button that is greyed out closes nothing, pressed on the title bar either.
     w = find_window(c, "dd stuck")
@@ -232,7 +237,9 @@ def edge(c):
     check("edge: window front brings it in front of the console", not r.get("isError") and "dd-test" in first(), r["content"][0]["text"][:90])
     c.call("window", window="dd in front", action="front")
     e, con = find_window(c, "dd-test"), find_window(c, "dd in front")
-    below = (e["x"] + e["w"] // 2, max(e["y"] + e["h"] - 40, con["y"] + con["h"] + 10))
+    # Just below the console, on the page: Edge's window reaches past the bottom of the screen, and a point 40
+    # above its lower edge was off the screen (y 1223 of 1200).
+    below = (e["x"] + e["w"] // 2, con["y"] + con["h"] + 60)
     check("edge: (the console is in front again, and Edge shows below it)", first() == "dd in front" and below[1] < e["y"] + e["h"], "%s %s" % (first(), below))
     r, _ = c.call("click", x=below[0], y=below[1])
     came = wait(lambda: "dd-test" in first(), 5)

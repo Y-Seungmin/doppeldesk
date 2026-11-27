@@ -249,13 +249,19 @@ pub struct Live {
     pub minimized: Vec<Minimized>,
 }
 
-/// A minimized window as the viewers are told of it: its handle on the agent desktop and its title, cut to
-/// MINIMIZED_TITLE characters. A viewer sends both back to have it restored (`Action::Window`); the guest
-/// takes neither on trust.
+/// A minimized window as the viewers are told of it: its handle on the agent desktop, its title, cut to
+/// MINIMIZED_TITLE characters, and whose it is: its process's id and when that process began (FILETIME; 0 when
+/// it could not be read). A viewer sends all of it back to have it restored (`Action::Window`); the guest takes
+/// none of it on trust, and restores only the window that still is all of that: the button a person pressed was
+/// drawn for that window, and a handle and a title are used again by another program's window.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Minimized {
     pub hwnd: u64,
     pub title: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub began: u64,
 }
 
 pub const MINIMIZED_MAX: usize = 8;
@@ -449,6 +455,9 @@ pub enum Action {
         /// restores it only while it is minimized.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<u64>,
+        /// With `hwnd`: whose window it was when it was told (`Minimized::pid`, `Minimized::began`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<(u32, u64)>,
         op: WindowOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rect: Option<[i32; 4]>,

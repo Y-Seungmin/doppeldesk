@@ -530,7 +530,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                 res.data.insert("blind_menu".into(), true.into());
             }
         }),
-        Action::Window { window, hwnd, op, rect } => window_ctl::act(&window, hwnd, op, rect).map(|how| {
+        Action::Window { window, hwnd, owner, op, rect } => window_ctl::act(&window, hwnd, owner, op, rect).map(|how| {
             res.data.insert("how".into(), how.into());
         }),
     };
@@ -574,7 +574,7 @@ mod viewer_tests {
 
     #[test]
     fn a_viewer_sends_input_and_brings_windows_back_by_handle_and_nothing_else() {
-        let window = |op, hwnd| Action::Window { window: "x".into(), hwnd, op, rect: None };
+        let window = |op, hwnd| Action::Window { window: "x".into(), hwnd, owner: None, op, rect: None };
         assert!(viewer_may(&Action::Key { keys: "a".into() }) && viewer_may(&window(WindowOp::Restore, Some(7))));
         // Not by title alone: a title is looked for, and may find another window.
         assert!(!viewer_may(&window(WindowOp::Restore, None)));
