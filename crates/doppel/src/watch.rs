@@ -41,8 +41,8 @@ use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, s
 use doppel_proto::{Action, Button};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+    CS_DBLCLKS, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 
@@ -144,14 +144,24 @@ struct Ctl {
     wheel: i32,
     /// The first half of a character outside the BMP (an emoji): WM_CHAR brings it as two UTF-16 units.
     high: Option<u16>,
+    /// The button of the click that was passed on last, until another press: only then is a double-click
+    /// message the second press of a double click the agent desktop has the first click of.
+    clicked: Option<Button>,
+}
+
+/// Whether a double-click message of `button` is sent as the second press of a double click: only when the
+/// click before it, of the same button, was passed on (it was on the picture, and this window had control).
+/// Otherwise it is a click by itself: its first press never reached the agent desktop.
+fn second_press(clicked: Option<Button>, button: Button) -> bool {
+    clicked == Some(button)
 }
 
 /// Whole notches of the wheel (at most 10 at once) out of what was turned so far; the rest is kept in `rest`.
 fn wheel_notches(rest: &mut i32, delta: i32) -> i32 {
     *rest += delta;
-    let n = *rest / 120;
+    let n = (*rest / 120).clamp(-10, 10);
     *rest -= n * 120;
-    n.clamp(-10, 10)
+    n
 }
 
 /// The character a WM_CHAR unit completes, if any: a unit by itself, or the second half of a pair whose first
@@ -318,10 +328,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe {
         match msg {
             WM_TIMER | WM_FILES_CHANGED => {
+                let changed = STATE.with_borrow_mut(|s| s.as_mut().map(|s| tick(s, hwnd)).unwrap_or(false));
+                // The next notice is let in only now that this one was handled: notices that keep coming cannot
+                // queue up ahead of the person's keys and the painting. One that came meanwhile is not lost for
+                // long: the timer looks too.
                 if msg == WM_FILES_CHANGED {
                     CHANGED.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
-                let changed = STATE.with_borrow_mut(|s| s.as_mut().map(|s| tick(s, hwnd)).unwrap_or(false));
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -337,7 +350,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
-            | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+            | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
                 let used = STATE.with_borrow_mut(|s| {
                     s.as_mut().is_some_and(|s| {
@@ -629,15 +642,18 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             true
         }
         WM_SYSCHAR => true,
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
             let (x, y) = point();
+            let button = match msg {
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => Button::Right,
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Button::Middle,
+                _ => Button::Left,
+            };
+            let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
+            let second = again && second_press(s.ctl.clicked.take(), button);
+            s.ctl.clicked = None;
             if let Some(at) = to_agent(s, hwnd, x, y) {
-                let button = match msg {
-                    WM_RBUTTONDOWN => Button::Right,
-                    WM_MBUTTONDOWN => Button::Middle,
-                    _ => Button::Left,
-                };
-                s.ctl.press = Some((button, at, (x, y), msg == WM_LBUTTONDBLCLK));
+                s.ctl.press = Some((button, at, (x, y), second));
                 unsafe { SetCapture(hwnd) };
             }
             true
@@ -654,6 +670,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     // The second press of a double click: its first click went out when that was released.
                     _ => Action::Click { x: at.0, y: at.1, button, double: false, second: double },
                 };
+                // Passed on (this window has control): a double-click message after it is its second press.
+                if s.ctl.say.acked && matches!(action, Action::Click { .. }) {
+                    s.ctl.clicked = Some(button);
+                }
                 ctl(s, action);
             }
             true
@@ -662,9 +682,12 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let mut p = POINT { x: point().0, y: point().1 };
             let _ = unsafe { ScreenToClient(hwnd, &mut p) };
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-            let notches = wheel_notches(&mut s.ctl.wheel, delta);
-            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y).filter(|_| notches != 0) {
-                ctl(s, Action::Scroll { x, y, dy: -notches });
+            // Only what is turned over the picture, while this window has control, counts.
+            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y).filter(|_| s.ctl.say.acked) {
+                let notches = wheel_notches(&mut s.ctl.wheel, delta);
+                if notches != 0 {
+                    ctl(s, Action::Scroll { x, y, dy: -notches });
+                }
             }
             true
         }
@@ -686,6 +709,9 @@ fn control_tick(s: &mut State) -> bool {
     }
     if !s.ctl.on {
         s.ctl.pending.clear();
+        // Nothing half done is carried into the next control (of this session or another): a part of a wheel
+        // notch, half a character, a click waiting for its second press.
+        (s.ctl.wheel, s.ctl.high, s.ctl.clicked) = (0, None, None);
     }
     if s.ctl.on && s.ctl.pending_for != here {
         s.ctl.pending_for = here.clone();
@@ -1158,7 +1184,15 @@ mod tests {
         assert_eq!(rest, 30);
         assert_eq!(wheel_notches(&mut rest, -150), -1);
         assert_eq!(rest, 0);
-        assert_eq!(wheel_notches(&mut rest, 120 * 50), 10, "at most 10 at once");
+        assert_eq!(wheel_notches(&mut rest, 1440), 10, "at most 10 at once");
+        assert_eq!(rest, 240, "what was not sent is kept");
+        assert_eq!((wheel_notches(&mut rest, 0), rest), (2, 0));
+        assert_eq!((wheel_notches(&mut rest, -1440), rest), (-10, -240));
+        rest = 0;
+        // A double-click message is a second press only after a click of the same button that was passed on.
+        assert!(second_press(Some(Button::Left), Button::Left) && second_press(Some(Button::Right), Button::Right));
+        assert!(!second_press(None, Button::Left) && !second_press(Some(Button::Left), Button::Right));
+        let _ = rest;
         // A character by itself, an emoji in two halves, a lone half dropped, control characters not typed.
         let mut high = None;
         assert_eq!(typed(&mut high, 'a' as u16), Some('a'));

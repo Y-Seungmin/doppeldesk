@@ -315,6 +315,12 @@ fn wipe(path: &Path, read: &[u8]) -> bool {
     f.seek(SeekFrom::Start(0)).is_ok() && f.write_all(&vec![b' '; now.len().max(doppel_proto::INBOX_LEN)]).is_ok()
 }
 
+/// `second` (the second press of a person's double click) is a viewer's word: input from viewers is handled with
+/// `seq` 0. In a request of the agent's it means nothing, and the click is a whole one.
+fn from_viewer(seq: u64, second: bool) -> bool {
+    second && seq == 0
+}
+
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
     // For the agent's input: what it changed (windows opened, closed, renamed, the front one), so it need not look
@@ -388,7 +394,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                     Ok(())
                 })
         }
-        Action::Click { x, y, button, double, second } if hidden => hidden_input::click(x, y, button, double, second).map(|note| {
+        Action::Click { x, y, button, double, second } if hidden => hidden_input::click(x, y, button, double, from_viewer(seq, second)).map(|note| {
             if let Some(n) = note {
                 res.data.insert("note".into(), n.into());
             }
@@ -503,6 +509,12 @@ fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_viewers_click_can_be_a_second_press() {
+        assert!(from_viewer(0, true));
+        assert!(!from_viewer(7, true) && !from_viewer(0, false) && !from_viewer(7, false));
+    }
 
     #[test]
     fn a_read_batch_is_blanked_and_a_newer_one_is_left_alone() {

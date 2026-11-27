@@ -37,6 +37,21 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 /// The control the last click went to, so typing right after a click lands there.
 static LAST_CLICK: Mutex<usize> = Mutex::new(0);
 
+/// When the last key without a modifier was posted. Typed text is sent, not posted, and a sent message is handled
+/// before posted ones still waiting: text typed right after such a key waits until `CHORD_WAIT` has passed since
+/// it (`owed`), or its first letters land before the key (found 2026-11-27: enter, then text, and "한" came
+/// before the line break, once in 20 runs). Key after key needs no such wait: both are posted, in order.
+static KEYED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// How long the keyboard state set for a chord with a modifier is left in place, and how long after a key
+/// without one text waits before it is sent.
+const CHORD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What text still has to wait, `since` that long after the last key without a modifier.
+fn owed(since: Option<std::time::Duration>) -> std::time::Duration {
+    since.map_or(std::time::Duration::ZERO, |s| CHORD_WAIT.saturating_sub(s))
+}
+
 fn hwnd(v: usize) -> HWND {
     HWND(v as *mut _)
 }
@@ -313,6 +328,7 @@ fn key_lparam(k: Key, up: bool, alt: bool) -> isize {
 /// Typed text goes in as WM_CHAR (one per UTF-16 unit); Enter and Tab as the key down / char / up a real key makes.
 pub fn type_text(text: &str) -> Result<(), String> {
     let target = focus_target()?;
+    std::thread::sleep(owed(KEYED.lock().unwrap().take().map(|at| at.elapsed())));
     for c in text.chars() {
         match c {
             '\r' => {}
@@ -347,7 +363,7 @@ pub fn type_text(text: &str) -> Result<(), String> {
 /// seconds behind (measured 2026-11-27: 18 keys in 2.2 s took 3.7 s).
 fn key_wait(mut vks: impl Iterator<Item = u32>) -> std::time::Duration {
     let modifier = |vk: u32| matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
-    std::time::Duration::from_millis(if vks.any(modifier) { 150 } else { 10 })
+    if vks.any(modifier) { CHORD_WAIT } else { std::time::Duration::from_millis(10) }
 }
 
 /// Posted key messages do not change the keyboard state apps read for modifiers (GetKeyState), so for the length
@@ -385,7 +401,10 @@ pub fn key(chord: &str) -> Result<(), String> {
         for &k in keys.iter().rev() {
             result = result.and(post(target, up, k.vk as usize, key_lparam(k, true, sys)));
         }
-        std::thread::sleep(key_wait(keys.iter().map(|k| k.vk as u32)));
+        let wait = key_wait(keys.iter().map(|k| k.vk as u32));
+        std::thread::sleep(wait);
+        // After the long wait the app has handled the keys; after the short one text must not follow at once.
+        *KEYED.lock().unwrap() = (wait < CHORD_WAIT).then(std::time::Instant::now);
         let _ = SetKeyboardState(&saved);
         if attached {
             let _ = AttachThreadInput(me, them, false);
@@ -401,5 +420,11 @@ mod tests {
         let ms = |vks: &[u32]| super::key_wait(vks.iter().copied()).as_millis();
         assert_eq!((ms(&[0x25]), ms(&[0x08]), ms(&[0x0D])), (10, 10, 10)); // left, backspace, enter
         assert_eq!((ms(&[0x11, 0x41]), ms(&[0x10, 0x27]), ms(&[0x12, 0x73]), ms(&[0xA2, 0x43])), (150, 150, 150, 150));
+    }
+
+    #[test]
+    fn text_right_after_a_plain_key_waits_out_the_rest() {
+        let ms = |since: Option<u64>| super::owed(since.map(std::time::Duration::from_millis)).as_millis();
+        assert_eq!((ms(None), ms(Some(0)), ms(Some(40)), ms(Some(150)), ms(Some(9000))), (0, 150, 110, 0, 0));
     }
 }

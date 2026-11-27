@@ -133,7 +133,7 @@ try:
     ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(ex, ey)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(ex, ey))
     time.sleep(0.5)
-    for ch in "watch 한글":
+    for ch in "zqxj 한글":
         u.PostMessageW(h, WM_CHAR, ord(ch), 1)
     time.sleep(0.5)
     with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
@@ -147,18 +147,21 @@ try:
                 raw = open(os.path.join(mb, name), "rb").read().decode("utf-8", "replace")
             except OSError:
                 continue
-            if "watch \ud55c\uae00" in raw or "watch \\ud55c\\uae00" in raw or '"ctrl+s"' in raw:
+            # Any piece of it: what is typed goes out as it is typed, in several batches, so the whole text need not
+            # be in one file. (The text is made of pieces nothing else in the mailbox has.)
+            pieces = ["zqx", "qxj", "xj ", "\ud55c", "\uae00", "\\ud55c", "\\uae00", '"ctrl+s"']
+            if any(piece in raw for piece in pieces):
                 kept.append(name)
     check("what the person typed is in no file of the mailbox", not kept, str(kept))
     with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
-    check("typed characters and ctrl+s go to the agent desktop", saved and "watch 한글" in typed, typed.splitlines()[1][:80] if typed else "")
+    check("typed characters and ctrl+s go to the agent desktop", saved and "zqxj 한글" in typed, typed.splitlines()[1][:80] if typed else "")
 
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
-    check("ctrl+] again: back to watching, keys stay here", "watch 한글Z" not in after)
+    check("ctrl+] again: back to watching, keys stay here", "zqxj 한글Z" not in after)
 
     # set_value while a viewer watches: the value of a password box, and one a read-only box refused, are in no file
     # of the mailbox (the viewers are told "set_value" with dots, or nothing); a plain box's value is told.
