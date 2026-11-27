@@ -77,7 +77,12 @@ pub fn run(dir: std::path::PathBuf, hidden: bool) {
     loop {
         let order = if window_first { [1, 0] } else { [0, 1] };
         let mut pictured = false;
-        for i in order {
+        for (n, i) in order.into_iter().enumerate() {
+            // Input of the person's was run while the first of the two was served: the round starts again, with
+            // the window viewer, instead of a picture for the other one first.
+            if n > 0 && *INPUT.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                break;
+            }
             pictured |= viewers[i].tick(&dir, hidden);
         }
         // Rest, or less when the person's input was run meanwhile: then the window viewer's picture is due now.

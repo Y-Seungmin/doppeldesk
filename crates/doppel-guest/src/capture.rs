@@ -98,11 +98,18 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
             }
             let mut f = r;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, size_of::<RECT>() as u32);
+            // Only what lies inside the window's rectangle can be copied from its picture: a frame reported
+            // outside it would be counted as covered where nothing is drawn.
+            let f = RECT { left: f.left.max(r.left), top: f.top.max(r.top), right: f.right.min(r.right), bottom: f.bottom.min(r.bottom) };
+            if f.right <= f.left || f.bottom <= f.top {
+                continue;
+            }
             let solid = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
             plan.push((hwnd, r, f, solid));
         }
         let on_screen = |f: &RECT| [f.left.max(0), f.top.max(0), f.right.min(w), f.bottom.min(h)];
-        let mut behind = hidden_behind(&plan.iter().map(|(_, _, f, solid)| (on_screen(f), *solid)).collect::<Vec<_>>());
+        let frames: Vec<[i32; 4]> = plan.iter().map(|(_, _, f, _)| on_screen(f)).collect();
+        let mut behind = hidden_behind(&plan.iter().zip(&frames).map(|((_, _, _, solid), frame)| (*frame, *solid)).collect::<Vec<_>>());
         // Windows that came out black in this picture: not drawn a second time in it.
         let mut black_now = vec![false; plan.len()];
         // Twice at most: when a window counted on to hide others did not get onto the canvas, once more with
@@ -128,8 +135,10 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 // another scale the part copied can reach past the window's own size): a window that draws
                 // nothing must read as black, and nothing of the window before may get into this one.
                 let (need_w, need_h) = (ww.max(sx.saturating_add(s(fw))), wh.max(sy.saturating_add(s(fh))));
+                // Missing from the canvas matters only when a window left out lies behind this one.
+                let hides = *solid && hides_some(i, &frames, &behind);
                 let Some(win) = Surface::fit(scratch, need_w, need_h, false) else {
-                    let_down |= *solid;
+                    let_down |= hides;
                     continue;
                 };
                 let _ = PatBlt(win.dc, 0, 0, need_w, need_h, BLACKNESS);
@@ -147,9 +156,9 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 } else {
                     StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), sx, sy, s(fw), s(fh), SRCCOPY).as_bool()
                 };
-                let_down |= *solid && !copied;
+                let_down |= hides && !copied;
             }
-            if !(let_down && behind.contains(&true)) {
+            if !let_down {
                 break;
             }
             behind.fill(false);
@@ -170,6 +179,13 @@ fn covered(r: [i32; 4], covers: &[[i32; 4]]) -> bool {
      [r[0], c[1].max(r[1]), c[0].min(r[2]), c[3].min(r[3])], [c[2].max(r[0]), c[1].max(r[1]), r[2], c[3].min(r[3])]]
         .into_iter()
         .all(|part| covered(part, rest))
+}
+
+/// Whether window `i` (front to back) has a window behind it that was left out as hidden and that its frame
+/// touches: only then does it matter to the others whether `i` got onto the canvas.
+fn hides_some(i: usize, frames: &[[i32; 4]], behind: &[bool]) -> bool {
+    let a = frames[i];
+    frames.iter().zip(behind).skip(i + 1).any(|(b, hidden)| *hidden && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])
 }
 
 /// For windows front to back, each with the part of its frame that is on the screen and whether it hides what is
@@ -497,7 +513,19 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
 
 #[cfg(test)]
 mod crop_tests {
-    use super::{BLANK_FOR, Surface, clamp_rect, covered, hidden_behind, not_pictured, still_blank};
+    use super::{BLANK_FOR, Surface, clamp_rect, covered, hidden_behind, hides_some, not_pictured, still_blank};
+
+    #[test]
+    fn a_window_that_failed_matters_only_when_something_was_left_out_behind_it() {
+        // Front to back: a window, one hidden behind it, one beside both, one wholly off the screen (hidden, empty).
+        let frames = [[0, 0, 100, 100], [10, 10, 50, 50], [200, 0, 300, 100], [0, 0, 0, 0]];
+        let behind = [false, true, false, true];
+        assert!(hides_some(0, &frames, &behind));
+        assert!(!hides_some(2, &frames, &behind), "nothing behind it was left out: no second composing for it");
+        assert!(!hides_some(1, &frames, &behind) && !hides_some(3, &frames, &behind));
+        // What is in front of a window does not count, only what is behind.
+        assert!(!hides_some(1, &[[10, 10, 50, 50], [0, 0, 100, 100]], &[true, false]));
+    }
 
     #[test]
     fn a_window_wholly_behind_solid_ones_is_not_drawn() {
