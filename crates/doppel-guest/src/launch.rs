@@ -108,17 +108,20 @@ fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
     Ok(before.and_then(|b| client_of(pid, &b, || !matches!(child.try_wait(), Ok(None)))).unwrap_or(pid))
 }
 
+/// Windows' system folder, asked of Windows: the SystemRoot variable is whatever this process was started with.
 fn system_dir() -> String {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    format!(r"{root}\System32")
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".into() }
 }
 
 /// The folders a bare program name is looked for in: Windows' own, then those of PATH that are whole paths.
 /// Never the current folder, and no folder that depends on it (`.`, a relative one): it is the folder the agent's
 /// client works in, which may be a repository nobody vouches for, and a `cmd.exe` put there would be started.
+/// Without the quotes a PATH entry may have: SearchPathW takes them as part of the folder's name.
 fn search_dirs(system: &str, path: &str) -> String {
-    let whole = |d: &&str| std::path::Path::new(d.trim_matches('"')).is_absolute();
-    std::iter::once(system).chain(path.split(';').map(str::trim).filter(whole)).collect::<Vec<_>>().join(";")
+    let dirs = path.split(';').map(|d| d.trim().trim_matches('"').trim()).filter(|d| std::path::Path::new(d).is_absolute());
+    std::iter::once(system).chain(dirs).collect::<Vec<_>>().join(";")
 }
 
 /// The command line CreateProcess gets for `command args`.
@@ -247,8 +250,11 @@ mod tests {
     #[test]
     fn a_bare_name_is_never_looked_for_in_the_current_folder() {
         let sys = r"C:\Windows\System32";
-        assert_eq!(search_dirs(sys, r"C:\tools;.;bin;..\x;;\rooted;C:relative; D:\more ;"), format!(r"{sys};C:\tools;D:\more"));
+        assert_eq!(search_dirs(sys, r#"C:\tools;.;bin;..\x;;\rooted;C:relative; D:\more ;"C:\Program Files\x";".""#), format!(r"{sys};C:\tools;D:\more;C:\Program Files\x"));
         assert_eq!(search_dirs(sys, ""), sys);
+        // Windows' own word, not a variable's.
+        let dir = super::system_dir();
+        assert!(std::path::Path::new(&dir).is_absolute() && dir.to_ascii_lowercase().ends_with(r"\system32"), "{dir}");
         // A program of that name in the current folder is not the one found; asked for by a path, it is.
         let dir = std::env::temp_dir().join(format!("doppel-cwd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

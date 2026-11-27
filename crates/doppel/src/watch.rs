@@ -799,9 +799,9 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
 
 /// The picture's place in the window: centred, aspect kept, above the status line.
 fn picture_rect(area: RECT, f: &Frame) -> RECT {
-    let (aw, ah) = ((area.right - area.left) as f64, (area.bottom - area.top - BAR) as f64);
     // Never less than nothing: a window lower than its status line has no room for the picture.
-    let k = (aw / f.w as f64).min(ah / f.h as f64).max(0.0);
+    let (aw, ah) = ((area.right - area.left).max(0) as f64, (area.bottom - area.top - BAR).max(0) as f64);
+    let k = (aw / f.w as f64).min(ah / f.h as f64);
     let (w, h) = ((f.w as f64 * k) as i32, (f.h as f64 * k) as i32);
     let (x, y) = (area.left + (aw as i32 - w) / 2, area.top + (ah as i32 - h) / 2);
     RECT { left: x, top: y, right: x + w, bottom: y + h }
@@ -1234,7 +1234,7 @@ mod tests {
         // Minimized (no client area at all), and lower than the status line.
         for area in [RECT::default(), RECT { left: 0, top: 0, right: 400, bottom: BAR - 4 }] {
             let r = picture_rect(area, &f);
-            assert!(r.right == r.left && r.bottom == r.top, "{r:?}");
+            assert!(r.right == r.left && (r.top, r.bottom) == (area.top, area.top), "{r:?}");
         }
         let r = picture_rect(RECT { left: 0, top: 0, right: 960, bottom: 540 + BAR }, &f);
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 960, 540));

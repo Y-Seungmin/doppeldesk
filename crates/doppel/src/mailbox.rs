@@ -139,8 +139,9 @@ impl Mailbox {
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
             if Instant::now() > deadline {
-                // The guest does not start it any more (`expires_ms`): what it carried does not stay either.
-                blank_answered(self.dir.join(INBOX_NAME), self.current.clone(), self.seq, sent_ms, BLANK_PAUSE);
+                // Not blanked: a guest that has not read it yet would take the record left in its place (a number
+                // it has not done, no action) for a bad request and answer it, and that answer would be reported
+                // as the action ending late with an error. The guest does not start it any more (`expires_ms`).
                 if looks {
                     return Err("no reply from the agent desktop in time".into());
                 }
@@ -283,9 +284,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What a request carried is out of the inbox also when its reply is not one, and when none came in time.
+    /// What a request carried is out of the inbox also when its reply is not one. Not when none came in time:
+    /// the guest may not have read it yet (see `request`).
     #[tokio::test]
-    async fn a_request_without_a_good_reply_is_blanked_too() {
+    async fn a_request_with_a_bad_reply_is_blanked_too() {
         let dir = std::env::temp_dir().join(format!("doppel-noreply-{}", std::process::id()));
         let mut mb = Mailbox::create(dir.clone()).unwrap();
         let secret = || Action::SetValue { target: "@1.1".into(), value: "hunter2".into() };
@@ -296,7 +298,7 @@ mod tests {
         assert!(!inbox().contains("hunter2") && inbox().contains(r#""seq":1"#), "{}", inbox());
         let e = mb.request(secret(), Instant::now() + Duration::from_millis(30)).await.unwrap_err();
         assert!(e.starts_with("no reply"), "{e}");
-        assert!(!inbox().contains("hunter2") && inbox().contains(r#""seq":2"#), "{}", inbox());
+        assert!(inbox().contains(r#""seq":2"#) && inbox().contains(r#""action":"set_value""#), "{}", inbox());
         // No take_notes here: the notes are the whole process's, and another test counts its own.
         let _ = std::fs::remove_dir_all(&dir);
     }
