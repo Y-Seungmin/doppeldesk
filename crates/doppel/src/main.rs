@@ -19,6 +19,7 @@ use rmcp::{ServiceExt, transport::stdio};
 /// Add a line to `crash.log` in `dir`. Nothing depends on it: a line that cannot be written is left out.
 fn crash_line(dir: &std::path::Path, what: &str) {
     use std::io::Write;
+    let _ = std::fs::create_dir_all(dir); // a first run that panics before any session made it
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
         let _ = writeln!(f, "{} doppel {} {}: {what}", doppel_proto::now_ms(), env!("CARGO_PKG_VERSION"), std::env::args().nth(1).unwrap_or_default());
     }
@@ -87,7 +88,7 @@ mod tests {
     #[test]
     fn a_crash_is_added_to_the_log_with_what_ran() {
         let dir = std::env::temp_dir().join(format!("doppel-crash-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // The folder is not there yet: the first panic of a first run is recorded too.
         super::crash_line(&dir, "panicked at src/watch.rs:1:2:\nboom");
         super::crash_line(&dir, "second");
         let text = std::fs::read_to_string(dir.join("crash.log")).unwrap();

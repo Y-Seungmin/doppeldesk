@@ -264,7 +264,7 @@ fn main() {
                         // After each one, not after the batch: a click followed by ten chords is seen after the click.
                         live::input_ran();
                         if let Some(what) = what {
-                            input_log::line(&dir, &format!("{what} part={} -> {}", hidden_input::last_part(), error.as_deref().unwrap_or("done")));
+                            input_log::line(&dir, &format!("{what} part={} -> {}", hidden_input::last_part(), input_log::outcome(error.as_deref())));
                         }
                         error
                     } else {
@@ -280,8 +280,9 @@ fn main() {
                 turn_changed(&mut turns, &mut before, change);
             }
             publish(&dir, session, &turns);
-            if let Some(e) = &error {
-                input_log::line(&dir, &format!("batch of viewer {:x} answered with: {e}", c.viewer));
+            if error.is_some() {
+                // Not the error's words: they quote window titles and keys.
+                input_log::line(&dir, &format!("batch of viewer {:x} answered with an error", c.viewer));
             }
             ran_batch(&mut ctl_done, c.viewer, c.seq);
             let (holder, token) = turns.holder();

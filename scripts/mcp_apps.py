@@ -17,6 +17,73 @@ PAGE = "file:///" + os.path.join(os.path.dirname(os.path.abspath(__file__)), "ap
 WORK = os.path.join(OUT, "apps")
 results = []
 
+import ctypes  # noqa: E402
+ctypes.windll.shcore.SetProcessDpiAwareness(2)
+SCALE = ctypes.windll.user32.GetDpiForSystem() / 96
+
+
+def frame_button(w, nth):
+    """The middle of a standard title bar's nth button from the right (0 close, 1 maximize, 2 minimize) of the
+    window w, as Windows 11 draws them: each 46 wide at 100%, the frame's invisible border (7 at 100%) outside."""
+    return w["x"] + w["w"] - round(7 * SCALE) - round((46 * nth + 23) * SCALE), w["y"] + round(7 * SCALE) + round(8 * SCALE)
+
+
+# A form whose close button is greyed out and which does not come back from minimized; and one a modal dialog blocks.
+STUCK = r"""Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Windows.Forms;
+public class Stuck : Form {
+  [DllImport("user32.dll")] static extern IntPtr GetSystemMenu(IntPtr h, bool revert);
+  [DllImport("user32.dll")] static extern bool EnableMenuItem(IntPtr menu, uint item, uint flags);
+  protected override void OnShown(EventArgs e) { base.OnShown(e); EnableMenuItem(GetSystemMenu(Handle, false), 0xF060, 1); }
+  protected override void WndProc(ref Message m) {
+    if (m.Msg == 0x112 && ((int)m.WParam & 0xFFF0) == 0xF120) return;  // SC_RESTORE: stays minimized
+    base.WndProc(ref m);
+  }
+}
+'@
+$f = New-Object Stuck; $f.Text = 'dd stuck'; $f.Width = 500; $f.Height = 300
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(200, 150)
+[void]$f.ShowDialog()"""
+OWNER = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'dd owner'; $f.Width = 500; $f.Height = 300
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(800, 150)
+$m = New-Object Windows.Forms.Form; $m.Text = 'dd modal'; $m.Width = 260; $m.Height = 160
+$m.StartPosition = 'Manual'; $m.Location = New-Object Drawing.Point(900, 600)
+$f.Add_Shown({ [void]$m.ShowDialog($f) })
+[void]$f.ShowDialog()"""
+
+
+def frames(c):
+    text = lambda r: " ".join(x["text"] for x in r["content"])
+    at = lambda w: (w["x"], w["y"], w["w"], w["h"])
+    for script in (STUCK, OWNER):
+        c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+    if not check("frames: the test windows open", wait(lambda: find_window(c, "dd stuck") and find_window(c, "dd owner") and find_window(c, "dd modal"), 40)):
+        return
+    time.sleep(1)
+    # A close button that is greyed out closes nothing, pressed on the title bar either.
+    w = find_window(c, "dd stuck")
+    x, y = frame_button(w, 0)
+    r, _ = c.call("click", x=x, y=y)
+    time.sleep(1)
+    check("frames: a click on a greyed-out close button closes nothing and says so", r.get("isError") and "not closed" in text(r) and find_window(c, "dd stuck"), text(r)[:120])
+    # A window blocked by its modal dialog is not moved by its title bar, nor closed by its button.
+    o = find_window(c, "dd owner")
+    grip = (o["x"] + o["w"] // 3, o["y"] + round(15 * SCALE))
+    r, _ = c.call("drag", from_x=grip[0], from_y=grip[1], to_x=grip[0] + 80, to_y=grip[1] + 60)
+    time.sleep(1)
+    check("frames: a drag on the title bar of a window its dialog blocks moves nothing and says so",
+          r.get("isError") and "dd modal" in text(r) and at(find_window(c, "dd owner")) == at(o), text(r)[:120])
+    x, y = frame_button(o, 0)
+    r, _ = c.call("click", x=x, y=y)
+    time.sleep(1)
+    check("frames: ... and a click on its close button closes nothing", r.get("isError") and find_window(c, "dd owner") and find_window(c, "dd modal"), text(r)[:120])
+    # A window that stays minimized is not said to be in front.
+    c.call("window", window="dd stuck", action="minimize")
+    r, _ = c.call("window", window="dd stuck", action="front")
+    check("frames: window front of a window that stays minimized is an error, not \"in front\"",
+          r.get("isError") and "in front" not in text(r) and find_window(c, "dd stuck")["minimized"], text(r)[:120])
+
 
 def check(name, ok, detail=""):
     results.append((name, bool(ok), detail))
@@ -163,7 +230,8 @@ def edge(c):
     c.call("click", x=big["x"] + big["w"] // 2, y=big["y"] + 18, double=True)
     check("console: ... and another one puts it back", wait(lambda: find_window(c, "dd in front")["w"] == con["w"], 5), str(find_window(c, "dd in front")))
     con = find_window(c, "dd in front")
-    c.call("click", x=con["x"] + con["w"] - 9 - 146, y=con["y"] + 18)  # the middle of the drawn button at 125%: the third from the right
+    x, y = frame_button(con, 2)
+    c.call("click", x=x, y=y)
     check("console: a click on its minimize button minimizes it", wait(lambda: find_window(c, "dd in front")["minimized"], 5), str(find_window(c, "dd in front")))
     c.call("window", window="dd in front", action="restore")
     c.call("window", window="dd in front", action="close")
@@ -208,7 +276,7 @@ def vscode(c):
 
 def main():
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
-    for name, fn in (("edge", edge), ("vscode", vscode)):
+    for name, fn in (("edge", edge), ("frames", frames), ("vscode", vscode)):
         c = Client()
         r, _ = c.call("session_start", backend="hidden")
         try:

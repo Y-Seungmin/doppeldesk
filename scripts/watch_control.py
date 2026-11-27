@@ -298,10 +298,15 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
             watch.wait(5); gone = True
         except subprocess.TimeoutExpired:
             gone = False
+        # Judged by this closing alone, not by a note of an earlier hand-back: the agent is let in at once (the
+        # silence of a viewer that only went away is noticed after 5 s), well before that.
+        r = c.call("list_windows")[0]
+        free, took = not r.get("isError"), time.time() - t0
         r = c.call("hand_off")[0]
         note = " ".join(x["text"] for x in r["content"])
         check("%s while in control: the window ends and the desktop is handed back" % how,
-              held and gone and "handed it back" in note and "went away" not in note, "held %s, gone %s in %.1f s: %s" % (held, gone, time.time() - t0, note[:140]))
+              held and gone and free and took < 3 and "handed it back" in note and "went away" not in note,
+              "held %s, gone %s, agent let in %s after %.1f s: %s" % (held, gone, free, took, note[:140]))
 
     closed_in_control("the window's close button", lambda: u.PostMessageW(h, 0x10, 0, 0))  # WM_CLOSE
     watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)

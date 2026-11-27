@@ -249,21 +249,22 @@ pub fn last_part() -> String {
 /// of its buttons, a border, its client area). The client area (1) for a child control, which has no frame, and
 /// for a window that does not answer.
 fn frame_part(target: HWND, x: i32, y: i32) -> isize {
-    let part = frame_part_now(target, x, y);
-    // The first one of an input counts: where the press began.
+    let Some(part) = frame_part_asked(target, x, y) else { return 1 };
+    // The first one of an input counts: where the press began. Only what a window was asked is recorded.
     let _ = PART.compare_exchange(isize::MIN, part, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
     part
 }
 
-fn frame_part_now(target: HWND, x: i32, y: i32) -> isize {
+/// None: no window was asked (a child control) or it did not answer.
+fn frame_part_asked(target: HWND, x: i32, y: i32) -> Option<isize> {
     const WM_NCHITTEST: u32 = 0x84;
     if unsafe { GetAncestor(target, GA_ROOT) } != target {
-        return 1;
+        return None;
     }
     let mut out = 0usize;
     let r = unsafe { SendMessageTimeoutW(target, WM_NCHITTEST, WPARAM(0), LPARAM(make_lparam(x, y)), SMTO_ABORTIFHUNG, 500, Some(&mut out)) };
     if r.0 == 0 {
-        return 1;
+        return None;
     }
     let (mut p, mut client) = (POINT { x, y }, RECT::default());
     let in_client = unsafe {
@@ -274,7 +275,7 @@ fn frame_part_now(target: HWND, x: i32, y: i32) -> isize {
             && p.x < client.right
             && p.y < client.bottom
     };
-    crate::window_ctl::frame_part(target, out as isize, x, y, in_client)
+    Some(crate::window_ctl::frame_part(target, out as isize, x, y, in_client))
 }
 
 /// The control under screen point (x, y) on this desktop.
@@ -338,6 +339,11 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
 /// A drag that begins on a window's title bar or border moves or sizes the window (`window_ctl::frame_drag`).
 pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
     let (target, p0) = at_point(from.0, from.1).ok_or_else(|| format!("no window at {},{}", from.0, from.1))?;
+    // As for a click: a window that a modal dialog blocks takes no input, and its frame must not be dragged or
+    // pressed either (the guest does that itself, so nothing else would stop it).
+    if let Some(why) = crate::windows_list::click_blocked(target) {
+        return Err(why.replacen("nothing was clicked", "nothing was dragged", 1));
+    }
     *LAST_CLICK.lock().unwrap() = target.0 as usize;
     // Begun on the window's title bar or border: the window is moved or sized. Begun and ended on one of its
     // buttons: a click on that button (a person's press rarely ends on the pixel it began on, and a viewer

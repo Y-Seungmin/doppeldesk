@@ -180,6 +180,13 @@ pub fn is_frame_button(part: isize) -> bool {
 pub fn frame_click(h: HWND, part: isize, double: bool) -> Option<Result<(), String>> {
     let (zoomed, style) = unsafe { (IsZoomed(h).as_bool(), GetWindowLongW(h, GWL_STYLE) as u32) };
     let command = frame_command(part, zoomed, style & WS_MINIMIZEBOX.0 != 0, style & WS_MAXIMIZEBOX.0 != 0, double)?;
+    // The close button drawn greyed out (or of a window a modal dialog blocks) closes nothing for a person;
+    // SC_CLOSE posted all the same would close it. The same refusal as `window close`.
+    if command == Some(SC_CLOSE)
+        && let Some(why) = close_refused(h, &crate::windows_list::title_of(h))
+    {
+        return Some(Err(why));
+    }
     Some(command.map_or(Ok(()), |sc| syscommand(h, sc)))
 }
 
@@ -336,7 +343,10 @@ pub fn act(window: &str, hwnd: Option<u64>, op: WindowOp, want: Option<[i32; 4]>
             WindowOp::Front => {
                 if IsIconic(h).as_bool() {
                     syscommand(h, SC_RESTORE)?;
-                    wait(|| !IsIconic(h).as_bool());
+                    // Still minimized: it is in front of nothing, whatever the Z order says.
+                    if !wait(|| !IsIconic(h).as_bool()) {
+                        return Err(unchanged(h, "restore"));
+                    }
                 }
                 raise(h);
                 // In front of every window of its own kind.
