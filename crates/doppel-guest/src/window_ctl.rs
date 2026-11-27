@@ -130,12 +130,14 @@ fn close_refused(h: HWND, name: &str) -> Option<String> {
     }
 }
 
-pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
-    // An empty title matches every window: never close or move whichever happens to be in front.
-    if window.trim().is_empty() {
-        return Err("name the window: part of its title (see list_windows)".into());
-    }
-    let h = crate::windows_list::find(window)?;
+pub fn act(window: &str, hwnd: Option<u64>, op: WindowOp, want: Option<[i32; 4]>) -> Result<String, String> {
+    let h = match hwnd {
+        // Named by handle: that very window, if this desktop still has it under that title.
+        Some(n) => crate::windows_list::by_handle(n, window)?,
+        // An empty title matches every window: never close or move whichever happens to be in front.
+        None if window.trim().is_empty() => return Err("name the window: part of its title (see list_windows)".into()),
+        None => crate::windows_list::find(window)?,
+    };
     let name = title(h);
     let shown = |h: HWND| format!("\"{name}\" is now {} at [{}]", state(h), rect(h).map(|v| v.to_string()).join(","));
     let unchanged = |h: HWND, what: &str| {
@@ -147,6 +149,17 @@ pub fn act(window: &str, op: WindowOp, want: Option<[i32; 4]>) -> Result<String,
     };
     let out = unsafe {
         match op {
+            // Named by handle, it is the button of a minimized window that was pressed (in a viewer): a window
+            // that is not minimized any more is left as it is, and one that is comes back as it was before
+            // (maximized, if it was), as from a taskbar.
+            WindowOp::Restore if hwnd.is_some() => {
+                if !IsIconic(h).as_bool() {
+                    return Err(format!("{}\"{name}\" is not minimized", crate::windows_list::NOTHING_DONE));
+                }
+                syscommand(h, SC_RESTORE)?;
+                let back = || !IsIconic(h).as_bool() || !IsWindow(Some(h)).as_bool();
+                if wait(back) { Ok(shown(h)) } else { Err(unchanged(h, "restore")) }
+            }
             WindowOp::Restore => {
                 if state(h) == "normal" {
                     return Ok(format!("\"{name}\" was already normal at [{}]", rect(h).map(|v| v.to_string()).join(",")));

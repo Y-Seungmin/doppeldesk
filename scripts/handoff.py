@@ -6,7 +6,7 @@ import json, os, re, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import Client  # noqa: E402
-from mcp_tools import FORM, form, wait  # noqa: E402
+from mcp_tools import FORM, form, wait, windows  # noqa: E402
 
 results = []
 
@@ -241,6 +241,43 @@ try:
     time.sleep(0.5)
     err, t = call(c, "list_windows")
     check("a hold meant for another session is not taken", not err, t[:60])
+
+    # --- the person at a viewer: a click where no window is, and the button of a minimized window
+    w = next(x for x in windows(c) if x["process"].lower().startswith("powershell"))
+    restore = lambda **over: dict({"action": "window", "window": w["title"], "hwnd": w["hwnd"], "op": "restore"}, **over)
+    held = lambda ack: not ack.get("error") and ack.get("holder") == v.viewer
+    box = {"action": "click", "x": w["x"] + w["w"] // 2, "y": w["y"] + w["h"] // 2}
+    nowhere = {"action": "click", "x": w["x"] + w["w"] + 300, "y": w["y"] + w["h"] + 200}
+    v.send(hold=True)
+    v.send([box], hold=True)
+    ack = v.send([nowhere, {"action": "type_text", "text": "LEAK1"}], hold=True)
+    check("a click where no window is keeps the control", held(ack), str(ack))
+    ack = v.send([restore(), {"action": "type_text", "text": "LEAK2"}], hold=True)
+    check("the button of a window that is not minimized does nothing and keeps the control", held(ack), str(ack))
+    ack = v.send([restore(op="minimize")], hold=True)
+    check("a viewer cannot minimize a window", "bringing a window back" in str(ack.get("error")), str(ack))
+    ack = v.send([dict(restore(), hwnd=None)], hold=True)
+    check("... nor name one by title alone", "bringing a window back" in str(ack.get("error")), str(ack))
+    v.send([{"action": "type_text", "text": "KEPT"}], hold=True)
+    v.send(release=True)
+    err, t = call(c, "window", window=w["title"], action="minimize")
+    check("(the agent minimizes the window)", not err and form(c, w["title"])[0]["minimized"], t[:80])
+    v.send(hold=True)
+    ack = v.send([restore(hwnd=w["hwnd"] + 2)], hold=True)
+    check("a handle that is no window of the desktop restores nothing", held(ack), str(ack))
+    ack = v.send([restore(window="another title")], hold=True)
+    check("... nor a handle whose window has another title", held(ack), str(ack))
+    v.send(release=True)
+    check("... and the window is still minimized", form(c, w["title"])[0]["minimized"])
+    v.send(hold=True)
+    ack = v.send([restore()], hold=True)
+    v.send(release=True)
+    now = form(c, w["title"])
+    check("the button of a minimized window brings it back", held(ack) and now and not now[0]["minimized"], "%s %s" % (ack, now))
+    # ui_tree gives the start of the text box's value: all that was typed here.
+    _, tree = call(c, "ui_tree", window=w["title"])
+    typed = re.search(r'Edit "[^"]*".* value="([^"]*)"', tree)
+    check("what came after a miss in the same batch was not typed (what was sent later was)", typed and typed.group(1) == "KEPT", tree[:200])
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("handoff", "ok" if results and all(results) else "FAILED")

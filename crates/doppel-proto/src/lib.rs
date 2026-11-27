@@ -243,10 +243,19 @@ pub struct Live {
     /// Different for every guest run (`fresh_id`): tells a restarted session in the same folder from the old one.
     #[serde(default)]
     pub session: u64,
-    /// Titles of the minimized windows (at most MINIMIZED_MAX, each cut to MINIMIZED_TITLE characters): the
-    /// agent desktop has no taskbar, so a viewer offers them to the person in control, to bring back.
+    /// The minimized windows (at most MINIMIZED_MAX): the agent desktop has no taskbar, so a viewer offers them
+    /// to the person in control, to bring back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub minimized: Vec<String>,
+    pub minimized: Vec<Minimized>,
+}
+
+/// A minimized window as the viewers are told of it: its handle on the agent desktop and its title, cut to
+/// MINIMIZED_TITLE characters. A viewer sends both back to have it restored (`Action::Window`); the guest
+/// takes neither on trust.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Minimized {
+    pub hwnd: u64,
+    pub title: String,
 }
 
 pub const MINIMIZED_MAX: usize = 8;
@@ -435,6 +444,11 @@ pub enum Action {
     /// (x, y, w, h) only for `move`. The guest reads the window back and fails when it did not change.
     Window {
         window: String,
+        /// The very window meant, by its handle, with `window` its title as it was told (`Minimized`): not
+        /// looked for by title then. The guest acts only on a window of its own desktop that has both, and
+        /// restores it only while it is minimized.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
         op: WindowOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rect: Option<[i32; 4]>,

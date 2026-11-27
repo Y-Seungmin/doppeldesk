@@ -141,6 +141,14 @@ struct Viewer {
     meta: Live,
 }
 
+/// Whether the minimized windows are told by themselves, in the meta of the frame on show: only when the picture
+/// did not change (the window was covered, or off the screen) and a frame was announced at all. Ahead of a
+/// picture that changes, a button would stand on a frame that still shows its window, or be missing on one
+/// that no longer does: then the list goes with the new frame.
+fn told_alone(moved: bool, differs: bool, frame: u64) -> bool {
+    !moved && differs && frame > 0
+}
+
 impl Viewer {
     /// One look for this kind of viewer. True when a picture of the screen was taken (or tried).
     fn tick(&mut self, dir: &Path, hidden: bool) -> bool {
@@ -159,14 +167,8 @@ impl Viewer {
         }
         self.last_capture = Some(now);
         // Looked at as often as the screen: a window that was minimized or brought back is told with the frame
-        // that shows it, or by itself when the picture did not change.
+        // that shows it (below).
         let minimized = if v.jpeg { crate::windows_list::minimized() } else { Vec::new() };
-        if minimized != self.meta.minimized && self.frame > 0 {
-            let before = std::mem::replace(&mut self.meta.minimized, minimized.clone());
-            if !self.write_meta(dir) {
-                self.meta.minimized = before; // try again next time
-            }
-        }
         let Ok((sw, sh, px)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let (w, h) = sixel::fit(sw, sh, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
@@ -179,7 +181,14 @@ impl Viewer {
             s.hash(&mut hasher);
         }
         let hash = hasher.finish();
-        if hash == self.last_hash {
+        let moved = hash != self.last_hash;
+        if told_alone(moved, minimized != self.meta.minimized, self.frame) {
+            let before = std::mem::replace(&mut self.meta.minimized, minimized.clone());
+            if !self.write_meta(dir) {
+                self.meta.minimized = before; // try again next time
+            }
+        }
+        if !moved {
             return true; // nothing moved: the viewer keeps showing the last frame
         }
         let name = live_file(self.frame + 1, v.jpeg);
@@ -304,5 +313,20 @@ mod tests {
         let (mut ran, timed_out) = INPUT.1.wait_timeout_while(ran, Duration::from_secs(5), |ran| !*ran).unwrap();
         assert!(*ran && !timed_out.timed_out() && t0.elapsed() < Duration::from_secs(2));
         *ran = false;
+    }
+}
+
+#[cfg(test)]
+mod told_tests {
+    use super::told_alone;
+
+    #[test]
+    fn minimized_windows_are_told_by_themselves_only_when_the_picture_stays() {
+        assert!(told_alone(false, true, 5));
+        // With a picture that changes they go in that frame's meta, never ahead of it.
+        assert!(!told_alone(true, true, 5));
+        assert!(!told_alone(false, false, 5) && !told_alone(true, false, 5));
+        // No frame announced yet: no meta to put them in.
+        assert!(!told_alone(false, true, 0));
     }
 }

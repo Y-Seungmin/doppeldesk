@@ -160,7 +160,7 @@ impl Doppel {
             (WindowOp::Move, ..) => return Err("move needs x, y, w and h".into()),
             _ => None,
         };
-        let (r, _) = self.ask(Action::Window { window: a.window, op, rect }, Duration::from_secs(10)).await?;
+        let (r, _) = self.ask(Action::Window { window: a.window, hwnd: None, op, rect }, Duration::from_secs(10)).await?;
         Ok(format!("{}{}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("done"), changes(&r)))
     }
 

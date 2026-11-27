@@ -72,15 +72,46 @@ pub fn visible(titled: bool) -> Vec<HWND> {
     all
 }
 
-/// The foreground window if it is on this desktop, else the front-most titled, not minimized window. On the
-/// hidden desktop GetForegroundWindow can name a window of the user's own desktop, which must not be used.
-/// Titles of the minimized windows, front to back, for the viewers (`Live::minimized`).
-pub fn minimized() -> Vec<String> {
-    let iconic = |h: &HWND| unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(*h).as_bool() };
-    let titles = visible(true).into_iter().filter(iconic).map(title_of);
-    titles.map(|t| t.chars().take(doppel_proto::MINIMIZED_TITLE).collect()).take(doppel_proto::MINIMIZED_MAX).collect()
+/// A title as the viewers are told it (`Minimized::title`).
+fn told(title: &str) -> String {
+    title.chars().take(doppel_proto::MINIMIZED_TITLE).collect()
 }
 
+/// The minimized windows, front to back, for the viewers (`Live::minimized`).
+pub fn minimized() -> Vec<doppel_proto::Minimized> {
+    let iconic = |h: &HWND| unsafe { IsIconic(*h).as_bool() };
+    let some = visible(true).into_iter().filter(iconic).take(doppel_proto::MINIMIZED_MAX);
+    some.map(|h| doppel_proto::Minimized { hwnd: h.0 as usize as u64, title: told(&title_of(h)) }).collect()
+}
+
+/// How the failure of an action starts that found what it was meant for no longer there (a window named by
+/// handle that is gone, has another title, or is not minimized any more). Nothing was done; from a viewer it
+/// does not end the person's control (`viewer_ran`).
+pub const NOTHING_DONE: &str = "nothing done: ";
+
+/// The window named by handle and title (`Minimized`), if it is one of this desktop's shown, titled windows now
+/// and still has that title. The number came in a file: Windows uses a handle again for another window once
+/// this one is gone, and nothing says it is a window of this desktop at all. So it is looked for among the
+/// windows listed here and never used as it came.
+pub fn by_handle(hwnd: u64, title: &str) -> Result<HWND, String> {
+    let all = visible(true);
+    let listed: Vec<(u64, String)> = all.iter().map(|&h| (h.0 as usize as u64, told(&title_of(h)))).collect();
+    known(&listed, hwnd, title).map(|i| all[i])
+}
+
+/// `by_handle` over the windows listed (handle, title as told): which of them it is.
+fn known(listed: &[(u64, String)], hwnd: u64, title: &str) -> Result<usize, String> {
+    match listed.iter().position(|w| w.0 == hwnd) {
+        None => Err(format!("{NOTHING_DONE}that window is gone (see list_windows)")),
+        Some(i) if listed[i].1 != told(title) => {
+            Err(format!("{NOTHING_DONE}the window with that handle is \"{}\" now, not \"{}\"", listed[i].1, told(title)))
+        }
+        Some(i) => Ok(i),
+    }
+}
+
+/// The foreground window if it is on this desktop, else the front-most titled, not minimized window. On the
+/// hidden desktop GetForegroundWindow can name a window of the user's own desktop, which must not be used.
 pub fn foreground() -> Option<HWND> {
     let wins = visible(true);
     let fg = unsafe { GetForegroundWindow() };
@@ -230,4 +261,26 @@ pub fn list() -> Result<Vec<Value>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod by_handle_tests {
+    use super::{NOTHING_DONE, known};
+
+    #[test]
+    fn a_handle_names_a_window_only_while_this_desktop_lists_it_under_that_title() {
+        let long = "A".repeat(60);
+        let listed = vec![(10, "Notes".to_string()), (20, long.clone()), (30, "Other".to_string())];
+        assert_eq!(known(&listed, 20, &long), Ok(1));
+        // The title as it was told was cut: a longer one that starts the same is the same window, by its handle.
+        assert_eq!(known(&listed, 20, &format!("{long}B")), Ok(1));
+        // Not listed here: gone, or a window of another desktop, or no window at all.
+        for gone in [0, 11, 0xFFFF_FFFF_FFFF] {
+            assert!(known(&listed, gone, "Notes").unwrap_err().starts_with(NOTHING_DONE));
+        }
+        // The handle is another window's by now.
+        let e = known(&listed, 30, "Notes").unwrap_err();
+        assert!(e.starts_with(NOTHING_DONE) && e.contains("\"Other\" now"), "{e}");
+        assert!(known(&[], 10, "Notes").is_err());
+    }
 }

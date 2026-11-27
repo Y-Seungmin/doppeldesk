@@ -231,7 +231,6 @@ fn main() {
             // writes its next batch only after the answer to this one).
             unwiped = (!wipe(&ctl, &raw)).then_some(raw);
             let now = doppel_proto::now_ms();
-            let total = c.actions.len();
             // Nothing of a batch is applied when it is for another session, when its viewer has given up on it (a
             // hold applied then would stop the agent for a person who was told it did not work), or when the turn
             // does not let it (`Turns::admit`: input only from the viewer in control, with its token).
@@ -252,22 +251,20 @@ fn main() {
                 }
             };
             let refused = error.is_some();
-            // Stop at the first failure: later keys or clicks would land somewhere the person did not expect.
-            for (i, a) in c.actions.into_iter().enumerate().filter(|_| !refused) {
-                let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
-                    Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
-                } else if viewer_may(&a) {
-                    let error = viewer_error(handle(&dir, 0, a, hidden, 0).error);
-                    // After each one, not after the batch: a click followed by ten chords is seen after the click.
-                    live::input_ran();
-                    error
-                } else {
-                    Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
-                };
-                if let Some(e) = failed {
-                    error = Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1));
-                    break;
-                }
+            if !refused {
+                let expires_ms = c.expires_ms;
+                error = run_inputs(c.actions, |a| {
+                    if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
+                        Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
+                    } else if viewer_may(&a) {
+                        let error = handle(&dir, 0, a, hidden, 0).error;
+                        // After each one, not after the batch: a click followed by ten chords is seen after the click.
+                        live::input_ran();
+                        error
+                    } else {
+                        Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
+                    }
+                });
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
             // With the token of its control it ends that control; with none it is "done" from a viewer not in control.
@@ -286,20 +283,54 @@ fn main() {
     }
 }
 
-/// What a viewer may send for the person in control: input, and bringing back a minimized window (the agent
-/// desktop has no taskbar to do it from).
+/// What a viewer may send for the person in control: input, and bringing back a minimized window it names by
+/// handle (the agent desktop has no taskbar to do it from). No other window action, and none by title alone.
 fn viewer_may(a: &Action) -> bool {
     matches!(
         a,
-        Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. } | Action::Window { op: doppel_proto::WindowOp::Restore, .. }
+        Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::TypeText { .. }
+            | Action::Key { .. }
+            | Action::Scroll { .. }
+            | Action::Window { op: doppel_proto::WindowOp::Restore, hwnd: Some(_), .. }
     )
 }
 
-/// The failure of a viewer's input that ends the person's control. Not a click, drag or wheel where no window
-/// is: a person clicks the empty desktop all the time (found in the first test together, 2026-11-27: a click
-/// beside the windows threw them out of control).
-fn viewer_error(e: Option<String>) -> Option<String> {
-    e.filter(|e| !e.starts_with("no window at "))
+/// What became of one input of a viewer's batch.
+#[derive(Debug, PartialEq)]
+enum Ran {
+    Done,
+    /// It found nothing to act on, and nothing was done: a click, drag or wheel where no window is (a person
+    /// clicks the empty desktop all the time; found in the first test together, 2026-11-27: it threw them out
+    /// of control), or the button of a window that is gone or not minimized any more.
+    Missed,
+    Failed(String),
+}
+
+fn viewer_ran(error: Option<String>) -> Ran {
+    match error {
+        None => Ran::Done,
+        Some(e) if e.starts_with("no window at ") || e.starts_with(windows_list::NOTHING_DONE) => Ran::Missed,
+        Some(e) => Ran::Failed(e),
+    }
+}
+
+/// Run a viewer's inputs in order (`run` gives each one's failure, if it failed) and stop at the first that did
+/// not do what was meant: keys or clicks after it would land somewhere the person did not expect. A failure is
+/// the batch's error, which ends the person's control at the viewer. A miss is no error (the control stays),
+/// but what came after it in the batch is not run either: typed after a click on a window that was gone, it
+/// would go to another window.
+fn run_inputs(actions: Vec<Action>, mut run: impl FnMut(Action) -> Option<String>) -> Option<String> {
+    let total = actions.len();
+    for (i, a) in actions.into_iter().enumerate() {
+        match viewer_ran(run(a)) {
+            Ran::Done => {}
+            Ran::Missed => return None,
+            Ran::Failed(e) => return Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1)),
+        }
+    }
+    None
 }
 
 /// Whether a viewer's batch is one the guest has not run yet.
@@ -489,7 +520,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                 res.data.insert("blind_menu".into(), true.into());
             }
         }),
-        Action::Window { window, op, rect } => window_ctl::act(&window, op, rect).map(|how| {
+        Action::Window { window, hwnd, op, rect } => window_ctl::act(&window, hwnd, op, rect).map(|how| {
             res.data.insert("how".into(), how.into());
         }),
     };
@@ -528,21 +559,49 @@ fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod viewer_tests {
-    use super::{Action, viewer_error, viewer_may};
+    use super::{Action, Ran, run_inputs, viewer_may, viewer_ran};
     use doppel_proto::WindowOp;
 
     #[test]
-    fn a_viewer_sends_input_and_brings_windows_back_and_nothing_else() {
-        let window = |op| Action::Window { window: "x".into(), op, rect: None };
-        assert!(viewer_may(&Action::Key { keys: "a".into() }) && viewer_may(&window(WindowOp::Restore)));
-        assert!(!viewer_may(&window(WindowOp::Close)) && !viewer_may(&window(WindowOp::Minimize)) && !viewer_may(&Action::ListWindows));
+    fn a_viewer_sends_input_and_brings_windows_back_by_handle_and_nothing_else() {
+        let window = |op, hwnd| Action::Window { window: "x".into(), hwnd, op, rect: None };
+        assert!(viewer_may(&Action::Key { keys: "a".into() }) && viewer_may(&window(WindowOp::Restore, Some(7))));
+        // Not by title alone: a title is looked for, and may find another window.
+        assert!(!viewer_may(&window(WindowOp::Restore, None)));
+        for op in [WindowOp::Close, WindowOp::Minimize, WindowOp::Maximize, WindowOp::Front, WindowOp::Move] {
+            assert!(!viewer_may(&window(op, Some(7))) && !viewer_may(&window(op, None)), "{op:?}");
+        }
+        assert!(!viewer_may(&Action::ListWindows));
     }
 
     #[test]
-    fn a_click_on_the_empty_desktop_does_not_end_control() {
-        assert_eq!(viewer_error(Some("no window at 1700,1000".into())), None);
-        assert_eq!(viewer_error(None), None);
-        assert_eq!(viewer_error(Some("the window did not answer".into())), Some("the window did not answer".into()));
+    fn a_click_on_the_empty_desktop_and_a_stale_button_are_misses_not_failures() {
+        assert_eq!(viewer_ran(None), Ran::Done);
+        assert_eq!(viewer_ran(Some("no window at 1700,1000".into())), Ran::Missed);
+        assert_eq!(viewer_ran(Some(format!("{}that window is gone (see list_windows)", crate::windows_list::NOTHING_DONE))), Ran::Missed);
+        assert_eq!(viewer_ran(Some("the window did not answer".into())), Ran::Failed("the window did not answer".into()));
+    }
+
+    #[test]
+    fn what_comes_after_a_miss_in_a_batch_is_not_run_and_the_batch_has_no_error() {
+        // Four keys; the second one ends as `second` says. What the batch answers, and which keys ran.
+        fn play(second: Option<&str>) -> (Option<String>, Vec<String>) {
+            let key = |k: &str| Action::Key { keys: k.into() };
+            let mut ran = Vec::new();
+            let error = run_inputs(vec![key("a"), key("second"), key("b"), key("c")], |a| {
+                let Action::Key { keys } = a else { unreachable!() };
+                ran.push(keys.clone());
+                second.filter(|_| keys == "second").map(str::to_string)
+            });
+            (error, ran)
+        }
+        assert_eq!(play(None), (None, ["a", "second", "b", "c"].map(String::from).to_vec()));
+        // A miss: the rest is skipped, and the viewer is told of no error (it keeps control).
+        assert_eq!(play(Some("no window at 5,5")), (None, ["a", "second"].map(String::from).to_vec()));
+        // A failure: the rest is skipped, and the error names the input.
+        let (error, ran) = play(Some("the window did not answer"));
+        assert_eq!(error.as_deref(), Some("input 2 of 4 failed, the rest skipped: the window did not answer"));
+        assert_eq!(ran, ["a", "second"]);
     }
 }
 

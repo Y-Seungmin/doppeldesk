@@ -118,6 +118,8 @@ struct State {
     agent: (String, (u8, u8, u8)),
     agent_dir: Option<PathBuf>,
     ctl: Ctl,
+    /// The minimized windows' buttons as the last paint drew them.
+    chips: std::cell::RefCell<Chips>,
     wic: IWICImagingFactory,
 }
 
@@ -229,11 +231,38 @@ fn watch_files(hwnd: isize) {
     }
 }
 
-/// The minimized windows of the session on screen, as the viewer shows them (what the agent desktop says is
-/// not trusted to be few or short).
-fn minimized(s: &State) -> Vec<String> {
-    let titles = s.shown.iter().flat_map(|(_, _, l)| l.minimized.iter());
-    titles.take(doppel_proto::MINIMIZED_MAX).map(|t| t.chars().take(doppel_proto::MINIMIZED_TITLE).collect()).collect()
+/// A minimized window's button as it was drawn.
+#[derive(Clone, Debug, PartialEq)]
+struct Chip {
+    at: RECT,
+    hwnd: u64,
+    title: String,
+}
+
+/// The buttons on screen: what the last paint drew, for which session, and whether a press on one acts (drawn
+/// bright: this window's control was confirmed by the guest). A press is judged by these and nothing else: the
+/// list may have changed since, and the person pressed what they saw.
+#[derive(Default)]
+struct Chips {
+    session: u64,
+    live: bool,
+    list: Vec<Chip>,
+}
+
+/// The buttons for the minimized windows `told`, in `chip_rects` (what the agent desktop says is not trusted
+/// to be few or short).
+fn chips(area: RECT, told: &[doppel_proto::Minimized]) -> Vec<Chip> {
+    let rects = chip_rects(area, told.len().min(doppel_proto::MINIMIZED_MAX));
+    let cut = |t: &str| -> String { t.chars().take(doppel_proto::MINIMIZED_TITLE).collect() };
+    rects.into_iter().zip(told).map(|(at, m)| Chip { at, hwnd: m.hwnd, title: cut(&m.title) }).collect()
+}
+
+/// What a press at (x, y) is to the buttons drawn. None: on none of them. Some(None): on one that does nothing
+/// now (drawn dim, drawn for another session than the one on screen, or this window is not in control any
+/// more). Some(Some(button)): bring that window back.
+fn chip_pressed(drawn: &Chips, session: u64, in_control: bool, x: i32, y: i32) -> Option<Option<&Chip>> {
+    let chip = drawn.list.iter().find(|c| x >= c.at.left && x < c.at.right && y >= c.at.top && y < c.at.bottom)?;
+    Some((drawn.live && in_control && drawn.session == session).then_some(chip))
 }
 
 /// The buttons for `n` minimized windows: a row at the bottom left of the picture's area, as many as fit.
@@ -300,6 +329,7 @@ pub fn run() -> Result<(), String> {
                 agent: agent_style(""),
                 agent_dir: None,
                 ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
+                chips: Default::default(),
                 wic,
             })
         });
@@ -669,11 +699,15 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Button::Middle,
                 _ => Button::Left,
             };
-            // A minimized window's button: bring it back (there is no taskbar on the agent desktop).
-            let titles = minimized(s);
-            if let Some(i) = chip_rects(client(hwnd), titles.len()).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-                if button == Button::Left {
-                    ctl(s, Action::Window { window: titles[i].clone(), op: doppel_proto::WindowOp::Restore, rect: None });
+            // A minimized window's button: bring it back (there is no taskbar on the agent desktop). The button
+            // as it was drawn, while the guest has confirmed this window's control (the same as its input).
+            let session = s.shown.as_ref().map_or(0, |(_, _, l)| l.session);
+            let pressed = chip_pressed(&s.chips.borrow(), session, s.ctl.on && s.ctl.say.acked, x, y).map(|c| c.cloned());
+            if let Some(chip) = pressed {
+                // Only a first press: the second of a double click would be on the button that moved there
+                // when the first brought its window back.
+                if let (Some(c), WM_LBUTTONDOWN) = (chip, msg) {
+                    ctl(s, Action::Window { window: c.title, hwnd: Some(c.hwnd), op: doppel_proto::WindowOp::Restore, rect: None });
                 }
                 (s.ctl.press, s.ctl.clicked) = (None, None);
                 return true;
@@ -943,11 +977,16 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         let bb = CreateSolidBrush(if asking.is_some() { rgb(darker(s.agent.1)) } else { BAR_BG });
         FillRect(dc, &bar, bb);
         let _ = DeleteObject(bb.into());
-        // Minimized windows, over the picture's bottom edge: bright while this window has control (a click brings
-        // one back), dim otherwise.
-        let titles = minimized(s);
-        for (r, title) in chip_rects(area, titles.len()).iter().zip(&titles) {
-            let brush = CreateSolidBrush(COLORREF(if s.ctl.on { 0x0050_4640 } else { 0x0038_322e }));
+        // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
+        // control (a click brings one back), dim otherwise, also while control is only asked for. What is drawn
+        // is kept: a press is judged by it (`chip_pressed`).
+        let drawn = Chips {
+            session: s.shown.as_ref().map_or(0, |(_, _, l)| l.session),
+            live: s.ctl.on && s.ctl.say.acked,
+            list: s.shown.as_ref().map(|(_, _, l)| chips(area, &l.minimized)).unwrap_or_default(),
+        };
+        for Chip { at: r, title, .. } in &drawn.list {
+            let brush = CreateSolidBrush(COLORREF(if drawn.live { 0x0050_4640 } else { 0x0038_322e }));
             let ob = SelectObject(dc, HGDIOBJ(brush.0));
             let op = SelectObject(dc, GetStockObject(NULL_PEN));
             let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
@@ -955,8 +994,9 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             SelectObject(dc, ob);
             let _ = DeleteObject(brush.into());
             let mut label = RECT { left: r.left + 10, right: r.right - 8, ..*r };
-            text(dc, &mut label, &format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE)), COLORREF(if s.ctl.on { 0x00ff_ffff } else { 0x00a0_a0a0 }), false);
+            text(dc, &mut label, &format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE)), COLORREF(if drawn.live { 0x00ff_ffff } else { 0x00a0_a0a0 }), false);
         }
+        *s.chips.borrow_mut() = drawn;
         bar.left += 14;
         bar.right -= 14;
         if s.shown.is_some() {
@@ -1266,6 +1306,32 @@ mod tests {
         for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
             assert_eq!(frame_len(w, h), None, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn a_press_is_judged_by_the_buttons_that_were_drawn() {
+        let area = RECT { left: 0, top: 0, right: 640, bottom: 400 + BAR };
+        let told = |ws: &[(u64, &str)]| ws.iter().map(|&(hwnd, t)| doppel_proto::Minimized { hwnd, title: t.into() }).collect::<Vec<_>>();
+        let list = chips(area, &told(&[(11, "A"), (22, "B"), (33, "C"), (44, "D")]));
+        // Each button carries its own window's handle, in order, as many as fit.
+        assert_eq!(list.iter().map(|c| (c.hwnd, c.title.as_str())).collect::<Vec<_>>(), [(11, "A"), (22, "B"), (33, "C")]);
+        assert_eq!(list.iter().map(|c| c.at).collect::<Vec<_>>(), chip_rects(area, 3));
+        let long = "x".repeat(500);
+        assert!(chips(area, &told(&[(1, long.as_str())]))[0].title.chars().count() == doppel_proto::MINIMIZED_TITLE);
+        let (x, y) = (list[0].at.left + 5, list[0].at.top + 5);
+        let drawn = Chips { session: 7, live: true, list: list.clone() };
+        // The first button drawn is A's, whatever the list has become since (B alone would stand there now).
+        assert_eq!(chip_pressed(&drawn, 7, true, x, y), Some(Some(&list[0])));
+        assert_eq!(chip_pressed(&drawn, 7, true, list[1].at.left, list[1].at.top).and_then(|c| c.map(|c| c.hwnd)), Some(22));
+        // Beside the buttons: not theirs.
+        assert_eq!(chip_pressed(&drawn, 7, true, list[2].at.right, y), None);
+        assert_eq!(chip_pressed(&drawn, 7, true, x, list[0].at.top - 1), None);
+        // On a button that does nothing: the control is not this window's (any more), the session on screen is
+        // another one, or the button was drawn dim (control asked for, not confirmed yet).
+        assert_eq!(chip_pressed(&drawn, 7, false, x, y), Some(None));
+        assert_eq!(chip_pressed(&drawn, 8, true, x, y), Some(None));
+        assert_eq!(chip_pressed(&Chips { live: false, ..drawn }, 7, true, x, y), Some(None));
+        assert_eq!(chip_pressed(&Chips::default(), 0, true, x, y), None);
     }
 
     #[test]
