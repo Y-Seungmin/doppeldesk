@@ -92,6 +92,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 continue;
             }
             let rect = [r.left, r.top, r.right, r.bottom];
+            forget_moved(blank, hwnd.0 as usize, rect);
             let seen = blank.iter().find(|b| b.0 == hwnd.0 as usize);
             if for_viewers && still_blank(seen.map(|b| (b.1, b.2.elapsed())), rect) {
                 continue;
@@ -128,20 +129,17 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 // A DPI-unaware window prints at its unscaled size; that picture is stretched to the frame.
                 let window_dpi = GetDpiForWindow(*hwnd);
                 let k = if window_dpi > 0 && window_dpi != system_dpi { window_dpi as f64 / system_dpi as f64 } else { 1.0 };
-                let s = |v: i32| (v as f64 * k).round() as i32; // physical -> the window's own pixels
                 let (fw, fh) = (f.right - f.left, f.bottom - f.top);
-                let (sx, sy) = (s(f.left - r.left), s(f.top - r.top));
-                // One surface for every window. All of it that is drawn on or copied from is wiped first (with
-                // another scale the part copied can reach past the window's own size): a window that draws
-                // nothing must read as black, and nothing of the window before may get into this one.
-                let (need_w, need_h) = (ww.max(sx.saturating_add(s(fw))), wh.max(sy.saturating_add(s(fh))));
                 // Missing from the canvas matters only when a window left out lies behind this one.
                 let hides = *solid && hides_some(i, &frames, &behind);
-                let Some(win) = Surface::fit(scratch, need_w, need_h, false) else {
+                // One surface for every window. The window's own size of it is wiped first: a window that draws
+                // nothing must read as black, and nothing is copied from outside that part (`copy_from`), so
+                // nothing of the window before can get into this one.
+                let Some(win) = Surface::fit(scratch, ww, wh, false) else {
                     let_down |= hides;
                     continue;
                 };
-                let _ = PatBlt(win.dc, 0, 0, need_w, need_h, BLACKNESS);
+                let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
                 let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
                 let black = win.all_black(ww, wh);
                 blank.retain(|b| b.0 != id);
@@ -151,10 +149,11 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                         blank.push((id, rect, Instant::now()));
                     }
                 }
-                let copied = printed && !black && if k == 1.0 {
-                    BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), f.left - r.left, f.top - r.top, SRCCOPY).is_ok()
-                } else {
-                    StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), sx, sy, s(fw), s(fh), SRCCOPY).as_bool()
+                let copied = printed && !black && match copy_from((f.left - r.left, f.top - r.top), (fw, fh), k, (ww, wh)) {
+                    // Nothing of the window's picture to copy (a part that scales to no pixel at all): not drawn.
+                    None => false,
+                    Some([x, y, cw, ch]) if (cw, ch) == (fw, fh) => BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), x, y, SRCCOPY).is_ok(),
+                    Some([x, y, cw, ch]) => StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), x, y, cw, ch, SRCCOPY).as_bool(),
                 };
                 let_down |= hides && !copied;
             }
@@ -179,6 +178,23 @@ fn covered(r: [i32; 4], covers: &[[i32; 4]]) -> bool {
      [r[0], c[1].max(r[1]), c[0].min(r[2]), c[3].min(r[3])], [c[2].max(r[0]), c[1].max(r[1]), r[2], c[3].min(r[3])]]
         .into_iter()
         .all(|part| covered(part, rest))
+}
+
+/// The part of a window's picture (`pic`: its width and height) copied onto the canvas for its frame: the frame's
+/// place in the window (`offset`) and size, in the window's own pixels (times `k`, the window's DPI over the
+/// system's), as x, y, width, height, and cut to the picture. None when nothing of the picture is left: then
+/// nothing would be drawn, and the window must not count as drawn.
+fn copy_from(offset: (i32, i32), size: (i32, i32), k: f64, pic: (i32, i32)) -> Option<[i32; 4]> {
+    let s = |v: i32| (v as f64 * k).round() as i32;
+    let (x0, y0) = (s(offset.0).max(0), s(offset.1).max(0));
+    let (x1, y1) = (s(offset.0).saturating_add(s(size.0)).min(pic.0), s(offset.1).saturating_add(s(size.1)).min(pic.1));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// A window that is no longer where it came out black is forgotten at once, also when it is not drawn this time
+/// (hidden behind another): back in its old place within the second it would be left out on that old word.
+fn forget_moved(blank: &mut Vec<(usize, [i32; 4], Instant)>, id: usize, rect: [i32; 4]) {
+    blank.retain(|b| b.0 != id || b.1 == rect);
 }
 
 /// Whether window `i` (front to back) has a window behind it that was left out as hidden and that its frame
@@ -270,18 +286,21 @@ impl Surface {
         }
     }
 
+    /// The sizes to try for a surface that must hold w x h when the one before was `old`: first one that holds
+    /// both, so two windows drawn in turn do not make it anew each time, when that stays under the size limit;
+    /// then just what was asked for (a very wide and a very tall window, or no memory for the larger one).
+    fn sizes(w: i32, h: i32, old: Option<(i32, i32)>, exact: bool) -> Vec<(i32, i32)> {
+        let both = old.filter(|_| !exact).map(|(ow, oh)| (w.max(ow), h.max(oh)));
+        both.into_iter().filter(|&(bw, bh)| (bw, bh) != (w, h) && (bw as i64) * (bh as i64) <= SURFACE_MAX).chain([(w, h)]).collect()
+    }
+
     /// The surface in `slot`, made anew when it does not fit: `exact`ly w x h, or at least that large.
     unsafe fn fit(slot: &mut Option<Surface>, w: i32, h: i32, exact: bool) -> Option<&Surface> {
         let fits = |s: &Surface| if exact { (s.w, s.h) == (w, h) } else { s.w >= w && s.h >= h };
         if !slot.as_ref().is_some_and(fits) {
-            // Large enough for the last one too, so two windows drawn in turn do not make it anew each time; but
-            // only what was asked for when both together would be too much (a very wide and a very tall window).
-            let (w, h) = match slot.as_ref() {
-                Some(s) if !exact && (w.max(s.w) as i64) * (h.max(s.h) as i64) <= SURFACE_MAX => (w.max(s.w), h.max(s.h)),
-                _ => (w, h),
-            };
+            let sizes = Surface::sizes(w, h, slot.as_ref().map(|s| (s.w, s.h)), exact);
             *slot = None; // free the old one first
-            *slot = unsafe { Surface::new(w, h) };
+            *slot = sizes.into_iter().find_map(|(w, h)| unsafe { Surface::new(w, h) });
         }
         slot.as_ref()
     }
@@ -513,7 +532,53 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
 
 #[cfg(test)]
 mod crop_tests {
-    use super::{BLANK_FOR, Surface, clamp_rect, covered, hidden_behind, hides_some, not_pictured, still_blank};
+    use super::{BLANK_FOR, Surface, clamp_rect, copy_from, covered, forget_moved, hidden_behind, hides_some, not_pictured, still_blank};
+
+    #[test]
+    fn only_the_windows_own_picture_is_copied_from() {
+        // Same DPI: the frame's place and size as they are.
+        assert_eq!(copy_from((7, 0), (100, 80), 1.0, (114, 87)), Some([7, 0, 100, 80]));
+        // A window of a lower DPI printed smaller: the part is smaller too, inside its picture.
+        assert_eq!(copy_from((10, 0), (100, 80), 0.8, (120, 90)), Some([8, 0, 80, 64]));
+        // Never from outside the picture, where the surface may still hold the window drawn before: a higher
+        // DPI (the part would reach past the picture), a frame that starts before it.
+        for (offset, size, k, pic) in [((0, 0), (4, 2), 1.5, (4, 2)), ((1, 0), (4, 2), 1.5, (4, 2)), ((-2, -1), (10, 10), 1.0, (6, 5)), ((0, 0), (9000, 9000), 3.0, (640, 480))] {
+            let [x, y, w, h] = copy_from(offset, size, k, pic).unwrap();
+            assert!(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= pic.0 && y + h <= pic.1, "{offset:?} {size:?} {k} {pic:?}: {x},{y},{w},{h}");
+        }
+        assert_eq!(copy_from((0, 0), (4, 2), 1.5, (4, 2)), Some([0, 0, 4, 2]));
+        // Nothing to copy: a frame one pixel wide at a third of the system's DPI is no pixel of the picture; a
+        // frame wholly past the picture. Such a window is not drawn, and so hides nothing (`hides` in the loop).
+        assert_eq!(copy_from((0, 0), (1, 1), 96.0 / 288.0, (1, 1)), None);
+        assert_eq!(copy_from((0, 0), (1, 30), 96.0 / 288.0, (1, 30)), None);
+        assert_eq!(copy_from((50, 0), (10, 10), 1.0, (40, 40)), None);
+        assert_eq!(copy_from((2, 1), (4, 2), 1.5, (4, 2)), None, "the frame's place scales to past the picture");
+    }
+
+    #[test]
+    fn a_black_window_that_moved_is_forgotten_at_once() {
+        let t = std::time::Instant::now();
+        let (a, b) = ([0, 0, 63, 63], [500, 0, 563, 63]);
+        let mut blank = vec![(1, a, t), (2, a, t)];
+        forget_moved(&mut blank, 1, a);
+        assert_eq!(blank.len(), 2, "still there: kept");
+        forget_moved(&mut blank, 1, b);
+        assert_eq!(blank.iter().map(|x| x.0).collect::<Vec<_>>(), [2], "moved: forgotten, the other window is not");
+        // Back at the old place within the second: nothing says it was black there.
+        assert!(!still_blank(blank.iter().find(|x| x.0 == 1).map(|x| (x.1, Duration::ZERO)), a));
+        forget_moved(&mut blank, 3, b);
+        assert_eq!(blank.len(), 1);
+    }
+
+    #[test]
+    fn a_surface_for_both_windows_is_tried_first_then_one_for_this_window() {
+        assert_eq!(Surface::sizes(40, 30, None, false), [(40, 30)]);
+        assert_eq!(Surface::sizes(50, 10, Some((40, 30)), false), [(50, 30), (50, 10)], "if the larger cannot be had, the smaller");
+        assert_eq!(Surface::sizes(16_000, 128, Some((128, 16_000)), false), [(16_000, 16_000), (16_000, 128)]);
+        assert_eq!(Surface::sizes(600, 20_000, Some((20_000, 600)), false), [(600, 20_000)], "both together are over the limit");
+        assert_eq!(Surface::sizes(20, 20, Some((40, 30)), true), [(20, 20)]);
+        assert_eq!(Surface::sizes(60, 40, Some((40, 30)), false), [(60, 40)]);
+    }
 
     #[test]
     fn a_window_that_failed_matters_only_when_something_was_left_out_behind_it() {

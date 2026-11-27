@@ -66,6 +66,13 @@ fn last() -> std::sync::MutexGuard<'static, LastAction> {
     LAST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a round of the viewer loop stops before viewer number `n` of the round (0 or 1) because input of the
+/// person's was run meanwhile (`waiting`). Only before the second, and not when the round before was cut too:
+/// with input every 30 ms and a picture taking 60, the other viewer would never get its turn.
+fn cuts_round(n: usize, waiting: bool, cut_last: bool) -> bool {
+    n > 0 && waiting && !cut_last
+}
+
 /// The viewer loop, on its own thread so capturing and encoding frames never delays the agent's requests.
 pub fn run(dir: std::path::PathBuf, hidden: bool) {
     unsafe {
@@ -74,15 +81,20 @@ pub fn run(dir: std::path::PathBuf, hidden: bool) {
     let mut viewers = [Viewer { jpeg: false, ..Default::default() }, Viewer { jpeg: true, ..Default::default() }];
     // The window viewer first in the round after the person's input was run: its picture is the one waited for.
     let mut window_first = false;
+    // Whether the last round was cut short for such input.
+    let mut cut = false;
     loop {
         let order = if window_first { [1, 0] } else { [0, 1] };
         let mut pictured = false;
         for (n, i) in order.into_iter().enumerate() {
             // Input of the person's was run while the first of the two was served: the round starts again, with
             // the window viewer, instead of a picture for the other one first.
-            if n > 0 && *INPUT.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            let waiting = *INPUT.0.lock().unwrap_or_else(|e| e.into_inner());
+            if cuts_round(n, waiting, cut) {
+                cut = true;
                 break;
             }
+            cut &= n == 0; // a round that reached its second viewer was not cut
             pictured |= viewers[i].tick(&dir, hidden);
         }
         // Rest, or less when the person's input was run meanwhile: then the window viewer's picture is due now.
@@ -262,6 +274,14 @@ mod tests {
         assert_eq!(pace(true, false), (ms(33), ms(2)));
         // The round took a picture, however fast: the next round starts at once.
         assert_eq!(pace(true, true), (ms(33), ms(0)));
+    }
+
+    #[test]
+    fn input_cuts_a_round_short_but_not_two_in_a_row() {
+        assert!(cuts_round(1, true, false));
+        assert!(!cuts_round(0, true, false), "the first viewer of a round is always served");
+        assert!(!cuts_round(1, false, false) && !cuts_round(1, false, true));
+        assert!(!cuts_round(1, true, true), "the round before was cut: this time the other viewer gets its turn");
     }
 
     #[test]

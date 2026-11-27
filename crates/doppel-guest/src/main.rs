@@ -257,7 +257,10 @@ fn main() {
                 let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
                     Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
                 } else if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
-                    handle(&dir, 0, a, hidden, 0).error
+                    let error = handle(&dir, 0, a, hidden, 0).error;
+                    // After each one, not after the batch: a click followed by ten chords is seen after the click.
+                    live::input_ran();
+                    error
                 } else {
                     Some("only clicks, drags, typing, keys and scrolling can come from the viewer".to_string())
                 };
@@ -265,9 +268,6 @@ fn main() {
                     error = Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1));
                     break;
                 }
-            }
-            if !refused && total > 0 {
-                live::input_ran();
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
             // With the token of its control it ends that control; with none it is "done" from a viewer not in control.
