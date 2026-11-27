@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use doppel_proto::{LastAction, Live, View, decode_view, is_own_viewer_file, is_viewer_file, live_file, live_meta_name};
@@ -22,6 +23,38 @@ const VIEWER_TIMEOUT: Duration = Duration::from_secs(3);
 const VIEWER_GONE: Duration = Duration::from_secs(30);
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 const JPEG_INTERVAL: Duration = Duration::from_millis(100);
+/// While a person has control at a viewer: they are waiting to see what their own key or click did.
+const JPEG_INTERVAL_HELD: Duration = Duration::from_millis(33);
+/// How long the viewer loop rests between looks, and while a person has control.
+const REST: Duration = Duration::from_millis(20);
+const REST_HELD: Duration = Duration::from_millis(2);
+
+/// Whether a person has control of the agent desktop (set by the request thread whenever the turn is published).
+static HELD: AtomicBool = AtomicBool::new(false);
+/// Set when input from the person at a viewer was run: the next picture is taken at once.
+static INPUT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+pub fn held(by_a_person: bool) {
+    HELD.store(by_a_person, Ordering::Relaxed);
+}
+
+/// The person's input was run: wake the viewer loop for a picture now, not at its next look.
+pub fn input_ran() {
+    *INPUT.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    INPUT.1.notify_all();
+}
+
+/// The time between two pictures for a window viewer, and the loop's rest after a round that `took` that long.
+/// While a person has control and the round itself took a picture's time (a capture takes longer than the
+/// interval), there is no rest: the system's timer makes even a 2 ms rest some 15 ms, added to every frame
+/// (measured 2026-11-27: 79 ms a frame where the work was 62).
+fn pace(held: bool, took: Duration) -> (Duration, Duration) {
+    match held {
+        true if took >= JPEG_INTERVAL_HELD => (JPEG_INTERVAL_HELD, Duration::ZERO),
+        true => (JPEG_INTERVAL_HELD, REST_HELD),
+        false => (JPEG_INTERVAL, REST),
+    }
+}
 const JPEG_QUALITY: u8 = 82;
 /// Frame pictures kept on disk (`live_file`).
 const KEEP_FRAMES: u64 = 3;
@@ -40,10 +73,17 @@ pub fn run(dir: std::path::PathBuf, hidden: bool) {
     }
     let mut viewers = [Viewer { jpeg: false, ..Default::default() }, Viewer { jpeg: true, ..Default::default() }];
     loop {
+        let t0 = Instant::now();
         for v in &mut viewers {
             v.tick(&dir, hidden);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // Rest, or less when the person's input was run meanwhile: then the window viewer's picture is due now.
+        let rest = pace(HELD.load(Ordering::Relaxed), t0.elapsed()).1;
+        let ran = INPUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut ran, _) = INPUT.1.wait_timeout_while(ran, rest, |ran| !*ran).unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut *ran) {
+            viewers[1].last_capture = None;
+        }
     }
 }
 
@@ -91,7 +131,7 @@ impl Viewer {
                 self.meta.action = None; // try again next tick
             }
         }
-        let interval = if v.jpeg { JPEG_INTERVAL } else { FRAME_INTERVAL };
+        let interval = if v.jpeg { pace(HELD.load(Ordering::Relaxed), Duration::ZERO).0 } else { FRAME_INTERVAL };
         if self.last_capture.is_some_and(|t| now - t < interval) {
             return;
         }
@@ -195,5 +235,36 @@ impl Viewer {
 
     fn write_meta(&self, dir: &Path) -> bool {
         crate::put(dir, live_meta_name(self.jpeg), &serde_json::to_value(&self.meta).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_come_faster_while_a_person_has_control() {
+        let ms = Duration::from_millis;
+        assert_eq!(pace(false, ms(0)), (ms(100), ms(20)));
+        assert_eq!(pace(false, ms(500)), (ms(100), ms(20)), "the agent's own pace does not change");
+        // Nothing to do in the round (no viewer, a still screen that was not due): a short rest, not a spin.
+        assert_eq!(pace(true, ms(0)), (ms(33), ms(2)));
+        assert_eq!(pace(true, ms(32)), (ms(33), ms(2)));
+        // The round took a picture: the next one starts at once.
+        assert_eq!(pace(true, ms(33)), (ms(33), ms(0)));
+        assert_eq!(pace(true, ms(60)), (ms(33), ms(0)));
+    }
+
+    #[test]
+    fn input_that_was_run_ends_the_rest_at_once() {
+        let t0 = Instant::now();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            input_ran();
+        });
+        let ran = INPUT.0.lock().unwrap();
+        let (mut ran, timed_out) = INPUT.1.wait_timeout_while(ran, Duration::from_secs(5), |ran| !*ran).unwrap();
+        assert!(*ran && !timed_out.timed_out() && t0.elapsed() < Duration::from_secs(2));
+        *ran = false;
     }
 }

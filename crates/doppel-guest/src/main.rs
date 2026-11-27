@@ -45,6 +45,7 @@ fn beat(dir: &Path, session: u64) {
 
 /// Tell the tray and the viewers at once when the turn changes (they would see it up to a beat late otherwise).
 fn publish(dir: &Path, session: u64, turns: &hold::Turns) {
+    live::held(turns.holder().0 != 0);
     let now = turns.info();
     let mut last = HOLD.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
@@ -264,6 +265,9 @@ fn main() {
                     error = Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1));
                     break;
                 }
+            }
+            if !refused && total > 0 {
+                live::input_ran();
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
             // With the token of its control it ends that control; with none it is "done" from a viewer not in control.

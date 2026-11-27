@@ -3,18 +3,19 @@
 //! and stacked back to front.
 
 use std::path::Path;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, GetDIBits, HALFTONE, HBITMAP, HDC,
-    ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACKNESS, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDIBits,
+    HALFTONE, HBITMAP, HDC, HGDIOBJ, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic, WS_EX_LAYERED};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
     IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
@@ -58,22 +59,24 @@ fn grab() -> windows::core::Result<(u32, u32, Vec<u8>)> {
 /// The hidden desktop: a plain background, then every visible window back to front, each drawn by PrintWindow.
 /// PW_RENDERFULLCONTENT (2) is needed for Chromium and other DirectComposition windows, which are black otherwise.
 /// A DPI-unaware window prints at its unscaled size, so that picture is stretched to the window's real size.
-/// A window PrintWindow cannot draw at all (overlays without a GDI surface, such as the input indicator) comes
-/// back entirely black and is left out.
+/// A window PrintWindow cannot draw at all (an overlay without a GDI surface) comes back entirely black and is
+/// left out, and is not drawn again for a while (`still_blank`). The system's input indicator is never drawn
+/// (`not_pictured`).
 fn grab_windows() -> windows::core::Result<(u32, u32, Vec<u8>)> {
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
-    unsafe {
+    SURFACES.with_borrow_mut(|(canvas, scratch)| unsafe {
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let system_dpi = GetDpiForSystem();
-        let screen = GetDC(None);
-        let canvas = CreateCompatibleDC(Some(screen));
-        SetStretchBltMode(canvas, HALFTONE);
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(canvas, bmp.into());
-        let brush = CreateSolidBrush(COLORREF(0x0030_2a24)); // BGR: a dark slate background
-        FillRect(canvas, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
-        let _ = DeleteObject(brush.into());
-        for hwnd in crate::windows_list::visible(false).into_iter().rev() {
+        let no_surface = || windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("no drawing surface of {w}x{h}"));
+        let canvas = Surface::fit(canvas, w, h, true).ok_or_else(no_surface)?;
+        let windows = crate::windows_list::visible(false);
+        let mut blank = BLANK.lock().unwrap_or_else(|e| e.into_inner());
+        blank.retain(|b| windows.iter().any(|h| h.0 as usize == b.0));
+        // What will be drawn, front to back: the window, its rectangle, the visible frame inside it (the window
+        // rect includes the invisible resize border; only the frame is copied), and whether it hides what is
+        // behind it (a layered window may be see-through).
+        let mut plan = Vec::new();
+        for hwnd in windows {
             if IsIconic(hwnd).as_bool() {
                 continue;
             }
@@ -81,39 +84,213 @@ fn grab_windows() -> windows::core::Result<(u32, u32, Vec<u8>)> {
             if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
                 continue;
             }
-            // The window rect includes the invisible resize border; only the visible frame is copied.
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if not_pictured(&String::from_utf16_lossy(&class[..n])) {
+                continue;
+            }
+            let rect = [r.left, r.top, r.right, r.bottom];
+            let seen = blank.iter().find(|b| b.0 == hwnd.0 as usize);
+            if still_blank(seen.map(|b| (b.1, b.2.elapsed())), rect) {
+                continue;
+            }
             let mut f = r;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, size_of::<RECT>() as u32);
-            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-            let wdc = CreateCompatibleDC(Some(screen));
-            let wbmp = CreateCompatibleBitmap(screen, ww, wh);
-            let wold = SelectObject(wdc, wbmp.into());
-            let printed = PrintWindow(hwnd, wdc, PW_RENDERFULLCONTENT).as_bool();
-            SelectObject(wdc, wold);
-            let blank = read_bitmap(wdc, wbmp, ww, wh).map_or(true, |px| px.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]));
-            if printed && !blank {
-                let wold = SelectObject(wdc, wbmp.into());
-                let window_dpi = GetDpiForWindow(hwnd);
+            let solid = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
+            plan.push((hwnd, r, f, solid));
+        }
+        let on_screen = |f: &RECT| [f.left.max(0), f.top.max(0), f.right.min(w), f.bottom.min(h)];
+        let mut behind = hidden_behind(&plan.iter().map(|(_, _, f, solid)| (on_screen(f), *solid)).collect::<Vec<_>>());
+        // Twice at most: when a window counted on to hide others drew nothing, once more with every window drawn.
+        loop {
+            let brush = CreateSolidBrush(COLORREF(0x0030_2a24)); // BGR: a dark slate background
+            FillRect(canvas.dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
+            let _ = DeleteObject(brush.into());
+            let mut let_down = false;
+            for (i, (hwnd, r, f, solid)) in plan.iter().enumerate().rev() {
+                if behind[i] {
+                    continue;
+                }
+                let (id, rect) = (hwnd.0 as usize, [r.left, r.top, r.right, r.bottom]);
+                let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+                // One surface for every window, as large as the largest so far. What the last window left on it
+                // is wiped: a window that draws nothing must read as black.
+                let Some(win) = Surface::fit(scratch, ww, wh, false) else {
+                    let_down |= *solid;
+                    continue;
+                };
+                let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
+                let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
+                let black = win.all_black(ww, wh);
+                blank.retain(|b| b.0 != id);
+                if printed && black {
+                    blank.push((id, rect, Instant::now()));
+                }
+                if !printed || black {
+                    let_down |= *solid;
+                    continue;
+                }
+                let window_dpi = GetDpiForWindow(*hwnd);
                 let k = if window_dpi > 0 && window_dpi != system_dpi { window_dpi as f64 / system_dpi as f64 } else { 1.0 };
                 let s = |v: i32| (v as f64 * k).round() as i32; // physical -> the window's own pixels
                 let (fw, fh) = (f.right - f.left, f.bottom - f.top);
                 if k == 1.0 {
-                    let _ = BitBlt(canvas, f.left, f.top, fw, fh, Some(wdc), f.left - r.left, f.top - r.top, SRCCOPY);
+                    let _ = BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), f.left - r.left, f.top - r.top, SRCCOPY);
                 } else {
-                    let _ = StretchBlt(canvas, f.left, f.top, fw, fh, Some(wdc), s(f.left - r.left), s(f.top - r.top), s(fw), s(fh), SRCCOPY);
+                    let _ = StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), s(f.left - r.left), s(f.top - r.top), s(fw), s(fh), SRCCOPY);
                 }
-                SelectObject(wdc, wold);
             }
-            let _ = DeleteObject(wbmp.into());
-            let _ = DeleteDC(wdc);
+            if !(let_down && behind.contains(&true)) {
+                break;
+            }
+            behind.fill(false);
         }
-        SelectObject(canvas, old);
-        let pixels = read_bitmap(canvas, bmp, w, h);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(canvas);
-        ReleaseDC(None, screen);
-        Ok((w as u32, h as u32, pixels?))
+        Ok((w as u32, h as u32, canvas.pixels().to_vec()))
+    })
+}
+
+/// Whether the rectangle `r` (left, top, right, bottom) lies wholly inside the union of `covers`. An empty `r` does.
+fn covered(r: [i32; 4], covers: &[[i32; 4]]) -> bool {
+    if r[0] >= r[2] || r[1] >= r[3] {
+        return true;
     }
+    let Some(i) = covers.iter().position(|c| c[0] < r[2] && r[0] < c[2] && c[1] < r[3] && r[1] < c[3]) else { return false };
+    let (c, rest) = (covers[i], &covers[i + 1..]);
+    // What of `r` sticks out of `c` on each side; the covers before `c` did not touch `r` at all.
+    [[r[0], r[1], r[2], c[1].min(r[3])], [r[0], c[3].max(r[1]), r[2], r[3]],
+     [r[0], c[1].max(r[1]), c[0].min(r[2]), c[3].min(r[3])], [c[2].max(r[0]), c[1].max(r[1]), r[2], c[3].min(r[3])]]
+        .into_iter()
+        .all(|part| covered(part, rest))
+}
+
+/// For windows front to back, each with the part of its frame that is on the screen and whether it hides what is
+/// behind it: which of them nothing can be seen of, because solid windows in front cover all of it. Those are not
+/// drawn: drawing a window costs 16 to 27 ms whether or not a pixel of it ends up in the picture.
+fn hidden_behind(windows: &[([i32; 4], bool)]) -> Vec<bool> {
+    let mut covers: Vec<[i32; 4]> = Vec::new();
+    windows
+        .iter()
+        .map(|(frame, solid)| {
+            let hidden = covered(*frame, &covers);
+            if *solid && !hidden {
+                covers.push(*frame);
+            }
+            hidden
+        })
+        .collect()
+}
+
+/// A 32-bit top-down bitmap GDI draws into (`dc`) and this process reads straight from memory (`pixels`): no
+/// copy through GetDIBits. Kept between pictures (`SURFACES`): making and freeing a screen-sized bitmap and one
+/// per window, and copying each window's pixels out to see whether it is black, was a fifth of a capture.
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+thread_local! {
+    /// The screen's canvas and the surface windows are drawn on, of the thread that takes pictures.
+    static SURFACES: std::cell::RefCell<(Option<Surface>, Option<Surface>)> = const { std::cell::RefCell::new((None, None)) };
+}
+
+impl Surface {
+    unsafe fn new(w: i32, h: i32) -> Option<Surface> {
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) > 16_384 * 16_384 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // negative = top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp.into());
+            SetStretchBltMode(dc, HALFTONE);
+            Some(Surface { dc, bmp, old, bits: bits.cast(), w, h })
+        }
+    }
+
+    /// The surface in `slot`, made anew when it does not fit: `exact`ly w x h, or at least that large.
+    unsafe fn fit(slot: &mut Option<Surface>, w: i32, h: i32, exact: bool) -> Option<&Surface> {
+        let fits = |s: &Surface| if exact { (s.w, s.h) == (w, h) } else { s.w >= w && s.h >= h };
+        if !slot.as_ref().is_some_and(fits) {
+            let (w, h) = match slot.as_ref() {
+                Some(s) if !exact => (w.max(s.w), h.max(s.h)),
+                _ => (w, h),
+            };
+            *slot = None; // free the old one first
+            *slot = unsafe { Surface::new(w, h) };
+        }
+        slot.as_ref()
+    }
+
+    /// Everything drawn so far, as top-down BGRA rows of the whole surface.
+    fn pixels(&self) -> &[u8] {
+        unsafe {
+            let _ = GdiFlush(); // GDI may still hold drawing back
+            std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4)
+        }
+    }
+
+    /// Whether the top-left w x h of the surface is all black (alpha does not count).
+    fn all_black(&self, w: i32, h: i32) -> bool {
+        let (w, h) = (w.clamp(0, self.w) as usize, h.clamp(0, self.h) as usize);
+        self.pixels().chunks_exact(self.w as usize * 4).take(h).all(|row| row[..w * 4].as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]))
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Window classes that are not part of the picture: the input indicator Windows puts in the corner of a desktop
+/// that has no taskbar (a black 63 x 63 box with the input mode in it, "한" or "A", and an overlay over it). It
+/// says nothing about the agent's typing, which does not go through the input method, it sat in the corner of
+/// every picture, and drawing the two cost 4 and 16 ms of every frame (measured 2026-11-27).
+fn not_pictured(class: &str) -> bool {
+    matches!(class, "UAC Input Indicator" | "UAC_InputIndicatorOverlayWnd")
+}
+
+/// How long a window that came out all black is not drawn again. Drawing it costs as much as any window, every
+/// frame, for nothing.
+const BLANK_FOR: Duration = Duration::from_secs(1);
+
+/// Windows that came out all black: the window, its rectangle then, and when that was seen.
+static BLANK: Mutex<Vec<(usize, [i32; 4], Instant)>> = Mutex::new(Vec::new());
+
+/// Whether a window is left out without drawing it: it came out all black less than `BLANK_FOR` ago, in the same
+/// place and size. Never for longer: a window that starts to show something is back within that time, and at
+/// once when it moves or changes size.
+fn still_blank(seen: Option<([i32; 4], Duration)>, rect: [i32; 4]) -> bool {
+    seen.is_some_and(|(then, ago)| then == rect && ago < BLANK_FOR)
 }
 
 /// A w x h bitmap (not selected into `dc`) as top-down BGRA.
@@ -250,8 +427,15 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool, crop:
 
 /// A top-down BGRA picture as a JPEG file of `out` size (scaled down with Fant if smaller). Returns its size in bytes.
 pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), quality: u8) -> windows::core::Result<u64> {
+    thread_local! {
+        /// Made once for each thread that encodes, not for each picture.
+        static WIC: std::cell::RefCell<Option<IWICImagingFactory>> = const { std::cell::RefCell::new(None) };
+    }
     unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let wic: IWICImagingFactory = WIC.with_borrow_mut(|kept| match kept {
+            Some(wic) => Ok(wic.clone()),
+            None => CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).inspect(|wic| *kept = Some(wic.clone())),
+        })?;
         // 32bppBGR, not BGRA: the alpha byte of a capture is 0 in many places (GDI-drawn windows, the background), and
         // a scaler that honours alpha turned those parts black.
         let mut source: IWICBitmapSource = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, buf)?.cast()?;
@@ -287,7 +471,85 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
 
 #[cfg(test)]
 mod crop_tests {
-    use super::clamp_rect;
+    use super::{BLANK_FOR, Surface, clamp_rect, covered, hidden_behind, not_pictured, still_blank};
+
+    #[test]
+    fn a_window_wholly_behind_solid_ones_is_not_drawn() {
+        let big = [0, 0, 100, 100];
+        assert!(covered([10, 10, 50, 50], &[big]) && covered(big, &[big]));
+        assert!(!covered([10, 10, 101, 50], &[big]) && !covered([-1, 10, 50, 50], &[big]) && !covered([10, 10, 50, 50], &[]));
+        // Two windows side by side cover one behind both; a gap of one pixel between them does not.
+        assert!(covered([20, 20, 80, 80], &[[0, 0, 50, 100], [50, 0, 100, 100]]));
+        assert!(!covered([20, 20, 80, 80], &[[0, 0, 50, 100], [51, 0, 100, 100]]));
+        // Four tiles with a hole in the middle, then the hole plugged.
+        let ring = [[0, 0, 100, 40], [0, 60, 100, 100], [0, 40, 40, 60], [60, 40, 100, 60]];
+        assert!(!covered([10, 10, 90, 90], &ring));
+        assert!(covered([10, 10, 90, 90], &[ring[0], ring[1], ring[2], ring[3], [40, 40, 60, 60]]));
+        // Nothing of it on the screen: nothing to draw.
+        assert!(covered([5, 5, 5, 90], &[]) && covered([9, 9, 3, 3], &[]));
+
+        // Front to back. A solid window hides the one inside its frame, not the one that sticks out.
+        assert_eq!(hidden_behind(&[(big, true), ([10, 10, 50, 50], true), ([50, 50, 150, 150], true)]), [false, true, false]);
+        // A layered (maybe see-through) window in front hides nothing, and is itself hidden like any other.
+        assert_eq!(hidden_behind(&[(big, false), ([10, 10, 50, 50], true)]), [false, false]);
+        assert_eq!(hidden_behind(&[(big, true), ([10, 10, 50, 50], false), ([10, 10, 50, 50], true)]), [false, true, true]);
+        // A hidden window covers nothing itself (it is not drawn), which changes nothing: what hides it hides more.
+        assert_eq!(hidden_behind(&[(big, true), ([0, 0, 100, 100], true), ([0, 0, 100, 101], true)]), [false, true, false]);
+        assert_eq!(hidden_behind(&[]), [false; 0]);
+    }
+    use std::time::Duration;
+
+    /// The surface GDI draws on is read straight from memory: what is drawn is there, row by row from the top,
+    /// and a larger surface is kept when a smaller one is asked for (one for every window).
+    #[test]
+    fn a_surface_is_read_where_gdi_drew() {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{BLACKNESS, CreateSolidBrush, DeleteObject, FillRect, PatBlt};
+        unsafe {
+            let mut slot = None;
+            let (dc, bits) = {
+                let s = Surface::fit(&mut slot, 40, 30, false).unwrap();
+                assert!((s.w, s.h) == (40, 30) && s.all_black(40, 30), "a new surface is black");
+                let brush = CreateSolidBrush(COLORREF(0x0010_2030)); // blue 0x10, green 0x20, red 0x30
+                FillRect(s.dc, &RECT { left: 5, top: 2, right: 7, bottom: 3 }, brush);
+                let _ = DeleteObject(brush.into());
+                let px = s.pixels();
+                assert_eq!(px.len(), 40 * 30 * 4);
+                assert_eq!(px[(2 * 40 + 5) * 4..][..3], [0x10, 0x20, 0x30], "row 2 from the top, column 5");
+                assert_eq!(px[(2 * 40 + 4) * 4..][..3], [0, 0, 0]);
+                assert!(!s.all_black(40, 30) && s.all_black(5, 30) && s.all_black(40, 2), "only the part asked about counts");
+                (s.dc, s.bits)
+            };
+            // Smaller: the same surface. Wiped as the capture wipes it, it reads black again.
+            let s = Surface::fit(&mut slot, 10, 10, false).unwrap();
+            assert!(s.dc == dc && s.bits == bits && (s.w, s.h) == (40, 30));
+            let _ = PatBlt(s.dc, 0, 0, 40, 30, BLACKNESS);
+            assert!(s.all_black(40, 30));
+            // Larger one way: a new one that holds both. Exact: just that size.
+            assert_eq!(Surface::fit(&mut slot, 50, 10, false).map(|s| (s.w, s.h)), Some((50, 30)));
+            assert_eq!(Surface::fit(&mut slot, 20, 20, true).map(|s| (s.w, s.h)), Some((20, 20)));
+            assert!(Surface::fit(&mut slot, 0, 20, true).is_none() && Surface::fit(&mut slot, 100_000, 100_000, false).is_none());
+        }
+    }
+
+    #[test]
+    fn a_window_that_came_out_black_is_left_out_but_never_for_long() {
+        let rect = [10, 10, 73, 73];
+        assert!(still_blank(Some((rect, Duration::from_millis(999))), rect));
+        assert!(!still_blank(None, rect), "never seen: drawn");
+        assert!(!still_blank(Some((rect, BLANK_FOR)), rect), "looked at again after a second");
+        assert!(!still_blank(Some((rect, Duration::ZERO)), [10, 10, 74, 73]), "resized: at once");
+        assert!(!still_blank(Some((rect, Duration::ZERO)), [11, 11, 74, 74]), "moved: at once");
+    }
+
+    #[test]
+    fn only_the_input_indicator_is_kept_out_of_the_picture() {
+        assert!(not_pictured("UAC Input Indicator") && not_pictured("UAC_InputIndicatorOverlayWnd"));
+        // Windows of apps, their menus and bubbles, other system windows: all drawn.
+        for class in ["Chrome_WidgetWin_1", "Chrome_WidgetWin_2", "#32768", "ConsoleWindowClass", "Shell_TrayWnd", "tooltips_class32", ""] {
+            assert!(!not_pictured(class), "{class}");
+        }
+    }
 
     #[test]
     fn regions_are_cut_to_the_screen() {
