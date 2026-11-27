@@ -229,15 +229,24 @@ fn shown_value(password: bool, value: &str) -> &str {
     if password { "\u{2022}\u{2022}\u{2022}" } else { value }
 }
 
-/// A box that hides what it holds: UI Automation says so, or it is a Win32 edit with ES_PASSWORD. When neither can
-/// be asked, it counts as one (the value is not told).
+/// A box that hides what it holds: it is a Win32 edit with ES_PASSWORD, or UI Automation says so. `by_uia`: what
+/// the control itself says, None when it does not say (it does not support the property, or could not be asked):
+/// then it counts as one, and the value is not told.
+fn hides(by_style: bool, by_uia: Option<bool>) -> bool {
+    by_style || by_uia.unwrap_or(true)
+}
+
 fn is_password(el: &IUIAutomationElement) -> bool {
+    use windows::Win32::System::Variant::VT_BOOL;
+    use windows::Win32::UI::Accessibility::UIA_IsPasswordPropertyId;
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
     const ES_PASSWORD: u32 = 0x0020;
     unsafe {
-        let by_uia = el.CurrentIsPassword().map(|b| b.as_bool());
+        // Not CurrentIsPassword: that gives the default (false) for a control that does not support the property.
+        // Asked for without the default, such a control answers with the "not supported" value, which is no bool.
+        let by_uia = el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true).ok().filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         let by_style = win32_edit(el).is_some_and(|h| GetWindowLongW(h, GWL_STYLE) as u32 & ES_PASSWORD != 0);
-        by_style || by_uia.unwrap_or(true)
+        hides(by_style, by_uia)
     }
 }
 
@@ -430,6 +439,9 @@ mod tests {
         let shown = super::shown_value(true, "hunter2");
         assert!(!shown.contains("hunter2") && !shown.is_empty());
         assert_eq!(super::shown_value(true, ""), shown, "nor whether it was emptied");
+        // A box says it is none: told. It says it is one, has the Win32 style, or does not say: not told.
+        assert!(!super::hides(false, Some(false)));
+        assert!(super::hides(false, Some(true)) && super::hides(true, Some(false)) && super::hides(false, None));
     }
 
     #[test]

@@ -769,7 +769,7 @@ impl Doppel {
         let mb = s.mailbox();
         let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
         let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
-        let beat_age = beat_age(std::fs::metadata(mb.dir().join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()));
+        let beat_age = beat_age(crate::view::beat_modified(mb.dir()));
         if let Err(why) = stop_verdict(answer, beat_age) {
             return fail(why);
         }

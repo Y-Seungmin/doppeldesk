@@ -492,6 +492,13 @@ pub fn encode_inbox(req: &Request) -> Result<Vec<u8>, String> {
     Ok(pad(body))
 }
 
+/// What the host leaves in `inbox.json` once request `seq` was answered: no action and nothing the request
+/// carried (a value, a typed text), only its number and when it was sent (unix ms; the tray tells from it when
+/// the agent last acted). To the guest it is no request: it has done `seq`.
+pub fn answered_inbox(seq: u64, sent_ms: u64) -> Vec<u8> {
+    pad(format!(r#"{{"seq":{seq},"sent_ms":{sent_ms}}}"#).into_bytes())
+}
+
 pub enum Inbox {
     /// Nothing new: seq not above `done`, or the file is mid-write / unreadable.
     Idle,
@@ -621,6 +628,11 @@ mod tests {
     #[test]
     fn a_blanked_request_file_is_no_request() {
         assert!(matches!(decode_inbox(&[b' '; INBOX_LEN], 0), Inbox::Idle));
+        // What the host leaves of an answered request: the guest has done that number.
+        let left = answered_inbox(7, 1_700_000_000_000);
+        assert_eq!(left.len(), INBOX_LEN);
+        assert!(matches!(decode_inbox(&left, 7), Inbox::Idle) && matches!(decode_inbox(&left, 9), Inbox::Idle));
+        assert!(!String::from_utf8_lossy(&left).contains("action"));
         assert!(decode_control(&[b' '; INBOX_LEN], 0).is_none());
     }
 

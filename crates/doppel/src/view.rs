@@ -84,8 +84,41 @@ pub(crate) fn read_hold(dir: &std::path::Path, session: u64) -> Option<doppel_pr
 /// with nothing alive on screen takes such a session though it shows nothing new (an agent that asked for the
 /// person and waits changes nothing on its desktop).
 pub(crate) fn beating(dir: &std::path::Path, session: u64) -> bool {
-    let fresh = std::fs::metadata(dir.join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |a| a < Duration::from_secs(5)));
+    let fresh = beat_modified(dir).is_ok_and(|t| t.elapsed().map_or(true, |a| a < Duration::from_secs(5)));
     fresh && read_alive(dir).is_some_and(|a| a.session == session)
+}
+
+/// When the guest last beat: the time its beat file was written. A file bigger than a beat ever is, is no beat
+/// (`NotFound`, as if it were not there), however new: nobody reads it (`read_alive`), so it keeps no session alive.
+pub(crate) fn beat_modified(dir: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+    let m = std::fs::metadata(dir.join(doppel_proto::GUEST_ALIVE_NAME))?;
+    if m.len() > ALIVE_MAX {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the beat file is too big to be a beat"));
+    }
+    m.modified()
+}
+
+/// A frame for the terminal from what was read of its file: the picture when it is one Sixel picture and nothing
+/// else (`sixel_ok`; it is written to this terminal as it is), or why it is refused. Neither: not there yet, try
+/// again.
+fn frame_text(read: std::io::Result<Vec<u8>>) -> (Option<String>, Option<&'static str>) {
+    match read {
+        Ok(raw) => match String::from_utf8(raw).ok().filter(|s| doppel_proto::sixel_ok(s.as_bytes())) {
+            Some(six) => (Some(six), None),
+            None => (None, Some("frame refused: not a Sixel picture")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => (None, Some("frame refused: too big")),
+        Err(_) => (None, None),
+    }
+}
+
+/// The status line with a notice about the picture, right after the program's name so a narrow terminal does not
+/// cut it off.
+fn with_notice(notice: Option<&str>, status: String) -> String {
+    match notice {
+        Some(n) => status.replacen("doppeldesk view:", &format!("doppeldesk view: [{n}]"), 1),
+        None => status,
+    }
 }
 
 /// Whether a session asks for the person just now.
@@ -267,6 +300,8 @@ pub fn run() -> Result<(), String> {
     let mut problem: Option<String> = None;
     // Nothing alive is on screen (looked at once a second): a session that is alive is taken without a new frame.
     let mut quiet = false;
+    // About the picture only (a frame that was refused). Not a `problem`: that ends the person's control.
+    let mut notice: Option<&'static str> = None;
     let viewer_id = doppel_proto::fresh_id();
     let mut say = Say::of(viewer_id);
     // Whose turn it is in the session on screen, when not the agent's.
@@ -391,18 +426,20 @@ pub fn run() -> Result<(), String> {
         }
         quiet = false; // looked once; again in a second
         // The frame counts as seen only once its picture was read (it may be mid-replace; retry next round).
-        if let Some((name, dir, l)) = fresh
-            && let Ok(six) = doppel_proto::read_capped(&dir.join(live_file(l.frame, false)), doppel_proto::PICTURE_MAX)
-        {
-            if let Some(s) = sources.iter_mut().find(|s| s.dir == dir) {
-                s.frame = l.key();
+        let fresh = fresh.and_then(|(name, dir, l)| {
+            let (six, refused) = frame_text(doppel_proto::read_capped(&dir.join(live_file(l.frame, false)), doppel_proto::PICTURE_MAX));
+            if let Some(s) = sources.iter_mut().find(|s| s.dir == dir).filter(|_| six.is_some() || refused.is_some()) {
+                s.frame = l.key(); // read: shown, or refused and not read again
+                if refused.is_some() {
+                    s.seen = None; // no news of that session: another one's is taken
+                }
             }
-            // Written to this terminal as it is: only a Sixel picture, nothing a terminal would run (`sixel_ok`).
-            // Anything else is not shown, and the session stays where it was on screen.
-            let Some(six) = String::from_utf8(six).ok().filter(|s| doppel_proto::sixel_ok(s.as_bytes())) else {
-                problem = Some("a frame from the agent desktop was not a Sixel picture; not shown".into());
-                continue;
-            };
+            if six.is_some() || refused.is_some() {
+                notice = refused;
+            }
+            six.map(|six| (name, dir, l, six))
+        });
+        if let Some((name, dir, l, six)) = fresh {
             // Same folder, new session (stopped and started again): what the person was controlling is gone.
             if control && shown_live.as_ref().is_some_and(|(d, old)| *d == dir && old.session != l.session) {
                 control = false;
@@ -450,7 +487,7 @@ pub fn run() -> Result<(), String> {
                 format!("doppeldesk view: waiting for a session (the agent starts one with session_start){why}.  q: quit")
             }
         };
-        let line: String = status.chars().take(cols as usize - 1).collect();
+        let line: String = with_notice(notice, status).chars().take(cols as usize - 1).collect();
         if line != last_status {
             con.write(&format!("\x1b[{rows};1H\x1b[2K\x1b[7m{line}\x1b[0m"));
             last_status = line;
@@ -475,8 +512,10 @@ pub(crate) fn send_control(
         // one's. A guest from before that names no viewer.
         if let Some(a) = ack.filter(|a| a.seq == s && (a.viewer == say.viewer || a.viewer == 0)) {
             *outstanding = None;
-            if a.error.is_some() {
-                *problem = a.error;
+            if let Some(e) = a.error {
+                // Shown on the status line (in `doppel view`, of a terminal): the file is the agent desktop's, so
+                // it is made plain text first, like a reason.
+                *problem = Some(doppel_proto::plain(&e, 300));
                 pending.clear(); // typed while that one failed: it would land somewhere unexpected
                 return;
             }
@@ -737,6 +776,55 @@ mod tests {
         let f = std::fs::File::options().write(true).open(&path).unwrap();
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(6)).unwrap();
         drop(f);
+        assert!(!super::beating(&dir, 9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_frame_is_a_notice_that_fits_the_line() {
+        use std::io::{Error, ErrorKind};
+        let good = "\x1bP0;1;0q~~-\x1b\\".to_string();
+        assert_eq!(super::frame_text(Ok(good.clone().into_bytes())), (Some(good), None));
+        assert_eq!(super::frame_text(Ok(b"\x1bP0;1;0q~~\x1b\\\x1b]52;c;aGk=\x07".to_vec())), (None, Some("frame refused: not a Sixel picture")));
+        assert_eq!(super::frame_text(Ok(vec![0xff, 0xfe])), (None, Some("frame refused: not a Sixel picture")));
+        assert_eq!(super::frame_text(Err(Error::from(ErrorKind::InvalidData))), (None, Some("frame refused: too big")));
+        // Not there yet (or held): nothing is said, it is read again.
+        assert_eq!(super::frame_text(Err(Error::from(ErrorKind::NotFound))), (None, None));
+        // On 80 columns the notice is whole, whatever the line says after it.
+        let waiting = "doppeldesk view: waiting for a session (the agent starts one with session_start).  q: quit".to_string();
+        for n in ["frame refused: not a Sixel picture", "frame refused: too big"] {
+            let line: String = super::with_notice(Some(n), waiting.clone()).chars().take(79).collect();
+            assert!(line.starts_with("doppeldesk view: [") && line.contains(n), "{line}");
+        }
+        assert_eq!(super::with_notice(None, waiting.clone()), waiting);
+    }
+
+    #[test]
+    fn an_answers_error_is_made_plain_before_it_is_shown() {
+        use super::{CTL_ACK_NAME, Say, send_control};
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("doppel-ackerr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut pending, mut outstanding, mut seq, mut problem) = (vec![], Some((7u64, Instant::now())), 7u64, None);
+        let mut say = Say::of(5);
+        let ack = doppel_proto::ControlAck { seq: 7, error: Some("no\x1b]52;c;aGk=\x07\nway\r\u{9b}2J".into()), viewer: 5, holder: 0, token: 0 };
+        std::fs::write(dir.join(CTL_ACK_NAME), serde_json::to_string(&ack).unwrap()).unwrap();
+        send_control(&dir, 9, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        let p = problem.unwrap();
+        assert!(p.starts_with("no") && p.contains("way") && !p.chars().any(|c| c.is_control()), "{p:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_beat_file_too_big_is_no_beat() {
+        let dir = std::env::temp_dir().join(format!("doppel-bigbeat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::beat_modified(&dir).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let path = dir.join(doppel_proto::GUEST_ALIVE_NAME);
+        std::fs::write(&path, r#"{"session":9,"hold":null}"#).unwrap();
+        assert!(super::beat_modified(&dir).is_ok() && super::beating(&dir, 9));
+        std::fs::write(&path, " ".repeat(super::ALIVE_MAX as usize + 1)).unwrap();
+        assert_eq!(super::beat_modified(&dir).unwrap_err().kind(), std::io::ErrorKind::NotFound, "new, but not a beat");
         assert!(!super::beating(&dir, 9));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -367,6 +367,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         if l.key() == seen_frame && old.is_none() && !(quiet && beating(&dir, l.session)) {
             continue; // a frame left behind by a stopped session
         }
+        if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
+            continue; // read before and refused (too big, not a JPEG): not read again
+        }
         s.sources[i].seen = Some(now);
         // Another session than the one on screen (or the same folder started again): its pointer, rings and last
         // action belong to the old one.
@@ -376,7 +379,15 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         }
         if l.jpeg && old.as_ref().is_none_or(|o| o.key() != l.key()) {
             // Count the frame as shown only once its picture was read: the file may be mid-replace; retry next tick.
-            let Some(f) = decode(&s.wic, &dir.join(live_file(l.frame, true))) else { continue };
+            let f = match decode(&s.wic, &dir.join(live_file(l.frame, true))) {
+                Decoded::Frame(f) => f,
+                Decoded::NotYet => continue,
+                Decoded::Refused => {
+                    // Not read again, and no news of that session: another one's is taken.
+                    (s.sources[i].frame, s.sources[i].seen) = (l.key(), None);
+                    continue;
+                }
+            };
             s.frame = Some(f);
             s.sources[i].frame = l.key();
         }
@@ -618,13 +629,30 @@ fn frame_len(w: u32, h: u32) -> Option<usize> {
     (w as usize).checked_mul(h as usize)?.checked_mul(4)
 }
 
-fn decode(wic: &IWICImagingFactory, path: &std::path::Path) -> Option<Frame> {
+/// A frame's file, read.
+enum Decoded {
+    Frame(Frame),
+    /// Not there or not readable just now (a frame is announced a moment before its file is in place): try again.
+    NotYet,
+    /// Read, and not a picture that is shown (too big a file, not a JPEG, no size or too big a size): it never
+    /// becomes one, so it is not read again.
+    Refused,
+}
+
+fn decode(wic: &IWICImagingFactory, path: &std::path::Path) -> Decoded {
     // The file is the agent desktop's (a Sandbox guest can write anything there): read up to a limit, given to
     // the JPEG decoder only (not to whichever codec of this PC claims the file), and no bigger than a screen.
-    let raw = doppel_proto::read_capped(path, doppel_proto::PICTURE_MAX).ok()?;
+    match doppel_proto::read_capped(path, doppel_proto::PICTURE_MAX) {
+        Ok(raw) => decode_jpeg(wic, &raw).map_or(Decoded::Refused, Decoded::Frame),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Decoded::Refused,
+        Err(_) => Decoded::NotYet,
+    }
+}
+
+fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
     unsafe {
         let stream = wic.CreateStream().ok()?;
-        stream.InitializeFromMemory(&raw).ok()?;
+        stream.InitializeFromMemory(raw).ok()?;
         let dec = wic.CreateDecoder(&GUID_ContainerFormatJpeg, std::ptr::null()).ok()?;
         dec.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
@@ -1046,11 +1074,12 @@ mod tests {
         bmp.resize(54, 0);
         bmp.extend([0, 0, 255, 0]);
         std::fs::write(&path, &bmp).unwrap();
-        assert!(decode(&wic, &path).is_none());
+        assert!(matches!(decode(&wic, &path), Decoded::Refused));
         std::fs::write(&path, b"not a picture").unwrap();
-        assert!(decode(&wic, &path).is_none());
+        assert!(matches!(decode(&wic, &path), Decoded::Refused));
+        // Not there (yet): tried again, not refused.
         let _ = std::fs::remove_file(&path);
-        assert!(decode(&wic, &path).is_none());
+        assert!(matches!(decode(&wic, &path), Decoded::NotYet));
     }
 
     #[test]

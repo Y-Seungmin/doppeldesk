@@ -13,6 +13,35 @@ pub struct Mailbox {
     seq: u64,
     /// Requests the host stopped waiting for (seq, what it was): their replies, if they come, are reported later.
     late: Vec<(u64, String)>,
+    /// The request `inbox.json` holds now (its seq). Held while that file is written, by a new request and by the
+    /// blanking of an answered one, so the blanking can never land on a newer request.
+    current: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+/// How often and how long the blanking of an answered request is tried again when the file could not be written
+/// (someone holds it open): a minute, or until the next request, which overwrites it anyway.
+const BLANK_PAUSE: Duration = Duration::from_millis(250);
+const BLANK_TRIES: u32 = 240;
+
+/// Leave nothing of the answered request `seq` in the inbox file (`doppel_proto::answered_inbox`). When the file
+/// cannot be written now, it is tried again in the background until it worked or another request was written.
+fn blank_answered(path: PathBuf, current: std::sync::Arc<std::sync::Mutex<u64>>, seq: u64, sent_ms: u64, pause: Duration) {
+    let raw = doppel_proto::answered_inbox(seq, sent_ms);
+    // True when there is nothing left to do: blanked, or the file holds a newer request.
+    let once = move || {
+        let cur = current.lock().unwrap_or_else(|e| e.into_inner());
+        *cur != seq || write_in_place(&path, &raw).is_ok()
+    };
+    if !once() {
+        std::thread::spawn(move || {
+            for _ in 0..BLANK_TRIES {
+                std::thread::sleep(pause);
+                if once() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// How many timed-out requests are watched for a late reply.
@@ -42,7 +71,7 @@ impl Mailbox {
             }
         }
         std::fs::write(dir.join(CTL_NAME), encode_control(&Control::default())?).map_err(|e| e.to_string())?;
-        Ok(Mailbox { dir, seq: 0, late: Vec::new() })
+        Ok(Mailbox { dir, seq: 0, late: Vec::new(), current: Default::default() })
     }
 
     pub fn dir(&self) -> &Path {
@@ -71,18 +100,23 @@ impl Mailbox {
         self.seq += 1;
         let expires_ms = doppel_proto::now_ms() + deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
         let raw = encode_inbox(&Request { seq: self.seq, expires_ms, action })?;
-        write_in_place(&self.dir.join(INBOX_NAME), &raw).map_err(|e| format!("inbox: {e}"))?;
+        let sent_ms = doppel_proto::now_ms();
+        {
+            let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            write_in_place(&self.dir.join(INBOX_NAME), &raw).map_err(|e| format!("inbox: {e}"))?;
+            *cur = self.seq;
+        }
         let res = self.dir.join(response_name(self.seq));
         loop {
             if let Some(read) = reply_file(&res) {
                 let _ = std::fs::remove_file(&res);
-                // The guest has read the request: what it carried (a text to type, a value for a box) does not stay
-                // in the file until the next request. A blank file is no request to the guest.
-                let _ = write_in_place(&self.dir.join(INBOX_NAME), &[b' '; doppel_proto::INBOX_LEN]);
                 let r: Response = serde_json::from_slice(&read?).map_err(|e| format!("bad reply: {e}"))?;
                 if r.seq != self.seq {
                     return Err(format!("reply {} does not match request {}", r.seq, self.seq));
                 }
+                // The guest has read this request (the reply is to it): what it carried (a text to type, a value
+                // for a box) does not stay in the file until the next request.
+                blank_answered(self.dir.join(INBOX_NAME), self.current.clone(), self.seq, sent_ms, BLANK_PAUSE);
                 // What the person did while they had the desktop (the guest repeats it until the agent acted). Also
                 // from a reply that came too late: the guest may have counted that request as the agent acting.
                 if let Some(n) = r.data.get("person").and_then(|n| n.as_str()) {
@@ -181,6 +215,42 @@ pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answered_request_is_blanked_also_when_the_file_was_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::{Arc, Mutex};
+        let path = std::env::temp_dir().join(format!("doppel-blank-{}.json", std::process::id()));
+        let secret = doppel_proto::encode_inbox(&doppel_proto::Request { seq: 3, expires_ms: 0, action: Action::SetValue { target: "@1.1".into(), value: "hunter2".into() } }).unwrap();
+        let holds = |what: &str| std::fs::read_to_string(&path).unwrap().contains(what);
+        // Written at once when nobody holds the file.
+        std::fs::write(&path, &secret).unwrap();
+        blank_answered(path.clone(), Arc::new(Mutex::new(3)), 3, 1_000, Duration::from_millis(20));
+        assert!(!holds("hunter2") && holds(r#""seq":3,"sent_ms":1000"#));
+        // Held open by someone who lets nobody write: tried again until it is let go.
+        std::fs::write(&path, &secret).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&path).unwrap();
+        blank_answered(path.clone(), Arc::new(Mutex::new(3)), 3, 1_000, Duration::from_millis(20));
+        assert!(holds("hunter2"), "could not be written yet");
+        drop(held);
+        let t = Instant::now();
+        while holds("hunter2") && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!holds("hunter2"), "blanked once the file was free");
+        // A newer request written meanwhile is never blanked: neither at once nor by the tries in the background.
+        let newer = doppel_proto::encode_inbox(&doppel_proto::Request { seq: 4, expires_ms: 0, action: Action::Key { keys: "ctrl+end".into() } }).unwrap();
+        std::fs::write(&path, &newer).unwrap();
+        blank_answered(path.clone(), Arc::new(Mutex::new(4)), 3, 1_000, Duration::from_millis(20));
+        let current = Arc::new(Mutex::new(3));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&path).unwrap();
+        blank_answered(path.clone(), current.clone(), 3, 1_000, Duration::from_millis(20));
+        *current.lock().unwrap() = 4; // the next request went out
+        drop(held);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(holds("ctrl+end"));
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// No guest: a click times out, its reply shows up afterwards, and the next request turns it into a note.
     #[tokio::test]

@@ -424,18 +424,21 @@ fn scan(local: &Path) -> Vec<Session> {
         if !server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) {
             continue;
         }
-        let beat = modified(&dir.join(doppel_proto::GUEST_ALIVE_NAME)).and_then(|t| SystemTime::now().duration_since(t).ok());
+        let beat = crate::view::beat_modified(&dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
         if !beat.is_some_and(|age| age < GUEST_GONE) {
             continue;
         }
         let client = read_small(&dir.join(doppel_proto::AGENT_NAME));
         let named = !client.trim().is_empty();
         let (agent, colour) = agent_style(&client);
-        // The idle inbox is written before the helper starts: only a later write is an action.
-        let idle = modified(&dir.join(doppel_proto::INBOX_NAME))
-            .filter(|t| *t > ready)
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map(|d| d.as_millis() as u64);
+        // When the agent last acted, from what the inbox holds (`acted_ms`), not from when the file was written:
+        // the host writes it again when a request was answered, to leave nothing of the request there.
+        let inbox = dir.join(doppel_proto::INBOX_NAME);
+        let written = modified(&inbox).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+        let idle = doppel_proto::read_capped(&inbox, doppel_proto::SMALL_MAX)
+            .ok()
+            .and_then(|raw| acted_ms(&raw, written))
+            .map(|t| doppel_proto::now_ms().saturating_sub(t));
         let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
         let hold = crate::view::read_alive(&dir).and_then(|a| a.hold);
         out.push(Session { dir, backend, agent, colour, idle, named, ready, hold });
@@ -456,6 +459,17 @@ fn is_doppel(pid: u32) -> bool {
         let file = path.rsplit('\\').next().unwrap_or(&path);
         ok && file.starts_with("doppel") && file.ends_with(".exe")
     }
+}
+
+/// When the request in the inbox file was sent (unix ms), from what the file holds. A request in flight (it names
+/// an action) was sent when the file was written (`written_ms`); an answered one is left with the time it had been
+/// sent at (`doppel_proto::answered_inbox`). None: no request yet (the file made at the start has number 0), or
+/// not a file of ours.
+fn acted_ms(raw: &[u8], written_ms: Option<u64>) -> Option<u64> {
+    let text = String::from_utf8_lossy(raw);
+    let v: serde_json::Value = serde_json::from_str(text.trim_matches(|c: char| c == '\0' || c.is_whitespace())).ok()?;
+    v.get("seq").and_then(|s| s.as_u64()).filter(|s| *s > 0)?;
+    if v.get("action").is_some() { written_ms } else { v.get("sent_ms").and_then(|t| t.as_u64()) }
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -699,6 +713,14 @@ mod tests {
         assert_eq!(tip(&[busy.clone(), a.clone()]), "doppeldesk · 세션 2개, 사람을 기다리는 세션 1개");
         assert_eq!(call_notice(&[&a, &a]).0, "에이전트 2개가 부름");
         assert_eq!(notice_flags(true), NIIF_INFO, "a call is shown in quiet time too");
+        // When the agent last acted: a request in flight counts from when the file was written, an answered one
+        // from when it had been sent (the file was written again at the answer), the first file of a session not.
+        let request = doppel_proto::encode_inbox(&doppel_proto::Request { seq: 3, expires_ms: 0, action: doppel_proto::Action::ListWindows }).unwrap();
+        assert_eq!(acted_ms(&request, Some(5_000)), Some(5_000));
+        assert_eq!(acted_ms(&doppel_proto::answered_inbox(3, 4_000), Some(25_000)), Some(4_000));
+        assert_eq!(acted_ms(&doppel_proto::answered_inbox(0, 4_000), Some(25_000)), None);
+        assert_eq!(acted_ms(&[b' '; 4096], Some(25_000)), None);
+        assert_eq!(acted_ms(b"not json", Some(25_000)), None);
         assert_eq!(notice_flags(false), NIIF_INFO | NIIF_RESPECT_QUIET_TIME);
         // A call in the same scan as news of a new session: the news waits, it is not dropped.
         assert!(held_back(true, true));

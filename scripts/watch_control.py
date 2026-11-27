@@ -69,6 +69,7 @@ def lparam(x, y):
     return (y << 16) | (x & 0xFFFF)
 
 
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 PW_FORM = r"""Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form; $f.Text = 'pw form'; $f.Width = 400; $f.Height = 220
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(1000, 500)
@@ -176,6 +177,26 @@ try:
     check("set_value: a password box's value is in no file", told.get("hunter2-secret") and not told["hunter2-secret"][0] and not told["hunter2-secret"][1], str(told.get("hunter2-secret")))
     check("set_value: a value that was refused is in no file", told.get("refused-value-3") and told["refused-value-3"][0] and not told["refused-value-3"][1], str(told.get("refused-value-3")))
     c.call("window", action="close", window="pw form")
+    # The same in a browser page: a plain input is told (it must not be taken for a password box because the
+    # browser says nothing), a password input is not.
+    import tempfile
+    work = tempfile.mkdtemp(prefix="doppel-watch-")
+    page = os.path.join(work, "pw.html")
+    open(page, "w", encoding="utf-8").write('<!doctype html><title>pw page</title><input aria-label="plain box"><input type=password aria-label="secret box">')
+    c.call("launch", command=EDGE, args=["--inprivate", "--user-data-dir=" + os.path.join(work, "edge"), "--no-first-run", "--no-default-browser-check", "--window-size=700,400", "file:///" + page.replace("\\", "/")])
+    wait(lambda: any("pw page" in t for t in titles()) or None, 30)
+    def box(name):
+        m = re.search(r'(@\d+\.\d+) Edit "%s"' % name, c.call("ui_tree", window="pw page")[0]["content"][0]["text"])
+        return m and m.group(1)
+    wait(lambda: box("secret box"), 15)
+    web = {}
+    for name, value in (("plain box", "web-plain-4"), ("secret box", "web-secret-5")):
+        r = c.call("set_value", ref=box(name), value=value)[0]
+        time.sleep(0.8)
+        web[value] = (r.get("isError"), [n for n in os.listdir(mb) if n.endswith(".json") and value in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")])
+    check("set_value in a browser: a plain input's value is told", web["web-plain-4"] == (None, ["live-jpeg.json"]) or web["web-plain-4"] == (False, ["live-jpeg.json"]), str(web["web-plain-4"]))
+    check("set_value in a browser: a password input's value is in no file", not web["web-secret-5"][0] and not web["web-secret-5"][1], str(web["web-secret-5"]))
+    c.call("window", action="close", window="pw page")
 
     # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
     c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up
