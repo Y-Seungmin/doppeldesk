@@ -3,7 +3,6 @@
 //! and stacked back to front.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -60,17 +59,20 @@ fn grab() -> windows::core::Result<(u32, u32, Vec<u8>)> {
 /// PW_RENDERFULLCONTENT (2) is needed for Chromium and other DirectComposition windows, which are black otherwise.
 /// A DPI-unaware window prints at its unscaled size, so that picture is stretched to the window's real size.
 /// A window PrintWindow cannot draw at all (an overlay without a GDI surface) comes back entirely black and is
-/// left out, and is not drawn again for a while (`still_blank`). The system's input indicator is never drawn
-/// (`not_pictured`).
-fn grab_windows() -> windows::core::Result<(u32, u32, Vec<u8>)> {
+/// left out. The system's input indicator is never drawn (`not_pictured`).
+///
+/// `for_viewers`: the pictures the viewer loop takes one after another. Only there a window that came out black
+/// is not drawn again for a while (`still_blank`). A picture the agent asked for, or one `wait_for` compares,
+/// draws every window every time: a window that was black a moment ago may be moving now.
+fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
-    SURFACES.with_borrow_mut(|(canvas, scratch)| unsafe {
+    // Nothing here is shared with another thread: a window that hangs in PrintWindow holds up this picture only.
+    KEPT.with_borrow_mut(|Kept { canvas, scratch, blank }| unsafe {
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let system_dpi = GetDpiForSystem();
         let no_surface = || windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("no drawing surface of {w}x{h}"));
         let canvas = Surface::fit(canvas, w, h, true).ok_or_else(no_surface)?;
         let windows = crate::windows_list::visible(false);
-        let mut blank = BLANK.lock().unwrap_or_else(|e| e.into_inner());
         blank.retain(|b| windows.iter().any(|h| h.0 as usize == b.0));
         // What will be drawn, front to back: the window, its rectangle, the visible frame inside it (the window
         // rect includes the invisible resize border; only the frame is copied), and whether it hides what is
@@ -91,7 +93,7 @@ fn grab_windows() -> windows::core::Result<(u32, u32, Vec<u8>)> {
             }
             let rect = [r.left, r.top, r.right, r.bottom];
             let seen = blank.iter().find(|b| b.0 == hwnd.0 as usize);
-            if still_blank(seen.map(|b| (b.1, b.2.elapsed())), rect) {
+            if for_viewers && still_blank(seen.map(|b| (b.1, b.2.elapsed())), rect) {
                 continue;
             }
             let mut f = r;
@@ -101,44 +103,51 @@ fn grab_windows() -> windows::core::Result<(u32, u32, Vec<u8>)> {
         }
         let on_screen = |f: &RECT| [f.left.max(0), f.top.max(0), f.right.min(w), f.bottom.min(h)];
         let mut behind = hidden_behind(&plan.iter().map(|(_, _, f, solid)| (on_screen(f), *solid)).collect::<Vec<_>>());
-        // Twice at most: when a window counted on to hide others drew nothing, once more with every window drawn.
+        // Windows that came out black in this picture: not drawn a second time in it.
+        let mut black_now = vec![false; plan.len()];
+        // Twice at most: when a window counted on to hide others did not get onto the canvas, once more with
+        // every window drawn.
         loop {
             let brush = CreateSolidBrush(COLORREF(0x0030_2a24)); // BGR: a dark slate background
             FillRect(canvas.dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
             let _ = DeleteObject(brush.into());
             let mut let_down = false;
             for (i, (hwnd, r, f, solid)) in plan.iter().enumerate().rev() {
-                if behind[i] {
+                if behind[i] || black_now[i] {
                     continue;
                 }
                 let (id, rect) = (hwnd.0 as usize, [r.left, r.top, r.right, r.bottom]);
                 let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-                // One surface for every window, as large as the largest so far. What the last window left on it
-                // is wiped: a window that draws nothing must read as black.
-                let Some(win) = Surface::fit(scratch, ww, wh, false) else {
-                    let_down |= *solid;
-                    continue;
-                };
-                let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
-                let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
-                let black = win.all_black(ww, wh);
-                blank.retain(|b| b.0 != id);
-                if printed && black {
-                    blank.push((id, rect, Instant::now()));
-                }
-                if !printed || black {
-                    let_down |= *solid;
-                    continue;
-                }
+                // A DPI-unaware window prints at its unscaled size; that picture is stretched to the frame.
                 let window_dpi = GetDpiForWindow(*hwnd);
                 let k = if window_dpi > 0 && window_dpi != system_dpi { window_dpi as f64 / system_dpi as f64 } else { 1.0 };
                 let s = |v: i32| (v as f64 * k).round() as i32; // physical -> the window's own pixels
                 let (fw, fh) = (f.right - f.left, f.bottom - f.top);
-                if k == 1.0 {
-                    let _ = BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), f.left - r.left, f.top - r.top, SRCCOPY);
-                } else {
-                    let _ = StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), s(f.left - r.left), s(f.top - r.top), s(fw), s(fh), SRCCOPY);
+                let (sx, sy) = (s(f.left - r.left), s(f.top - r.top));
+                // One surface for every window. All of it that is drawn on or copied from is wiped first (with
+                // another scale the part copied can reach past the window's own size): a window that draws
+                // nothing must read as black, and nothing of the window before may get into this one.
+                let (need_w, need_h) = (ww.max(sx.saturating_add(s(fw))), wh.max(sy.saturating_add(s(fh))));
+                let Some(win) = Surface::fit(scratch, need_w, need_h, false) else {
+                    let_down |= *solid;
+                    continue;
+                };
+                let _ = PatBlt(win.dc, 0, 0, need_w, need_h, BLACKNESS);
+                let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
+                let black = win.all_black(ww, wh);
+                blank.retain(|b| b.0 != id);
+                if printed && black {
+                    black_now[i] = true;
+                    if for_viewers {
+                        blank.push((id, rect, Instant::now()));
+                    }
                 }
+                let copied = printed && !black && if k == 1.0 {
+                    BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), f.left - r.left, f.top - r.top, SRCCOPY).is_ok()
+                } else {
+                    StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), sx, sy, s(fw), s(fh), SRCCOPY).as_bool()
+                };
+                let_down |= *solid && !copied;
             }
             if !(let_down && behind.contains(&true)) {
                 break;
@@ -192,14 +201,27 @@ struct Surface {
     h: i32,
 }
 
-thread_local! {
-    /// The screen's canvas and the surface windows are drawn on, of the thread that takes pictures.
-    static SURFACES: std::cell::RefCell<(Option<Surface>, Option<Surface>)> = const { std::cell::RefCell::new((None, None)) };
+/// What a thread that takes pictures keeps between them.
+#[derive(Default)]
+struct Kept {
+    /// The screen's canvas.
+    canvas: Option<Surface>,
+    /// The surface windows are drawn on, one after another.
+    scratch: Option<Surface>,
+    /// Windows that came out all black in a picture for the viewers: the window, its rectangle then, and when.
+    blank: Vec<(usize, [i32; 4], Instant)>,
 }
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(Kept::default());
+}
+
+/// The most pixels a surface may have.
+const SURFACE_MAX: i64 = 16_384 * 16_384;
 
 impl Surface {
     unsafe fn new(w: i32, h: i32) -> Option<Surface> {
-        if w <= 0 || h <= 0 || (w as i64) * (h as i64) > 16_384 * 16_384 {
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) > SURFACE_MAX {
             return None;
         }
         let info = BITMAPINFO {
@@ -236,8 +258,10 @@ impl Surface {
     unsafe fn fit(slot: &mut Option<Surface>, w: i32, h: i32, exact: bool) -> Option<&Surface> {
         let fits = |s: &Surface| if exact { (s.w, s.h) == (w, h) } else { s.w >= w && s.h >= h };
         if !slot.as_ref().is_some_and(fits) {
+            // Large enough for the last one too, so two windows drawn in turn do not make it anew each time; but
+            // only what was asked for when both together would be too much (a very wide and a very tall window).
             let (w, h) = match slot.as_ref() {
-                Some(s) if !exact => (w.max(s.w), h.max(s.h)),
+                Some(s) if !exact && (w.max(s.w) as i64) * (h.max(s.h) as i64) <= SURFACE_MAX => (w.max(s.w), h.max(s.h)),
                 _ => (w, h),
             };
             *slot = None; // free the old one first
@@ -279,12 +303,9 @@ fn not_pictured(class: &str) -> bool {
     matches!(class, "UAC Input Indicator" | "UAC_InputIndicatorOverlayWnd")
 }
 
-/// How long a window that came out all black is not drawn again. Drawing it costs as much as any window, every
-/// frame, for nothing.
+/// How long a window that came out all black is not drawn again in the viewers' pictures. Drawing it costs as
+/// much as any window, every frame, for nothing.
 const BLANK_FOR: Duration = Duration::from_secs(1);
-
-/// Windows that came out all black: the window, its rectangle then, and when that was seen.
-static BLANK: Mutex<Vec<(usize, [i32; 4], Instant)>> = Mutex::new(Vec::new());
 
 /// Whether a window is left out without drawing it: it came out all black less than `BLANK_FOR` ago, in the same
 /// place and size. Never for longer: a window that starts to show something is back within that time, and at
@@ -320,7 +341,12 @@ unsafe fn read_bitmap(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> windows::core::R
 /// Capture, optionally downscale, and write a JPEG to `path`. COM must be initialised on this thread.
 /// The whole agent desktop as top-down BGRA. `hidden`: composed from PrintWindow instead of copied from the screen.
 pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
-    if hidden { grab_windows() } else { grab() }
+    if hidden { grab_windows(false) } else { grab() }
+}
+
+/// `grab_screen` for the viewer loop's stream of pictures (see `grab_windows`).
+pub fn grab_screen_for_viewers(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+    if hidden { grab_windows(true) } else { grab() }
 }
 
 /// A part of the screen to return: the rectangle (x, y, w, h, screen pixels) and, when clamping changed it, the one
@@ -528,6 +554,18 @@ mod crop_tests {
             // Larger one way: a new one that holds both. Exact: just that size.
             assert_eq!(Surface::fit(&mut slot, 50, 10, false).map(|s| (s.w, s.h)), Some((50, 30)));
             assert_eq!(Surface::fit(&mut slot, 20, 20, true).map(|s| (s.w, s.h)), Some((20, 20)));
+            // A very wide window, then a very tall one: each fits by itself, both together would be too large.
+            assert_eq!(Surface::fit(&mut slot, 20_000, 600, false).map(|s| (s.w, s.h)), Some((20_000, 600)));
+            assert_eq!(Surface::fit(&mut slot, 600, 20_000, false).map(|s| (s.w, s.h)), Some((600, 20_000)));
+            assert_eq!(Surface::fit(&mut slot, 700, 100, false).map(|s| (s.w, s.h)), Some((700, 20_000)));
+            // What is copied from a surface that was wiped as far as it is copied has nothing of the window before.
+            let brush = CreateSolidBrush(COLORREF(0x0000_ff00));
+            let s = Surface::fit(&mut slot, 8, 4, true).unwrap();
+            FillRect(s.dc, &RECT { left: 0, top: 0, right: 8, bottom: 4 }, brush);
+            let _ = DeleteObject(brush.into());
+            assert!(!s.all_black(8, 4));
+            let _ = PatBlt(s.dc, 0, 0, 6, 3, BLACKNESS); // a 4 x 2 window copied at 1.5: 6 x 3
+            assert!(s.all_black(6, 3) && !s.all_black(7, 3) && !s.all_black(6, 4));
             assert!(Surface::fit(&mut slot, 0, 20, true).is_none() && Surface::fit(&mut slot, 100_000, 100_000, false).is_none());
         }
     }

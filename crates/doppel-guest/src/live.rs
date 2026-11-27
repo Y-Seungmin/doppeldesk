@@ -44,17 +44,17 @@ pub fn input_ran() {
     INPUT.1.notify_all();
 }
 
-/// The time between two pictures for a window viewer, and the loop's rest after a round that `took` that long.
-/// While a person has control and the round itself took a picture's time (a capture takes longer than the
-/// interval), there is no rest: the system's timer makes even a 2 ms rest some 15 ms, added to every frame
-/// (measured 2026-11-27: 79 ms a frame where the work was 62).
-fn pace(held: bool, took: Duration) -> (Duration, Duration) {
+/// The time between two pictures for a window viewer, and the loop's rest after a round. While a person has
+/// control there is no rest after a round that took a picture (`pictured`): the system's timer makes even a 2 ms
+/// rest some 15 ms, added to every frame (measured 2026-11-27: 79 ms a frame where the work was 62).
+fn pace(held: bool, pictured: bool) -> (Duration, Duration) {
     match held {
-        true if took >= JPEG_INTERVAL_HELD => (JPEG_INTERVAL_HELD, Duration::ZERO),
+        true if pictured => (JPEG_INTERVAL_HELD, Duration::ZERO),
         true => (JPEG_INTERVAL_HELD, REST_HELD),
         false => (JPEG_INTERVAL, REST),
     }
 }
+
 const JPEG_QUALITY: u8 = 82;
 /// Frame pictures kept on disk (`live_file`).
 const KEEP_FRAMES: u64 = 3;
@@ -72,16 +72,20 @@ pub fn run(dir: std::path::PathBuf, hidden: bool) {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // WIC
     }
     let mut viewers = [Viewer { jpeg: false, ..Default::default() }, Viewer { jpeg: true, ..Default::default() }];
+    // The window viewer first in the round after the person's input was run: its picture is the one waited for.
+    let mut window_first = false;
     loop {
-        let t0 = Instant::now();
-        for v in &mut viewers {
-            v.tick(&dir, hidden);
+        let order = if window_first { [1, 0] } else { [0, 1] };
+        let mut pictured = false;
+        for i in order {
+            pictured |= viewers[i].tick(&dir, hidden);
         }
         // Rest, or less when the person's input was run meanwhile: then the window viewer's picture is due now.
-        let rest = pace(HELD.load(Ordering::Relaxed), t0.elapsed()).1;
+        let rest = pace(HELD.load(Ordering::Relaxed), pictured).1;
         let ran = INPUT.0.lock().unwrap_or_else(|e| e.into_inner());
         let (mut ran, _) = INPUT.1.wait_timeout_while(ran, rest, |ran| !*ran).unwrap_or_else(|e| e.into_inner());
-        if std::mem::take(&mut *ran) {
+        window_first = std::mem::take(&mut *ran);
+        if window_first {
             viewers[1].last_capture = None;
         }
     }
@@ -121,9 +125,10 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn tick(&mut self, dir: &Path, hidden: bool) {
+    /// One look for this kind of viewer. True when a picture of the screen was taken (or tried).
+    fn tick(&mut self, dir: &Path, hidden: bool) -> bool {
         let now = Instant::now();
-        let Some(v) = self.gather(dir, now) else { return };
+        let Some(v) = self.gather(dir, now) else { return false };
         let action = { let a = last(); (a.n > 0).then(|| a.clone()) };
         if action != self.meta.action && self.frame > 0 {
             self.meta.action = action.clone();
@@ -131,12 +136,12 @@ impl Viewer {
                 self.meta.action = None; // try again next tick
             }
         }
-        let interval = if v.jpeg { pace(HELD.load(Ordering::Relaxed), Duration::ZERO).0 } else { FRAME_INTERVAL };
+        let interval = if v.jpeg { pace(HELD.load(Ordering::Relaxed), false).0 } else { FRAME_INTERVAL };
         if self.last_capture.is_some_and(|t| now - t < interval) {
-            return;
+            return false;
         }
         self.last_capture = Some(now);
-        let Ok((sw, sh, px)) = capture::grab_screen(hidden) else { return };
+        let Ok((sw, sh, px)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let (w, h) = sixel::fit(sw, sh, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
         (w, h, v.jpeg).hash(&mut hasher);
@@ -149,7 +154,7 @@ impl Viewer {
         }
         let hash = hasher.finish();
         if hash == self.last_hash {
-            return; // nothing moved: the viewer keeps showing the last frame
+            return true; // nothing moved: the viewer keeps showing the last frame
         }
         let name = live_file(self.frame + 1, v.jpeg);
         let tmp = dir.join(format!(".tmp-{name}"));
@@ -158,7 +163,7 @@ impl Viewer {
             None => capture::encode_jpeg(&tmp, sw, sh, &px, (w, h), JPEG_QUALITY).is_ok(),
         } && std::fs::rename(&tmp, dir.join(&name)).is_ok();
         if !written {
-            return; // try again on the next tick
+            return true; // try again on the next tick
         }
         self.frame += 1;
         // Keep the last few pictures: a viewer that just read live.json may still be opening one of them.
@@ -170,6 +175,7 @@ impl Viewer {
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };
+        true
     }
 
     /// What the viewers of this kind ask for together, or None when none is watching. Window viewers scale the
@@ -245,14 +251,12 @@ mod tests {
     #[test]
     fn pictures_come_faster_while_a_person_has_control() {
         let ms = Duration::from_millis;
-        assert_eq!(pace(false, ms(0)), (ms(100), ms(20)));
-        assert_eq!(pace(false, ms(500)), (ms(100), ms(20)), "the agent's own pace does not change");
-        // Nothing to do in the round (no viewer, a still screen that was not due): a short rest, not a spin.
-        assert_eq!(pace(true, ms(0)), (ms(33), ms(2)));
-        assert_eq!(pace(true, ms(32)), (ms(33), ms(2)));
-        // The round took a picture: the next one starts at once.
-        assert_eq!(pace(true, ms(33)), (ms(33), ms(0)));
-        assert_eq!(pace(true, ms(60)), (ms(33), ms(0)));
+        assert_eq!(pace(false, false), (ms(100), ms(20)));
+        assert_eq!(pace(false, true), (ms(100), ms(20)), "the agent's own pace does not change");
+        // Nothing to do in the round (no viewer, or no picture due yet): a short rest, not a spin.
+        assert_eq!(pace(true, false), (ms(33), ms(2)));
+        // The round took a picture, however fast: the next round starts at once.
+        assert_eq!(pace(true, true), (ms(33), ms(0)));
     }
 
     #[test]
