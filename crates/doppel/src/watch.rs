@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
     SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
-    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    DestroyWindow, IsWindow, PostMessageW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, w};
 
@@ -363,6 +363,8 @@ pub fn run() -> Result<(), String> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(Some(hwnd), 1, 33, None);
         let raw = hwnd.0 as isize;
+        WINDOW.store(raw, std::sync::atomic::Ordering::Relaxed);
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ends), true);
         std::thread::spawn(move || watch_files(raw));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -373,9 +375,64 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// The window, for `console_ends` (0: none yet).
+static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The console this was started in is closed, or ctrl+c / ctrl+break came: the window is closed as by its own
+/// button (so a control is handed back), and waited for at most a second; then the process ends as it would have.
+unsafe extern "system" fn console_ends(_kind: u32) -> windows::core::BOOL {
+    let hwnd = HWND(WINDOW.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
+    unsafe {
+        if !hwnd.0.is_null() && PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+            for _ in 0..100 {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    false.into()
+}
+
+/// The person leaves control: the desktop is handed back to the agent with the next thing sent.
+fn leave(ctl: &mut Ctl) {
+    ctl.on = false;
+    ctl.say.turn(false);
+    ctl.pending.clear();
+    ctl.press = None;
+    ctl.problem = None;
+}
+
+/// The window is closed. A person in control hands the desktop back first, as with ctrl+]: without that the
+/// guest only notices the silence, and the agent is told "their viewer went away without handing back" (the
+/// second test together, 2026-11-27). The hand-back waits for the answer to a batch still out, half a second
+/// at most: closing is not held up by a guest that does not answer.
+fn hand_back_on_close(s: &mut State) {
+    if s.ctl.on {
+        leave(&mut s.ctl);
+    }
+    let until = Instant::now() + Duration::from_millis(500);
+    while s.ctl.say.release && s.ctl.problem.is_none() && Instant::now() < until {
+        control_tick(s);
+        if s.ctl.say.release {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CLOSE => {
+                STATE.with_borrow_mut(|s| {
+                    if let Some(s) = s.as_mut() {
+                        hand_back_on_close(s);
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
             WM_TIMER | WM_FILES_CHANGED => {
                 let changed = STATE.with_borrow_mut(|s| s.as_mut().map(|s| tick(s, hwnd)).unwrap_or(false));
                 // The next notice is let in only now that this one was handled: notices that keep coming cannot
@@ -627,12 +684,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 == 0xDD && ctrl {
         // Ctrl+]: control only a session on screen that names itself (older helpers do not check where input goes).
         if s.ctl.on {
-            // Leaving control hands the desktop back to the agent.
-            s.ctl.on = false;
-            s.ctl.say.turn(false);
-            s.ctl.pending.clear();
-            s.ctl.press = None;
-            s.ctl.problem = None;
+            leave(&mut s.ctl);
         } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
             s.ctl.on = true;
             s.ctl.say.turn(true);

@@ -131,6 +131,43 @@ def edge(c):
     c.call("scroll", x=press[0], y=press[1] + 300, dy=10)
     check("edge: scroll", wait(lambda: (page_state(c) or {}).get("y", 0) > 0, 5), "y=%s" % (page_state(c) or {}).get("y"))
     shot(c, "edge-2-after")
+    # A browser behind another window comes to the front, by `window front` and by a click on what shows of it
+    # (Windows does not move it to the top on a desktop without input: the others are put behind it).
+    first = lambda: windows(c)[0]["title"]
+    c.call("launch", command="cmd.exe", args=["/k", "title dd in front"])
+    check("edge: (a console opens in front of it)", wait(lambda: first() == "dd in front", 10), first())
+    r, _ = c.call("window", window="dd-test", action="front")
+    check("edge: window front brings it in front of the console", not r.get("isError") and "dd-test" in first(), r["content"][0]["text"][:90])
+    c.call("window", window="dd in front", action="front")
+    e, con = find_window(c, "dd-test"), find_window(c, "dd in front")
+    below = (e["x"] + e["w"] // 2, max(e["y"] + e["h"] - 40, con["y"] + con["h"] + 10))
+    check("edge: (the console is in front again, and Edge shows below it)", first() == "dd in front" and below[1] < e["y"] + e["h"], "%s %s" % (first(), below))
+    r, _ = c.call("click", x=below[0], y=below[1])
+    came = wait(lambda: "dd-test" in first(), 5)
+    shot(c, "edge-3-clicked-to-front")
+    check("edge: a click on it brings it to the front", came, "%s | %s" % (first()[:30], " ".join(r["content"][0]["text"][:200].split())))
+    # A standard title bar takes no mouse message on the hidden desktop: the guest moves, maximizes and minimizes.
+    # Edge is over the console now: a press where the console's title bar is would be Edge's.
+    e, con = find_window(c, "dd-test"), find_window(c, "dd in front")
+    c.call("window", window="dd in front", action="front")
+    check("console: (in front again, having been under Edge)", wait(lambda: first() == "dd in front", 5),
+          "edge %s console %s" % ((e["x"], e["y"], e["w"], e["h"]), (con["x"], con["y"], con["w"], con["h"])))
+    grip = (con["x"] + con["w"] // 2, con["y"] + 18)
+    c.call("drag", from_x=grip[0], from_y=grip[1], to_x=grip[0] + 70, to_y=grip[1] + 50)
+    moved = wait(lambda: (lambda w: w and (w["x"], w["y"], w["w"], w["h"]) == (con["x"] + 70, con["y"] + 50, con["w"], con["h"]))(find_window(c, "dd in front")), 5)
+    check("console: a drag on its title bar moves the window", moved, str(find_window(c, "dd in front")))
+    con = find_window(c, "dd in front")
+    c.call("click", x=con["x"] + con["w"] // 2, y=con["y"] + 18, double=True)
+    check("console: a double click on its title bar maximizes it", wait(lambda: find_window(c, "dd in front")["w"] > con["w"] + 100, 5), str(find_window(c, "dd in front")))
+    big = find_window(c, "dd in front")
+    c.call("click", x=big["x"] + big["w"] // 2, y=big["y"] + 18, double=True)
+    check("console: ... and another one puts it back", wait(lambda: find_window(c, "dd in front")["w"] == con["w"], 5), str(find_window(c, "dd in front")))
+    con = find_window(c, "dd in front")
+    c.call("click", x=con["x"] + con["w"] - 9 - 146, y=con["y"] + 18)  # the middle of the drawn button at 125%: the third from the right
+    check("console: a click on its minimize button minimizes it", wait(lambda: find_window(c, "dd in front")["minimized"], 5), str(find_window(c, "dd in front")))
+    c.call("window", window="dd in front", action="restore")
+    c.call("window", window="dd in front", action="close")
+    wait(lambda: find_window(c, "dd in front") is None, 5)
 
 
 def vscode(c):

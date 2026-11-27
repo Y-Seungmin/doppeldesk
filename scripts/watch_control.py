@@ -282,8 +282,35 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     r = c.call("hand_off", wait_s=8)[0]
     note = " ".join(x["text"] for x in r["content"])
     check("after another session ended, the one that asks is on screen again and its done button answers", "it is your turn again" in note and "come back to me" in note, note[:160])
+
+    # Closing the window while in control hands the desktop back, as ctrl+] does (second test together, 2026-11-27:
+    # the agent was told "their viewer went away without handing back"). By its own button, then by ctrl+break in
+    # the console it was started in (the same path as closing that console).
+    def closed_in_control(how, end):
+        global watch, h
+        with_ctrl(h, lambda: key(h, 0xDD))
+        time.sleep(1.0)
+        r = c.call("list_windows")[0]
+        held = r.get("isError") and "the person has control" in r["content"][0]["text"]
+        t0 = time.time()
+        end()
+        try:
+            watch.wait(5); gone = True
+        except subprocess.TimeoutExpired:
+            gone = False
+        r = c.call("hand_off")[0]
+        note = " ".join(x["text"] for x in r["content"])
+        check("%s while in control: the window ends and the desktop is handed back" % how,
+              held and gone and "handed it back" in note and "went away" not in note, "held %s, gone %s in %.1f s: %s" % (held, gone, time.time() - t0, note[:140]))
+
+    closed_in_control("the window's close button", lambda: u.PostMessageW(h, 0x10, 0, 0))  # WM_CLOSE
+    watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    h = wait(lambda: find_watch(watch.pid), 10)
+    time.sleep(2.5)  # the picture is on screen: control is taken only of a session shown
+    import signal
+    closed_in_control("ctrl+break in its console", lambda: os.kill(watch.pid, signal.CTRL_BREAK_EVENT))
 finally:
-    if watch:
+    if watch and watch.poll() is None:
         watch.terminate(); watch.wait(5)
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("watch control", "ok" if results and all(results) else "FAILED")

@@ -14,6 +14,7 @@ mod effects;
 mod clipboard;
 mod hidden_input;
 mod input;
+mod input_log;
 mod launch;
 mod refs;
 mod live;
@@ -257,9 +258,14 @@ fn main() {
                     if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
                         Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
                     } else if viewer_may(&a) {
+                        let what = input_log::on().then(|| input_log::describe(&a));
+                        hidden_input::forget_part();
                         let error = handle(&dir, 0, a, hidden, 0).error;
                         // After each one, not after the batch: a click followed by ten chords is seen after the click.
                         live::input_ran();
+                        if let Some(what) = what {
+                            input_log::line(&dir, &format!("{what} part={} -> {}", hidden_input::last_part(), error.as_deref().unwrap_or("done")));
+                        }
                         error
                     } else {
                         Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
@@ -274,6 +280,9 @@ fn main() {
                 turn_changed(&mut turns, &mut before, change);
             }
             publish(&dir, session, &turns);
+            if let Some(e) = &error {
+                input_log::line(&dir, &format!("batch of viewer {:x} answered with: {e}", c.viewer));
+            }
             ran_batch(&mut ctl_done, c.viewer, c.seq);
             let (holder, token) = turns.holder();
             let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token };

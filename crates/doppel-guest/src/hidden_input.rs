@@ -14,9 +14,9 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState};
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_FLAGS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
-    GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+    GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     PostMessageW, WS_EX_TRANSPARENT,
-    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW,
 };
 
 const WM_KEYDOWN: u32 = 0x100;
@@ -230,6 +230,53 @@ fn on_this_desktop(h: HWND) -> bool {
     crate::windows_list::visible(false).contains(&root)
 }
 
+/// What the last press was taken for (`frame_part`), for the record of the viewers' input; none: isize::MIN.
+static PART: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(isize::MIN);
+
+pub fn forget_part() {
+    PART.store(isize::MIN, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// "-" when nothing was pressed since `forget_part`, else the number WM_NCHITTEST gives that part.
+pub fn last_part() -> String {
+    match PART.load(std::sync::atomic::Ordering::Relaxed) {
+        isize::MIN => "-".to_string(),
+        n => n.to_string(),
+    }
+}
+
+/// What the top-level window `target` says the screen point (x, y) is of it (WM_NCHITTEST: its title bar, one
+/// of its buttons, a border, its client area). The client area (1) for a child control, which has no frame, and
+/// for a window that does not answer.
+fn frame_part(target: HWND, x: i32, y: i32) -> isize {
+    let part = frame_part_now(target, x, y);
+    // The first one of an input counts: where the press began.
+    let _ = PART.compare_exchange(isize::MIN, part, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    part
+}
+
+fn frame_part_now(target: HWND, x: i32, y: i32) -> isize {
+    const WM_NCHITTEST: u32 = 0x84;
+    if unsafe { GetAncestor(target, GA_ROOT) } != target {
+        return 1;
+    }
+    let mut out = 0usize;
+    let r = unsafe { SendMessageTimeoutW(target, WM_NCHITTEST, WPARAM(0), LPARAM(make_lparam(x, y)), SMTO_ABORTIFHUNG, 500, Some(&mut out)) };
+    if r.0 == 0 {
+        return 1;
+    }
+    let (mut p, mut client) = (POINT { x, y }, RECT::default());
+    let in_client = unsafe {
+        ScreenToClient(target, &mut p).as_bool()
+            && windows::Win32::UI::WindowsAndMessaging::GetClientRect(target, &mut client).is_ok()
+            && p.x >= 0
+            && p.y >= 0
+            && p.x < client.right
+            && p.y < client.bottom
+    };
+    crate::window_ctl::frame_part(target, out as isize, x, y, in_client)
+}
+
 /// The control under screen point (x, y) on this desktop.
 pub fn window_at(x: i32, y: i32) -> Option<HWND> {
     at_point(x, y).map(|(h, _)| h)
@@ -245,7 +292,16 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
     *LAST_CLICK.lock().unwrap() = target.0 as usize;
     // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
     let root = unsafe { GetAncestor(target, GA_ROOT) };
-    let _ = unsafe { SetWindowPos(root, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
+    crate::window_ctl::raise(root);
+    // The window's own frame (title bar and its buttons) takes no mouse message here: it is told what the click
+    // means.
+    if button == Button::Left
+        && let Some(done) = crate::window_ctl::frame_click(root, frame_part(target, x, y), double || second)
+    {
+        done?;
+        std::thread::sleep(SETTLE);
+        return Ok(note);
+    }
     if button == Button::Left && class_name(target).eq_ignore_ascii_case("button") {
         for _ in 0..if double { 2 } else { 1 } {
             post(target, BM_CLICK, 0, 0)?;
@@ -279,9 +335,23 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
 /// Press on the control under the start point, then moves and the release all to that control, in its client
 /// coordinates (which may leave it), as a real drag does once the control holds the mouse capture. Pointer drags
 /// work this way (sliders, canvases, selection); OLE drag and drop between windows reads the real mouse and does not.
+/// A drag that begins on a window's title bar or border moves or sizes the window (`window_ctl::frame_drag`).
 pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
     let (target, p0) = at_point(from.0, from.1).ok_or_else(|| format!("no window at {},{}", from.0, from.1))?;
     *LAST_CLICK.lock().unwrap() = target.0 as usize;
+    // Begun on the window's title bar or border: the window is moved or sized. Begun and ended on one of its
+    // buttons: a click on that button (a person's press rarely ends on the pixel it began on, and a viewer
+    // sends a drag for a few pixels; found in the test together, 2026-11-27: the buttons of a maximized
+    // console, small in the viewer, did nothing).
+    let part = frame_part(target, from.0, from.1);
+    let pressed = part == frame_part(target, to.0, to.1) && crate::window_ctl::is_frame_button(part);
+    if button == Button::Left
+        && let Some(done) = if pressed { crate::window_ctl::frame_click(target, part, false) } else { crate::window_ctl::frame_drag(target, part, to.0 - from.0, to.1 - from.1) }
+    {
+        done?;
+        std::thread::sleep(SETTLE);
+        return Ok(());
+    }
     let (down, mk) = match button {
         Button::Left => (0x201, 0x1),
         Button::Right => (0x204, 0x2),

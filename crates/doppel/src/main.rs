@@ -16,8 +16,30 @@ mod watch_input;
 
 use rmcp::{ServiceExt, transport::stdio};
 
+/// Add a line to `crash.log` in `dir`. Nothing depends on it: a line that cannot be written is left out.
+fn crash_line(dir: &std::path::Path, what: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+        let _ = writeln!(f, "{} doppel {} {}: {what}", doppel_proto::now_ms(), env!("CARGO_PKG_VERSION"), std::env::args().nth(1).unwrap_or_default());
+    }
+}
+
+/// A panic in any of the commands (a watch window that was suddenly gone, 2026-11-27) is written to
+/// `%LOCALAPPDATA%\doppeldesk\crash.log` with where it happened, besides stderr, which a window started from
+/// the tray or a closed console never shows. Nothing is written while nothing panics.
+fn record_panics() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let dir = std::path::PathBuf::from(local).join("doppeldesk");
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crash_line(&dir, &info.to_string());
+        before(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    record_panics();
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => {
             let doppel = tools::Doppel::default();
@@ -58,4 +80,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_crash_is_added_to_the_log_with_what_ran() {
+        let dir = std::env::temp_dir().join(format!("doppel-crash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::crash_line(&dir, "panicked at src/watch.rs:1:2:\nboom");
+        super::crash_line(&dir, "second");
+        let text = std::fs::read_to_string(dir.join("crash.log")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains(concat!(" doppel ", env!("CARGO_PKG_VERSION"), " ")) && text.contains("src/watch.rs:1:2") && text.contains("boom"), "{text}");
+        assert!(text.trim_end().ends_with(": second"), "added, not written over: {text}");
+    }
 }
