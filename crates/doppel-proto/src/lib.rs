@@ -257,6 +257,43 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// The most that is read of a small control or state file of the mailbox (a request, an answer to a viewer, a
+/// beat, a frame's announcement: all well under 5 KB).
+pub const SMALL_MAX: u64 = 64 * 1024;
+/// The most that is read of a reply to a request (`res-<seq>.json`; the biggest are trees of a few 100 KB).
+pub const REPLY_MAX: u64 = 16 * 1024 * 1024;
+/// The most that is read of a picture (a screenshot, a live frame).
+pub const PICTURE_MAX: u64 = 64 * 1024 * 1024;
+
+/// All of what `f` holds, when that is at most `max` bytes. The mailbox is written from the agent desktop, and a
+/// Sandbox guest can put anything there: no file of it is read into memory without a limit. A bigger one is an
+/// error (`InvalidData`), never a cut-off read: half a file would be taken for the whole.
+pub fn read_capped_from(f: impl std::io::Read, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    f.take(max + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the file is bigger than the {max} bytes read of it")));
+    }
+    Ok(raw)
+}
+
+/// `read_capped_from` for the file at `path`.
+pub fn read_capped(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    read_capped_from(std::fs::File::open(path)?, max)
+}
+
+/// Whether `s` is one Sixel picture and nothing else: `ESC P` parameters `q` data `ESC \`, the data only of what
+/// Sixel data is made of (sixels `?`..`~`, digits, `;`, and `# $ - ! "`). `doppel view` writes a frame to the
+/// person's terminal as it is, so anything else in it (another escape sequence such as OSC 52 or a title, a
+/// control character, a second string) would be run by that terminal: such a frame is not shown.
+pub fn sixel_ok(s: &[u8]) -> bool {
+    let Some(body) = s.strip_prefix(b"\x1bP").and_then(|b| b.strip_suffix(b"\x1b\\")) else { return false };
+    let Some(q) = body.iter().position(|&c| c == b'q') else { return false };
+    body[..q].iter().all(|c| c.is_ascii_digit() || *c == b';')
+        && body[q + 1..].iter().all(|&c| matches!(c, b'?'..=b'~' | b'0'..=b'9' | b';' | b'#' | b'$' | b'-' | b'!' | b'"'))
+}
+
 /// Unix time in ms, for `Request::expires_ms`.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -580,6 +617,52 @@ fn pad(mut body: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blanked_request_file_is_no_request() {
+        assert!(matches!(decode_inbox(&[b' '; INBOX_LEN], 0), Inbox::Idle));
+        assert!(decode_control(&[b' '; INBOX_LEN], 0).is_none());
+    }
+
+    #[test]
+    fn a_file_is_read_up_to_a_limit() {
+        assert_eq!(read_capped_from(&b"12345"[..], 5).unwrap(), b"12345");
+        assert_eq!(read_capped_from(&b""[..], 0).unwrap(), b"");
+        let e = read_capped_from(&b"123456"[..], 5).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        // Endless input is not read to its end.
+        assert!(read_capped_from(std::io::repeat(b'x'), 1024).is_err());
+        let path = std::env::temp_dir().join(format!("doppel-capped-{}", std::process::id()));
+        std::fs::write(&path, vec![b' '; 100]).unwrap();
+        assert_eq!(read_capped(&path, 100).unwrap().len(), 100);
+        assert!(read_capped(&path, 99).is_err());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_capped(&path, 99).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn only_a_sixel_picture_is_a_sixel_picture() {
+        let ok = b"\x1bP0;1;0q\"1;1;2;7#0;2;0;0;0#5;2;100;0;0#5!4~$#0??-\x1b\\";
+        assert!(sixel_ok(ok));
+        assert!(sixel_ok(b"\x1bPq\x1b\\"));
+        for bad in [
+            &b""[..],
+            b"~~~~",                                              // no DCS around it
+            b"\x1bP0;1;0q~~~",                                    // not ended
+            b"\x1bP0;1;0q~~\x1b\\\x1b]52;c;aGk=\x07",              // a clipboard write after the picture
+            b"\x1bP0;1;0q~~\x1b]0;CONTROL\x07~~\x1b\\",          // a title inside
+            b"\x1bP0;1;0q~~\x1b\\\x1bP0;1;0q~~\x1b\\",            // two strings
+            b"\x1bP0;1;0q~~\x1b[2J~~\x1b\\",                    // a CSI inside
+            b"\x1bP0;1;0q~~\n~~\x1b\\",                         // a control character
+            b"\x1bP0;1;0q~~\x9d~~\x1b\\",                       // an 8-bit control (C1 OSC)
+            b"\x1bP0;1;0q~~ ~~\x1b\\",                          // a space
+            b"\x1bP0;1 0q~~\x1b\\",                             // parameters that are not numbers
+            b"\x1bP$q\x1b\\",                                   // DECRQSS (a query), not a picture: no q after numbers
+            b"\x1b]52;c;aGk=\x1b\\",
+        ] {
+            assert!(!sixel_ok(bad), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
 
     #[test]
     fn fresh_ids_are_never_zero_and_differ() {

@@ -463,7 +463,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// The start of a small text file (a name, a pid): a Sandbox guest can write the mailbox, so never all of it.
-fn read_small(path: &Path) -> String {
+pub(crate) fn read_small(path: &Path) -> String {
     use std::io::Read;
     let mut raw = Vec::new();
     let _ = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut raw));

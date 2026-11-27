@@ -69,6 +69,17 @@ def lparam(x, y):
     return (y << 16) | (x & 0xFFFF)
 
 
+PW_FORM = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'pw form'; $f.Width = 400; $f.Height = 220
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(1000, 500)
+$y = 10
+foreach ($kind in 'plain', 'password', 'readonly') {
+  $t = New-Object Windows.Forms.TextBox; $t.Left = 10; $t.Top = $y; $t.Width = 300; $y += 40
+  if ($kind -eq 'password') { $t.UseSystemPasswordChar = $true }
+  if ($kind -eq 'readonly') { $t.ReadOnly = $true }
+  $f.Controls.Add($t) }
+[void]$f.ShowDialog()"""
+
 c = Client("watch-control")
 watch = None
 try:
@@ -147,6 +158,24 @@ try:
     time.sleep(0.8)
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
     check("ctrl+] again: back to watching, keys stay here", "watch 한글Z" not in after)
+
+    # set_value while a viewer watches: the value of a password box, and one a read-only box refused, are in no file
+    # of the mailbox (the viewers are told "set_value" with dots, or nothing); a plain box's value is told.
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", PW_FORM])
+    wait(lambda: any("pw form" in t for t in titles()) or None, 30)
+    tree = c.call("ui_tree", window="pw form")[0]["content"][0]["text"]
+    refs = re.findall(r'(@\d+\.\d+) Edit ', tree)
+    told = {}
+    for ref, value in zip(refs, ("plain-value-1", "hunter2-secret", "refused-value-3")):
+        r = c.call("set_value", ref=ref, value=value)[0]
+        time.sleep(0.8)
+        told[value] = (r.get("isError"), [n for n in os.listdir(mb) if n.endswith(".json") and value in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")])
+    live = open(os.path.join(mb, "live-jpeg.json"), "rb").read().decode("utf-8", "replace")
+    check("set_value: three boxes found (plain, password, read-only)", len(refs) == 3, tree[:200])
+    check("set_value: a plain box's value is told to the viewers", told.get("plain-value-1") and not told["plain-value-1"][0] and told["plain-value-1"][1] == ["live-jpeg.json"], str(told.get("plain-value-1")))
+    check("set_value: a password box's value is in no file", told.get("hunter2-secret") and not told["hunter2-secret"][0] and not told["hunter2-secret"][1], str(told.get("hunter2-secret")))
+    check("set_value: a value that was refused is in no file", told.get("refused-value-3") and told["refused-value-3"][0] and not told["refused-value-3"][1], str(told.get("refused-value-3")))
+    c.call("window", action="close", window="pw form")
 
     # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
     c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up

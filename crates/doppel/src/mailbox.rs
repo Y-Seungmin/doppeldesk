@@ -18,6 +18,16 @@ pub struct Mailbox {
 /// How many timed-out requests are watched for a late reply.
 const LATE_KEEP: usize = 8;
 
+/// A reply file of the guest's: None while it is not there (or cannot be opened yet), else what it holds, or why
+/// it is not taken (bigger than a reply ever is: a Sandbox guest can write anything into the mailbox).
+fn reply_file(path: &Path) -> Option<Result<Vec<u8>, String>> {
+    match doppel_proto::read_capped(path, doppel_proto::REPLY_MAX) {
+        Ok(raw) => Some(Ok(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(Err(format!("bad reply: {e}"))),
+        Err(_) => None,
+    }
+}
+
 impl Mailbox {
     /// Empties `dir` and writes the idle inbox, which must exist before the guest starts.
     pub fn create(dir: PathBuf) -> Result<Self, String> {
@@ -64,9 +74,12 @@ impl Mailbox {
         write_in_place(&self.dir.join(INBOX_NAME), &raw).map_err(|e| format!("inbox: {e}"))?;
         let res = self.dir.join(response_name(self.seq));
         loop {
-            if let Ok(text) = std::fs::read_to_string(&res) {
+            if let Some(read) = reply_file(&res) {
                 let _ = std::fs::remove_file(&res);
-                let r: Response = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
+                // The guest has read the request: what it carried (a text to type, a value for a box) does not stay
+                // in the file until the next request. A blank file is no request to the guest.
+                let _ = write_in_place(&self.dir.join(INBOX_NAME), &[b' '; doppel_proto::INBOX_LEN]);
+                let r: Response = serde_json::from_slice(&read?).map_err(|e| format!("bad reply: {e}"))?;
                 if r.seq != self.seq {
                     return Err(format!("reply {} does not match request {}", r.seq, self.seq));
                 }
@@ -104,9 +117,9 @@ impl Mailbox {
         let dir = self.dir.clone();
         self.late.retain(|(seq, what)| {
             let path = dir.join(response_name(*seq));
-            let Ok(text) = std::fs::read_to_string(&path) else { return true };
+            let Some(read) = reply_file(&path) else { return true };
             let _ = std::fs::remove_file(&path);
-            let reply = serde_json::from_str::<Response>(&text);
+            let reply = read.and_then(|raw| serde_json::from_slice::<Response>(&raw).map_err(|e| e.to_string()));
             // The note about the person's turn came with this reply and with no other (the guest stops repeating
             // it once the agent acted): it is passed on with the late notice.
             if let Some(n) = reply.as_ref().ok().and_then(|r| r.data.get("person")).and_then(|n| n.as_str()) {
@@ -129,9 +142,10 @@ impl Mailbox {
             return Err(format!("unexpected file name from guest: {name}"));
         }
         let path = self.dir.join(name);
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        // A picture from the agent desktop: read up to a limit, and gone from the mailbox either way.
+        let bytes = doppel_proto::read_capped(&path, doppel_proto::PICTURE_MAX).map_err(|e| format!("{name}: {e}"));
         let _ = std::fs::remove_file(&path);
-        Ok(bytes)
+        bytes
     }
 }
 

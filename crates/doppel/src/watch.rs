@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use doppel_proto::{AGENT_NAME, LastAction, Live, View, encode_view, live_file};
-use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, Polygon, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
@@ -423,7 +423,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     }
     let dir = s.shown.as_ref().map(|(_, d, _)| d.clone());
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
-        let client = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(AGENT_NAME)).ok()).unwrap_or_default();
+        let client = dir.as_ref().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).unwrap_or_default();
         let style = agent_style(&client);
         changed |= style != s.agent;
         s.agent = style;
@@ -606,15 +606,34 @@ fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
     (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
 }
 
+/// The longest side of a picture that is shown (the biggest screens are 8K, 7680 wide).
+const SIDE_MAX: u32 = 16384;
+
+/// Bytes of a `w` x `h` picture as BGRA, or None for one that is not shown: no width or height, or a side past
+/// SIDE_MAX (what the file says its size is decides how much memory is asked for).
+fn frame_len(w: u32, h: u32) -> Option<usize> {
+    if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX {
+        return None;
+    }
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
+}
+
 fn decode(wic: &IWICImagingFactory, path: &std::path::Path) -> Option<Frame> {
+    // The file is the agent desktop's (a Sandbox guest can write anything there): read up to a limit, given to
+    // the JPEG decoder only (not to whichever codec of this PC claims the file), and no bigger than a screen.
+    let raw = doppel_proto::read_capped(path, doppel_proto::PICTURE_MAX).ok()?;
     unsafe {
-        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(&raw).ok()?;
+        let dec = wic.CreateDecoder(&GUID_ContainerFormatJpeg, std::ptr::null()).ok()?;
+        dec.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let len = frame_len(w, h)?;
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        conv.GetSize(&mut w, &mut h).ok()?;
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; len];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
         Some(Frame { w: w as i32, h: h as i32, bgra })
     }
@@ -1003,6 +1022,35 @@ mod tests {
         assert!(stays(false, Some(s(4))) && !stays(false, Some(s(5))) && !stays(false, None));
         // In control of a desktop that shows nothing new (the person reads a page): kept, whatever another shows.
         assert!(stays(true, Some(s(60))) && stays(true, None));
+    }
+
+    #[test]
+    fn a_picture_has_a_size_that_can_be_shown() {
+        assert_eq!(frame_len(1920, 1200), Some(1920 * 1200 * 4));
+        assert_eq!(frame_len(SIDE_MAX, SIDE_MAX), Some(SIDE_MAX as usize * SIDE_MAX as usize * 4));
+        // Nothing to show, or more than any screen: w * h * 4 wrapped to 0 in 32 bits for 32768 x 32768.
+        for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX)] {
+            assert_eq!(frame_len(w, h), None, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn only_a_jpeg_is_decoded() {
+        let wic: IWICImagingFactory = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
+        };
+        let path = std::env::temp_dir().join(format!("doppel-decode-{}.jpg", std::process::id()));
+        // A 1x1 BMP (a codec every Windows has) under a .jpg name: not a JPEG, not decoded.
+        let mut bmp = vec![b'B', b'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0];
+        bmp.resize(54, 0);
+        bmp.extend([0, 0, 255, 0]);
+        std::fs::write(&path, &bmp).unwrap();
+        assert!(decode(&wic, &path).is_none());
+        std::fs::write(&path, b"not a picture").unwrap();
+        assert!(decode(&wic, &path).is_none());
+        let _ = std::fs::remove_file(&path);
+        assert!(decode(&wic, &path).is_none());
     }
 
     #[test]

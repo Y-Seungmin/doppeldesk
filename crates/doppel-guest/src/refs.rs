@@ -217,7 +217,31 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
 /// Put a value straight into a control (Value pattern): no keys, no focus, no clipboard.
 pub fn set_value(r: &str, value: &str) -> Result<String, String> {
     let el = get(r)?;
-    note(&el, "set_value", value);
+    let done = set_value_of(r, &el, value)?;
+    // Told to the viewers only once it was done (a value that was refused is in no file), and never the value
+    // of a password box: the note is kept in the mailbox and shown on the viewers' status lines.
+    note(&el, "set_value", shown_value(is_password(&el), value));
+    Ok(done)
+}
+
+/// What the viewers are told a box was set to.
+fn shown_value(password: bool, value: &str) -> &str {
+    if password { "\u{2022}\u{2022}\u{2022}" } else { value }
+}
+
+/// A box that hides what it holds: UI Automation says so, or it is a Win32 edit with ES_PASSWORD. When neither can
+/// be asked, it counts as one (the value is not told).
+fn is_password(el: &IUIAutomationElement) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
+    const ES_PASSWORD: u32 = 0x0020;
+    unsafe {
+        let by_uia = el.CurrentIsPassword().map(|b| b.as_bool());
+        let by_style = win32_edit(el).is_some_and(|h| GetWindowLongW(h, GWL_STYLE) as u32 & ES_PASSWORD != 0);
+        by_style || by_uia.unwrap_or(true)
+    }
+}
+
+fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<String, String> {
     unsafe {
         let p = el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -225,7 +249,7 @@ pub fn set_value(r: &str, value: &str) -> Result<String, String> {
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
-        if let Some(edit) = win32_edit(&el) {
+        if let Some(edit) = win32_edit(el) {
             return replace_text(r, edit, value);
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
@@ -399,6 +423,14 @@ fn is_combo_class(class: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_combo_class, parse};
+
+    #[test]
+    fn a_password_boxs_value_is_not_told() {
+        assert_eq!(super::shown_value(false, "hello"), "hello");
+        let shown = super::shown_value(true, "hunter2");
+        assert!(!shown.contains("hunter2") && !shown.is_empty());
+        assert_eq!(super::shown_value(true, ""), shown, "nor whether it was emptied");
+    }
 
     #[test]
     fn combo_classes_by_list() {

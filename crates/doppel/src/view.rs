@@ -96,14 +96,9 @@ pub(crate) fn asking(dir: &std::path::Path) -> bool {
 /// The guest's beat (`guest-alive.json`); None while there is none or it is being replaced. The reason in it is
 /// shown to the person (a status line, a window, a balloon) and the file is only a file: it is made plain again.
 pub(crate) fn read_alive(dir: &std::path::Path) -> Option<doppel_proto::Alive> {
-    use std::io::Read;
     // The file comes from the agent desktop (a Sandbox guest can write anything there) and is read again and again
     // by the viewers and the tray: never more than ALIVE_MAX of it is taken into memory, and a bigger one is no beat.
-    let mut raw = Vec::new();
-    std::fs::File::open(dir.join(doppel_proto::GUEST_ALIVE_NAME)).ok()?.take(ALIVE_MAX + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > ALIVE_MAX {
-        return None;
-    }
+    let raw = doppel_proto::read_capped(&dir.join(doppel_proto::GUEST_ALIVE_NAME), ALIVE_MAX).ok()?;
     let mut alive: doppel_proto::Alive = serde_json::from_slice(&raw).ok()?;
     if let Some(r) = alive.hold.as_mut().and_then(|h| h.reason.as_mut()) {
         *r = doppel_proto::plain(r, doppel_proto::REASON_MAX);
@@ -397,11 +392,17 @@ pub fn run() -> Result<(), String> {
         quiet = false; // looked once; again in a second
         // The frame counts as seen only once its picture was read (it may be mid-replace; retry next round).
         if let Some((name, dir, l)) = fresh
-            && let Ok(six) = std::fs::read_to_string(dir.join(live_file(l.frame, false)))
+            && let Ok(six) = doppel_proto::read_capped(&dir.join(live_file(l.frame, false)), doppel_proto::PICTURE_MAX)
         {
             if let Some(s) = sources.iter_mut().find(|s| s.dir == dir) {
                 s.frame = l.key();
             }
+            // Written to this terminal as it is: only a Sixel picture, nothing a terminal would run (`sixel_ok`).
+            // Anything else is not shown, and the session stays where it was on screen.
+            let Some(six) = String::from_utf8(six).ok().filter(|s| doppel_proto::sixel_ok(s.as_bytes())) else {
+                problem = Some("a frame from the agent desktop was not a Sixel picture; not shown".into());
+                continue;
+            };
             // Same folder, new session (stopped and started again): what the person was controlling is gone.
             if control && shown_live.as_ref().is_some_and(|(d, old)| *d == dir && old.session != l.session) {
                 control = false;
@@ -469,7 +470,7 @@ pub(crate) fn send_control(
     say: &mut Say,
 ) {
     if let Some((s, t)) = *outstanding {
-        let ack: Option<ControlAck> = std::fs::read_to_string(dir.join(CTL_ACK_NAME)).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let ack: Option<ControlAck> = doppel_proto::read_capped(&dir.join(CTL_ACK_NAME), doppel_proto::SMALL_MAX).ok().and_then(|t| serde_json::from_slice(&t).ok());
         // Batch numbers are each viewer's own: an answer to another viewer's batch of the same number is not this
         // one's. A guest from before that names no viewer.
         if let Some(a) = ack.filter(|a| a.seq == s && (a.viewer == say.viewer || a.viewer == 0)) {
@@ -643,7 +644,7 @@ fn start_slot(viewer: u64, n: usize) -> usize {
 
 /// The latest frame announced for the viewer kind (`jpeg`: the window viewer).
 pub(crate) fn read_live(dir: &std::path::Path, jpeg: bool) -> Option<Live> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(live_meta_name(jpeg))).ok()?).ok()
+    serde_json::from_slice(&doppel_proto::read_capped(&dir.join(live_meta_name(jpeg)), doppel_proto::SMALL_MAX).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -737,6 +738,30 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(6)).unwrap();
         drop(f);
         assert!(!super::beating(&dir, 9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frames_announcement_and_an_answer_are_read_up_to_a_limit() {
+        use super::{CTL_ACK_NAME, Say, send_control};
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("doppel-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = r#"{"frame":3,"width":8,"height":6,"screen_width":80,"screen_height":60,"jpeg":true,"action":null,"session":9}"#;
+        let pad = " ".repeat(doppel_proto::SMALL_MAX as usize);
+        std::fs::write(dir.join(doppel_proto::live_meta_name(true)), live).unwrap();
+        assert_eq!(super::read_live(&dir, true).map(|l| l.frame), Some(3));
+        std::fs::write(dir.join(doppel_proto::live_meta_name(true)), format!("{live}{pad}")).unwrap();
+        assert!(super::read_live(&dir, true).is_none(), "valid JSON, but far bigger than an announcement");
+        // An answer to a viewer that is too big is no answer: the batch stays outstanding (and times out).
+        let (mut pending, mut outstanding, mut seq, mut problem) = (vec![], Some((7u64, Instant::now())), 7u64, None);
+        let mut say = Say::of(5);
+        std::fs::write(dir.join(CTL_ACK_NAME), format!(r#"{{"seq":7,"error":"x","viewer":5,"holder":0,"token":0}}{pad}"#)).unwrap();
+        send_control(&dir, 9, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(outstanding.is_some() && problem.is_none());
+        std::fs::write(dir.join(CTL_ACK_NAME), r#"{"seq":7,"error":"x","viewer":5,"holder":0,"token":0}"#).unwrap();
+        send_control(&dir, 9, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
+        assert!(outstanding.is_none() && problem.as_deref() == Some("x"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

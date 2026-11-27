@@ -673,6 +673,12 @@ fn changes(r: &doppel_proto::Response) -> String {
 /// For a scaled screenshot: the image's size and the screen pixels it shows, as the whole numbers really returned
 /// (the image size is rounded down, so the ratio is not exactly the scale asked for, and a rounded factor would put
 /// a point on a wide screen a pixel off). Empty at full size or from a helper that does not say.
+/// The size of the picture a screenshot reply names, when it names one.
+fn picture_size(d: &serde_json::Map<String, serde_json::Value>) -> Option<(u64, u64)> {
+    let side = |k: &str| d.get(k).and_then(|v| v.as_u64()).filter(|n| *n > 0);
+    side("width").zip(side("height"))
+}
+
 fn per_pixel(d: &serde_json::Map<String, serde_json::Value>, asked: bool) -> String {
     let size = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_u64()).filter(|n| *n > 0);
     let src = d.get("source").and_then(|v| v.as_array());
@@ -789,7 +795,10 @@ on the image is that rectangle's corner plus its offset (when scaled, the offset
         let action = Action::Screenshot { scale: a.scale, quality: a.quality, region: a.region, window: a.window };
         match self.ask(action, Duration::from_secs(30)).await {
             Ok((r, jpeg)) => {
-                let (w, h) = (&r.data["width"], &r.data["height"]);
+                // What the agent desktop answered is not trusted to be whole (indexing a missing key would panic).
+                let Some((w, h)) = picture_size(&r.data) else {
+                    return fail("the agent desktop's reply to screenshot names no picture size; the picture is not shown");
+                };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                 let rect = |k: &str| {
                     r.data.get(k).and_then(|v| v.as_array()).map(|a| a.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
@@ -1129,6 +1138,21 @@ mod tests {
         // Handed back: the story is the note the guest sent along (added to the reply as any note is).
         assert_eq!(hand_off_text(&d(serde_json::json!({"state": "agent", "person": "the person had control..."})), false, 20), "it is your turn again");
         assert!(hand_off_text(&d(serde_json::json!({"state": "agent"})), false, 0).starts_with("it is your turn: nobody has control"));
+    }
+
+    #[test]
+    fn a_screenshot_reply_without_a_size_is_an_error_not_a_panic() {
+        let d = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert_eq!(picture_size(&d(serde_json::json!({"width": 960, "height": 600, "file": "shot-000001.jpg"}))), Some((960, 600)));
+        for bad in [
+            serde_json::json!({"file": "shot-000001.jpg"}),
+            serde_json::json!({"width": 960}),
+            serde_json::json!({"width": "960", "height": 600}),
+            serde_json::json!({"width": 0, "height": 600}),
+            serde_json::json!({"width": -1, "height": 600}),
+        ] {
+            assert_eq!(picture_size(&d(bad.clone())), None, "{bad}");
+        }
     }
 
     #[test]

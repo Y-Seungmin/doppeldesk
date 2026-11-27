@@ -90,6 +90,10 @@ mod tests {
         px[13 * 4..13 * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
         let s = encode(&px, 2, 7);
         assert!(s.starts_with("\x1bP0;1;0q\"1;1;2;7") && s.ends_with("-\x1b\\"));
+        assert!(doppel_proto::sixel_ok(s.as_bytes()), "what this encoder writes is what the viewer accepts");
+        // A bigger one with every colour and long runs.
+        let px: Vec<u8> = (0..64 * 30).flat_map(|i| [(i * 7 % 256) as u8, (i / 64 * 9 % 256) as u8, (i % 64 * 4) as u8, 255]).collect();
+        assert!(doppel_proto::sixel_ok(encode(&px, 64, 30).as_bytes()));
         let red = 5 * 36;
         // Band 1: red fills all six rows of both columns ('~' = 63 + 0b111111).
         assert!(s.contains(&format!("#{red}~~-")), "{s}");

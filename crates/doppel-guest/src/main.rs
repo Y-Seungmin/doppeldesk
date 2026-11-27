@@ -24,7 +24,6 @@ mod window_ctl;
 mod windows_list;
 
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -305,10 +304,11 @@ fn ran_batch(done: &mut Vec<(u64, u64)>, viewer: u64, seq: u64) {
 fn wipe(path: &Path, read: &[u8]) -> bool {
     use std::io::{Seek, SeekFrom, Write};
     let Ok(mut f) = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path) else { return false };
-    let mut now = Vec::new();
-    if f.read_to_end(&mut now).is_err() {
-        return false;
-    }
+    // A file that is bigger than any batch no longer holds the batch read: left alone.
+    let now = match doppel_proto::read_capped_from(&mut f, doppel_proto::SMALL_MAX) {
+        Ok(now) => now,
+        Err(e) => return e.kind() == std::io::ErrorKind::InvalidData,
+    };
     if now != read {
         return true;
     }
@@ -489,10 +489,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
 
 /// The host keeps the file open for writing, so open with full sharing.
 fn read_shared(path: &Path) -> Option<Vec<u8>> {
-    let mut f = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let f = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE_DELETE).open(path).ok()?;
+    // Requests, input batches and viewers' beats are a few KB; a bigger file is none of them and is not read.
+    doppel_proto::read_capped_from(f, doppel_proto::SMALL_MAX).ok()
 }
 
 /// Write `name` through a temp file + rename. False when either step failed.
