@@ -205,7 +205,7 @@ pub fn to_actions(events: Vec<Event>, g: &Geometry, pressed: &mut Option<(Button
                 let Some((button, c0, r0)) = pressed.take() else { continue };
                 let (Some((x0, y0)), Some((x1, y1))) = (g.desktop_point(c0, r0), g.desktop_point(col, row)) else { continue };
                 out.push(if (c0, r0) == (col, row) {
-                    Action::Click { x: x0, y: y0, button, double: false }
+                    Action::Click { x: x0, y: y0, button, double: false, second: false }
                 } else {
                     Action::Drag { from_x: x0, from_y: y0, to_x: x1, to_y: y1, button }
                 });
@@ -279,7 +279,7 @@ mod tests {
         let acts = to_actions(keys("ab\x1b[<0;1;1M\x1b[<0;1;1m\rc"), &g, &mut pressed);
         assert_eq!(acts, [
             Action::TypeText { text: "ab".into() },
-            Action::Click { x: 10, y: 20, button: Button::Left, double: false },
+            Action::Click { x: 10, y: 20, button: Button::Left, double: false, second: false },
             Action::Key { keys: "enter".into() },
             Action::TypeText { text: "c".into() },
         ]);

@@ -342,7 +342,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
     // the note goes into live.json and the viewers' status lines, and it may be a password.
     match &action {
         _ if seq == 0 => {}
-        Action::Click { x, y, button, double } => {
+        Action::Click { x, y, button, double, .. } => {
             let kind = match (button, double) {
                 (doppel_proto::Button::Right, _) => "right_click",
                 (_, true) => "double_click",
@@ -388,7 +388,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                     Ok(())
                 })
         }
-        Action::Click { x, y, button, double } if hidden => hidden_input::click(x, y, button, double).map(|note| {
+        Action::Click { x, y, button, double, second } if hidden => hidden_input::click(x, y, button, double, second).map(|note| {
             if let Some(n) = note {
                 res.data.insert("note".into(), n.into());
             }
@@ -397,8 +397,8 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         Action::Key { keys } if hidden => hidden_input::key(&keys),
         Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
         Action::Drag { from_x, from_y, to_x, to_y, button } if hidden => hidden_input::drag((from_x, from_y), (to_x, to_y), button),
-        Action::Click { x, y, button, double } => {
-            // Real input: Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
+        Action::Click { x, y, button, double, .. } => {
+            // Real input (the second press of a viewer's double click is one more click: the system pairs them): Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
             // Not WindowFromPoint: it passes over disabled windows, which are exactly the ones blocked by a modal.
             // A disabled control there hands the click to its window, as with real input: say so.
             // The note is worked out before the click: a button that disables itself when pressed has done its work.

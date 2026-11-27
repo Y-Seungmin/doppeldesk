@@ -132,7 +132,7 @@ impl Doppel {
                 Ok(format!("{target}: {}{}", r.data.get("how").and_then(|h| h.as_str()).unwrap_or("clicked"), changes(&r)))
             }
             (None, Some(x), Some(y)) => {
-                let (r, _) = self.ask(Action::Click { x, y, button, double: a.double }, Duration::from_secs(10)).await?;
+                let (r, _) = self.ask(Action::Click { x, y, button, double: a.double, second: false }, Duration::from_secs(10)).await?;
                 let note = r.data.get("note").and_then(|n| n.as_str()).map(|n| format!(" ({n})")).unwrap_or_default();
                 Ok(format!("clicked {x},{y}{note}{}", changes(&r)))
             }

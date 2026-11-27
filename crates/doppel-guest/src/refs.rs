@@ -206,7 +206,7 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
             ));
         }
         if hidden {
-            crate::hidden_input::click(x, y, button, double)?;
+            crate::hidden_input::click(x, y, button, double, false)?;
         } else {
             crate::input::click(x, y, button, double).map_err(|e| e.to_string())?;
         }

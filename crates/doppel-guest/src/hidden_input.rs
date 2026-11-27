@@ -221,7 +221,7 @@ pub fn window_at(x: i32, y: i32) -> Option<HWND> {
 }
 
 /// Ok carries a note for the reply when the click went past a disabled control to its window.
-pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<Option<String>, String> {
+pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Result<Option<String>, String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
     let note = disabled_note(x, y);
     if let Some(why) = crate::windows_list::click_blocked(target) {
@@ -247,9 +247,13 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<Option<Stri
     // ones land outside it, which closed the menu without running the item (2026-11-25).
     let l = if is_menu_window(target) { make_lparam(x, y) } else { make_lparam(p.x, p.y) };
     post(target, WM_MOUSEMOVE, 0, l)?;
-    post(target, down, mk, l)?;
-    post(target, down + 1, 0, l)?;
-    if double {
+    // `second`: the first click of this double click was sent before (a person's, from a viewer): only its second
+    // press. Three presses in a row would be a triple click to a browser or an editor.
+    if !second {
+        post(target, down, mk, l)?;
+        post(target, down + 1, 0, l)?;
+    }
+    if double || second {
         post(target, down + 2, mk, l)?; // a real double click's second press arrives as *BUTTONDBLCLK
         post(target, down + 1, 0, l)?;
     }
@@ -337,6 +341,15 @@ pub fn type_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How long the keyboard state set for a chord is left in place after its messages were posted. With a modifier
+/// in it (shift, ctrl, alt, win) the app must read that state while it handles them: 150 ms. A key by itself
+/// (an arrow, backspace, enter) needs none of it; with the long wait a person's key repeat at a viewer ran
+/// seconds behind (measured 2026-11-27: 18 keys in 2.2 s took 3.7 s).
+fn key_wait(mut vks: impl Iterator<Item = u32>) -> std::time::Duration {
+    let modifier = |vk: u32| matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+    std::time::Duration::from_millis(if vks.any(modifier) { 150 } else { 10 })
+}
+
 /// Posted key messages do not change the keyboard state apps read for modifiers (GetKeyState), so for the length
 /// of the chord this thread shares the target's input state and sets the modifiers in it.
 pub fn key(chord: &str) -> Result<(), String> {
@@ -372,11 +385,21 @@ pub fn key(chord: &str) -> Result<(), String> {
         for &k in keys.iter().rev() {
             result = result.and(post(target, up, k.vk as usize, key_lparam(k, true, sys)));
         }
-        std::thread::sleep(std::time::Duration::from_millis(150)); // let the app read the state while handling them
+        std::thread::sleep(key_wait(keys.iter().map(|k| k.vk as u32)));
         let _ = SetKeyboardState(&saved);
         if attached {
             let _ = AttachThreadInput(me, them, false);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_key_by_itself_does_not_wait_like_a_chord() {
+        let ms = |vks: &[u32]| super::key_wait(vks.iter().copied()).as_millis();
+        assert_eq!((ms(&[0x25]), ms(&[0x08]), ms(&[0x0D])), (10, 10, 10)); // left, backspace, enter
+        assert_eq!((ms(&[0x11, 0x41]), ms(&[0x10, 0x27]), ms(&[0x12, 0x73]), ms(&[0xA2, 0x43])), (150, 150, 150, 150));
     }
 }

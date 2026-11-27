@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
     FW_NORMAL, FillRect, GetStockObject, HALFTONE, HDC, HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PS_SOLID, Polygon, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
@@ -140,6 +140,81 @@ struct Ctl {
     hold_read: Option<Instant>,
     /// The session (folder and id) `hold` was read for: the "done" button is only for that one.
     hold_of: Option<(PathBuf, u64)>,
+    /// Wheel movement not yet sent: a precision touchpad turns in steps much smaller than one notch (120).
+    wheel: i32,
+    /// The first half of a character outside the BMP (an emoji): WM_CHAR brings it as two UTF-16 units.
+    high: Option<u16>,
+}
+
+/// Whole notches of the wheel (at most 10 at once) out of what was turned so far; the rest is kept in `rest`.
+fn wheel_notches(rest: &mut i32, delta: i32) -> i32 {
+    *rest += delta;
+    let n = *rest / 120;
+    *rest -= n * 120;
+    n.clamp(-10, 10)
+}
+
+/// The character a WM_CHAR unit completes, if any: a unit by itself, or the second half of a pair whose first
+/// half was kept in `high`. Control characters are not typed text (keys bring them).
+fn typed(high: &mut Option<u16>, unit: u16) -> Option<char> {
+    let c = match (high.take(), unit) {
+        (_, 0xD800..=0xDBFF) => {
+            *high = Some(unit);
+            return None;
+        }
+        (Some(h), 0xDC00..=0xDFFF) => char::decode_utf16([h, unit]).next()?.ok()?,
+        _ => char::from_u32(unit as u32)?,
+    };
+    (!c.is_control()).then_some(c)
+}
+
+/// The folder of the session on screen, for the thread that waits for its files to change.
+static WATCHED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// A "files changed" message is on its way to the window: not sent again until it was handled.
+static CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const WM_FILES_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
+
+/// Tell the window when a file of the session on screen changes (an answer to an input, a new frame), so it
+/// does not wait for its timer to look (measured 2026-11-27: of 70 ms from a typed character to its answer, 55 ms
+/// were two waits for the 33 ms timer). Only a short cut: the timer still looks, where no notice comes (a folder
+/// that gives none, a session picked up later).
+fn watch_files(hwnd: isize) {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+        FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let watched = || WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    loop {
+        let Some(dir) = watched() else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+        let Ok(h) = (unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, what) }) else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        while watched().as_ref() == Some(&dir) {
+            match unsafe { WaitForSingleObject(h, 300) } {
+                WAIT_OBJECT_0 => {
+                    if !CHANGED.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        && unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_FILES_CHANGED, WPARAM(0), LPARAM(0)) }.is_err()
+                    {
+                        return; // the window is gone
+                    }
+                    if unsafe { FindNextChangeNotification(h) }.is_err() {
+                        break;
+                    }
+                }
+                WAIT_TIMEOUT => {}
+                _ => break,
+            }
+        }
+        let _ = unsafe { FindCloseChangeNotification(h) };
+    }
 }
 
 /// The "done" button in the status line while the agent asks for the person: hands back without taking control.
@@ -228,6 +303,8 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(Some(hwnd), 1, 33, None);
+        let raw = hwnd.0 as isize;
+        std::thread::spawn(move || watch_files(raw));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -240,7 +317,10 @@ pub fn run() -> Result<(), String> {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_TIMER => {
+            WM_TIMER | WM_FILES_CHANGED => {
+                if msg == WM_FILES_CHANGED {
+                    CHANGED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 let changed = STATE.with_borrow_mut(|s| s.as_mut().map(|s| tick(s, hwnd)).unwrap_or(false));
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -258,7 +338,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
-                let used = STATE.with_borrow_mut(|s| s.as_mut().is_some_and(|s| input(s, hwnd, msg, wp, lp)));
+                // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
+                let used = STATE.with_borrow_mut(|s| {
+                    s.as_mut().is_some_and(|s| {
+                        let used = input(s, hwnd, msg, wp, lp);
+                        if used && s.ctl.on {
+                            control_tick(s);
+                        }
+                        used
+                    })
+                });
                 if used {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     LRESULT(0)
@@ -433,6 +522,12 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         }
     }
     let dir = s.shown.as_ref().map(|(_, d, _)| d.clone());
+    {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        if *watched != dir {
+            *watched = dir.clone();
+        }
+    }
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).unwrap_or_default();
         let style = agent_style(&client);
@@ -528,7 +623,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             msg == WM_SYSKEYDOWN // let a plain key go on to become WM_CHAR
         }
         WM_CHAR => {
-            if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
+            if let Some(c) = typed(&mut s.ctl.high, wp.0 as u16) {
                 ctl(s, Action::TypeText { text: c.to_string() });
             }
             true
@@ -556,7 +651,8 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     Some(to) if (x - x0).abs() + (y - y0).abs() > 4 => {
                         Action::Drag { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, button }
                     }
-                    _ => Action::Click { x: at.0, y: at.1, button, double },
+                    // The second press of a double click: its first click went out when that was released.
+                    _ => Action::Click { x: at.0, y: at.1, button, double: false, second: double },
                 };
                 ctl(s, action);
             }
@@ -566,8 +662,9 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let mut p = POINT { x: point().0, y: point().1 };
             let _ = unsafe { ScreenToClient(hwnd, &mut p) };
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y) {
-                ctl(s, Action::Scroll { x, y, dy: -(delta / 120).clamp(-10, 10) });
+            let notches = wheel_notches(&mut s.ctl.wheel, delta);
+            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y).filter(|_| notches != 0) {
+                ctl(s, Action::Scroll { x, y, dy: -notches });
             }
             true
         }
@@ -920,7 +1017,7 @@ unsafe fn draw_tag(dc: HDC, x: i32, y: i32, name: &str, colour: (u8, u8, u8), in
         SetTextColor(dc, COLORREF(0x00ff_ffff));
         let mut wide: Vec<u16> = name.encode_utf16().collect();
         let mut r = RECT { left, top, right: left + w, bottom: top + h };
-        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
+        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
         SelectObject(dc, of);
         let _ = DeleteObject(font.into());
     }
@@ -931,7 +1028,7 @@ unsafe fn measure(dc: HDC, s: &str) -> i32 {
     unsafe {
         let mut wide: Vec<u16> = s.encode_utf16().collect();
         let mut r = RECT::default();
-        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_CALCRECT);
+        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
         r.right - r.left
     }
 }
@@ -978,7 +1075,7 @@ unsafe fn text(dc: HDC, r: &mut RECT, s: &str, color: COLORREF, center: bool) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, color);
         let mut wide: Vec<u16> = s.encode_utf16().collect();
-        let fmt = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | if center { windows::Win32::Graphics::Gdi::DT_CENTER } else { DT_LEFT };
+        let fmt = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS | if center { windows::Win32::Graphics::Gdi::DT_CENTER } else { DT_LEFT };
         DrawTextW(dc, &mut wide, r, fmt);
         SelectObject(dc, of);
         let _ = DeleteObject(font.into());
@@ -1050,6 +1147,27 @@ mod tests {
         assert!(stays(false, Some(s(4))) && !stays(false, Some(s(5))) && !stays(false, None));
         // In control of a desktop that shows nothing new (the person reads a page): kept, whatever another shows.
         assert!(stays(true, Some(s(60))) && stays(true, None));
+    }
+
+    #[test]
+    fn the_wheel_and_typed_characters_are_put_together() {
+        // A notch at once; a precision touchpad's small steps add up; nothing is lost between them.
+        let mut rest = 0;
+        assert_eq!(wheel_notches(&mut rest, 120), 1);
+        assert_eq!([30, 30, 30, 30, 30].map(|d| wheel_notches(&mut rest, d)), [0, 0, 0, 1, 0]);
+        assert_eq!(rest, 30);
+        assert_eq!(wheel_notches(&mut rest, -150), -1);
+        assert_eq!(rest, 0);
+        assert_eq!(wheel_notches(&mut rest, 120 * 50), 10, "at most 10 at once");
+        // A character by itself, an emoji in two halves, a lone half dropped, control characters not typed.
+        let mut high = None;
+        assert_eq!(typed(&mut high, 'a' as u16), Some('a'));
+        assert_eq!(typed(&mut high, 0xD55C), Some('한'));
+        let pair: Vec<u16> = "😀".encode_utf16().collect();
+        assert_eq!((typed(&mut high, pair[0]), typed(&mut high, pair[1])), (None, Some('😀')));
+        assert_eq!((typed(&mut high, pair[0]), typed(&mut high, 'b' as u16)), (None, Some('b')));
+        assert_eq!(typed(&mut high, pair[1]), None, "a second half with no first");
+        assert_eq!((typed(&mut high, 0x0D), typed(&mut high, 0x1B)), (None, None));
     }
 
     #[test]

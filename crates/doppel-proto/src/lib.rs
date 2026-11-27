@@ -253,6 +253,10 @@ impl Live {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -343,6 +347,12 @@ pub enum Action {
         button: Button,
         #[serde(default)]
         double: bool,
+        /// From a viewer: the second press of a double click whose first click was sent already (a person's
+        /// double click arrives as a click and then this). Where clicks are posted messages it is the
+        /// double-click message and the release only; where they are real input it is one more click, which the
+        /// system itself makes a double click.
+        #[serde(default, skip_serializing_if = "is_false")]
+        second: bool,
     },
     /// Unicode text into the focused control. The host splits long text over several requests.
     TypeText { text: String },
@@ -747,7 +757,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_seq_gate() {
-        let req = Request { seq: 7, expires_ms: 0, action: Action::Click { x: 350, y: 250, button: Button::Right, double: true } };
+        let req = Request { seq: 7, expires_ms: 0, action: Action::Click { x: 350, y: 250, button: Button::Right, double: true, second: false } };
         let raw = encode_inbox(&req).unwrap();
         assert_eq!(raw.len(), INBOX_LEN);
         assert!(matches!(decode_inbox(&raw, 6), Inbox::New(r) if r == req));
@@ -763,7 +773,12 @@ mod tests {
     #[test]
     fn click_defaults_to_single_left() {
         let Inbox::New(r) = decode_inbox(br#"{"seq":1,"action":"click","x":1,"y":2}"#, 0) else { panic!() };
-        assert_eq!(r.action, Action::Click { x: 1, y: 2, button: Button::Left, double: false });
+        assert_eq!(r.action, Action::Click { x: 1, y: 2, button: Button::Left, double: false, second: false });
+        // The second press of a viewer's double click; a click without it is written as before.
+        let second = Action::Click { x: 1, y: 2, button: Button::Left, double: false, second: true };
+        let json = serde_json::to_string(&second).unwrap();
+        assert!(json.contains(r#""second":true"#) && serde_json::from_str::<Action>(&json).unwrap() == second);
+        assert!(!serde_json::to_string(&r.action).unwrap().contains("second"));
     }
 
     #[test]
@@ -794,7 +809,7 @@ mod tests {
         let c = Control {
             seq: 2,
             session: 9,
-            actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false }, Action::Key { keys: "enter".into() }],
+            actions: vec![Action::Click { x: 5, y: 6, button: Button::Left, double: false, second: false }, Action::Key { keys: "enter".into() }],
             ..Default::default()
         };
         // A batch from a viewer older than hand-off holds nothing; a keepalive carries no input.

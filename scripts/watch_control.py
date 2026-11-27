@@ -198,6 +198,51 @@ try:
     check("set_value in a browser: a password input's value is in no file", not web["web-secret-5"][0] and not web["web-secret-5"][1], str(web["web-secret-5"]))
     c.call("window", action="close", window="pw page")
 
+    # A person's double click, a touchpad's small wheel steps and an emoji, through the window into a browser page
+    # that says in its title what it got.
+    page = os.path.join(work, "in.html")
+    open(page, "w", encoding="utf-8").write("""<!doctype html><title>in page</title><body style="margin:20px;height:4000px">
+<p id=t style="font:40px monospace;margin:0">alpha beta gamma</p><input id=i aria-label="type here" style="font:30px monospace;width:500px">
+<script>let s='', y=0, v=''; const say=()=>document.title='in page sel['+s+'] y'+y+' v['+v+']';
+t.addEventListener('mouseup',e=>setTimeout(()=>{s=getSelection().toString().trim()+'|clicks'+e.detail;say()},80));
+addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener('input',()=>{v=i.value;say()});</script>""")
+    c.call("launch", command=EDGE, args=["--inprivate", "--user-data-dir=" + os.path.join(work, "edge"), "--no-first-run", "--no-default-browser-check", "--window-size=900,600", "file:///" + page.replace("\\", "/")])
+    wait(lambda: any("in page" in t for t in titles()) or None, 30)
+    def rect(pattern):
+        m = re.search(pattern + r'.*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', c.call("ui_tree", window="in page")[0]["content"][0]["text"])
+        return m and tuple(map(int, m.groups()))
+    text = wait(lambda: rect(r'Text "alpha beta gamma"'), 15)
+    box = rect(r'Edit "type here"')
+    check("the page for the input cases is read", text and box, "%s %s" % (text, box))
+    title = lambda: next((t for t in titles() if "in page" in t), "")
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.2)
+    # A double click as Windows delivers it: down, up, double-click, up. The middle of the line is in "beta".
+    wx, wy = window_point(h, mb, text[0] + text[2] // 2, text[1] + text[3] // 2)
+    for msg in (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x203, WM_LBUTTONUP):
+        u.PostMessageW(h, msg, 1 if msg != WM_LBUTTONUP else 0, lparam(wx, wy)); time.sleep(0.05)
+    time.sleep(1.0)
+    # Click the box, then an emoji as WM_CHAR brings it: two UTF-16 units.
+    bx, by = window_point(h, mb, box[0] + box[2] // 2, box[1] + box[3] // 2)
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(bx, by)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(bx, by))
+    time.sleep(0.6)
+    for unit in "a\U0001F600b".encode("utf-16-le").hex(" ", 2).split():
+        u.PostMessageW(h, WM_CHAR, int(unit[2:] + unit[:2], 16), 1); time.sleep(0.03)
+    time.sleep(1.0)
+    # Four wheel steps of a quarter notch each (a precision touchpad), over the page (last: it moves the page). WM_MOUSEWHEEL has screen points.
+    pt = w.POINT(wx, wy + 200); u.ClientToScreen(h, ctypes.byref(pt))
+    for _ in range(4):
+        u.PostMessageW(h, 0x20A, (-30 & 0xFFFF) << 16, lparam(pt.x & 0xFFFF, pt.y)); time.sleep(0.05)
+    time.sleep(1.0)
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.0)
+    c.call("hand_off")
+    got = title()
+    check("a double click selects the word, not the line (three clicks)", "sel[beta|clicks2]" in got, got[:80])
+    check("small wheel steps add up to a scroll", re.search(r" y([1-9]\d*) ", got), got[:80])
+    check("an emoji typed as two units arrives whole", "v[a\U0001F600b]" in got, got[:80])
+    c.call("window", action="close", window="in page")
+
     # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
     c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up
     c.call("hand_off", reason="nothing to do, press done")

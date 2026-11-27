@@ -257,7 +257,7 @@ mod tests {
     async fn a_late_reply_becomes_a_note_on_the_next_call() {
         let dir = std::env::temp_dir().join(format!("doppel-late-{}", std::process::id()));
         let mut mb = Mailbox::create(dir.clone()).unwrap();
-        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false };
+        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false, second: false };
         let e = mb.request(click, Instant::now() + Duration::from_millis(30)).await.unwrap_err();
         assert!(e.starts_with("no reply") && e.contains("click may still happen"), "{e}");
         let _ = take_notes();
@@ -265,7 +265,7 @@ mod tests {
         let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
         assert_eq!(take_notes(), vec!["the earlier click that timed out did run, late".to_string()]);
         // The note about the person's turn that came with a late reply is not lost.
-        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false };
+        let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false, second: false };
         let _ = mb.request(click, Instant::now() + Duration::from_millis(30)).await;
         let _ = take_notes();
         std::fs::write(dir.join(response_name(3)), r#"{"seq":3,"ok":true,"data":{"person":"the person had control"}}"#).unwrap();
