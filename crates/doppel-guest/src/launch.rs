@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, GetProcessId, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -14,18 +15,12 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 /// Process id, or None when the shell handed the request to an already running process.
 /// The child inherits this process's desktop, so on the hidden desktop it opens there.
 /// allow_shell is the Sandbox (not the hidden desktop); there console programs also get a console of their own.
+/// On the hidden desktop the shells get theirs from conhost (`launch_hidden`), and Notepad is refused.
 pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Option<u32>, String> {
     if !allow_shell {
-        let (program, args) = on_hidden(command, args)?;
-        let wrapped = program != command;
-        let before = if wrapped { processes() } else { Vec::new() };
-        let child = std::process::Command::new(&program).args(&args).spawn().map_err(|e| format!("{command}: {e}"))?;
-        // In a console of its own the program asked for is conhost's child: that is the process the console
-        // window is listed under, and the one to name.
-        let pid = if wrapped { client_of(child.id(), &before).unwrap_or(child.id()) } else { child.id() };
-        return Ok(Some(pid));
+        return launch_hidden(command, args).map(Some);
     }
-    let started = if allow_shell { new_console(command, args) } else { std::process::Command::new(command).args(args).spawn().map(|c| c.id()) };
+    let started = new_console(command, args);
     match started {
         Ok(pid) => Ok(Some(pid)),
         Err(e) if e.kind() == ErrorKind::NotFound && allow_shell => shell_execute(command, args).map_err(|se| format!("{command}: {e}; shell: {se}")),
@@ -33,10 +28,26 @@ pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Optio
     }
 }
 
-/// A command's file name without its folder and `.exe`, in lower case: `C:\Windows\System32\NOTEPAD.EXE` is `notepad`.
+/// The file name a command or path ends in, as Win32 will look for it: no folder, no quotes around it, no dots or
+/// spaces at its end (`notepad.exe.` and `notepad.exe ` open notepad.exe), lower case.
+fn file_name(path: &str) -> String {
+    let unquoted = path.trim().trim_matches('"');
+    unquoted.rsplit(['\\', '/']).next().unwrap_or_default().trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+/// A command's program: its file name without `.exe`. `C:\Windows\System32\NOTEPAD.EXE` is `notepad`.
 fn program(command: &str) -> String {
-    let name = command.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let name = file_name(command);
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// Whether an argument given to a shell is Notepad to run, and nothing else: the bare name, or a path that ends
+/// in `notepad.exe`. A longer text with the word in it (`Write-Output C:\notes\notepad`) or a path to something
+/// called notepad (`C:\notes\notepad`, a folder or a file to read) is not.
+fn names_notepad(arg: &str) -> bool {
+    let unquoted = arg.trim().trim_matches('"');
+    let name = file_name(arg);
+    !unquoted.contains(char::is_whitespace) && (name == "notepad.exe" || (name == "notepad" && !unquoted.contains(['\\', '/'])))
 }
 
 const NO_NOTEPAD: &str = "notepad is not started on the hidden desktop: Windows 11 Notepad reopens the user's own tabs there, so what \
@@ -44,30 +55,72 @@ is typed goes into their documents, and its process stays behind after the sessi
 args [\"-NoProfile\", \"-Command\", \"Set-Content -Encoding UTF8 -Path <file> -Value @('line 1','line 2')\"]; to edit one, use an editor \
 with a profile folder of its own (VS Code with --user-data-dir and --extensions-dir), or the Sandbox backend";
 
-/// What is really started on the hidden desktop for `command args` (found 2026-11-27 in real use).
+/// On the hidden desktop (found 2026-11-27 in real use): Err for Notepad, else whether the program is a shell,
+/// which gets a console of its own (`launch_hidden`).
 /// - Notepad is refused, under any spelling or folder, also as the program a shell is asked to run: the Windows 11
 ///   one restores the user's saved tabs, and typing lands in their documents.
-/// - cmd, powershell and pwsh are started as `conhost.exe <command> <args>`: started plainly they get this
-///   process's standard handles, which are no console, and no window of their own (cmd exits at once, or the
-///   console goes to the default terminal). conhost gives them a console window on this desktop.
-fn on_hidden(command: &str, args: &[String]) -> Result<(String, Vec<String>), String> {
+/// - cmd, powershell and pwsh started plainly get this process's standard handles, which are no console, and no
+///   window: `launch` answered with a pid and nothing to type into.
+fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
     let name = program(command);
     let shell = matches!(name.as_str(), "cmd" | "powershell" | "pwsh");
-    if name == "notepad" || ((shell || name == "conhost") && args.iter().any(|a| program(a) == "notepad")) {
+    if name == "notepad" || ((shell || name == "conhost") && args.iter().any(|a| names_notepad(a))) {
         return Err(NO_NOTEPAD.into());
     }
-    if shell {
-        return Ok(("conhost.exe".into(), std::iter::once(command.to_string()).chain(args.iter().cloned()).collect()));
-    }
-    Ok((command.to_string(), args.to_vec()))
+    Ok(shell)
 }
 
-/// Every process now: (pid, parent's pid).
-fn processes() -> Vec<(u32, u32)> {
+/// The environment variable that carries a shell's command line to conhost.
+const LINE: &str = "DOPPEL_LAUNCH_LINE";
+
+/// Start a program on the hidden desktop; the process id to name.
+///
+/// A shell is started as `conhost.exe %DOPPEL_LAUNCH_LINE%`, its whole command line in that variable.
+/// - Not with CREATE_NEW_CONSOLE, as in the Sandbox: the new console is handed to the default terminal, and the
+///   window opens on the user's screen (measured 2026-11-27 with Windows Terminal 1.25 as the default: both cmd
+///   and powershell came up there, none on the hidden desktop). A conhost started by name keeps its window, on
+///   this desktop.
+/// - Not as `conhost.exe cmd.exe <args>`: conhost expands `%NAME%` in the command line it starts, so an argument
+///   would arrive changed. It expands once: the line it finds in the variable is used as it is.
+/// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first.
+fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
+    let shell = on_hidden(command, args)?;
+    // The program the console window is listed under is conhost's child: that is the one to name.
+    let before = if shell || program(command) == "conhost" { processes() } else { None };
+    let child = if shell {
+        if !found(command) {
+            return Err(format!("{command}: {}", std::io::Error::from_raw_os_error(2)));
+        }
+        let line = command_line(command, args);
+        if line.encode_utf16().count() > 32_000 {
+            return Err(format!("{command}: the command line is too long ({} characters; at most 32000)", line.chars().count()));
+        }
+        std::process::Command::new("conhost.exe").arg(format!("%{LINE}%")).env(LINE, line).spawn()
+    } else {
+        std::process::Command::new(command).args(args).spawn()
+    }
+    .map_err(|e| format!("{command}: {e}"))?;
+    Ok(before.and_then(|b| client_of(child.id(), &b)).unwrap_or(child.id()))
+}
+
+/// The command line CreateProcess gets for `command args`.
+fn command_line(command: &str, args: &[String]) -> String {
+    std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether CreateProcess would find `command`: as a path, or by name in the folders it searches (`.exe` added
+/// when the name has no extension).
+fn found(command: &str) -> bool {
+    let name = HSTRING::from(command.trim().trim_matches('"'));
+    unsafe { SearchPathW(PCWSTR::null(), &name, windows::core::w!(".exe"), Some(&mut [0u16; 1]), None) > 0 }
+}
+
+/// Every process now, as (pid, parent's pid); None when they cannot be listed.
+fn processes() -> Option<Vec<(u32, u32)>> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
     let mut all = Vec::new();
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return all };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snap, &mut e).is_ok();
         while more {
@@ -76,7 +129,7 @@ fn processes() -> Vec<(u32, u32)> {
         }
         let _ = CloseHandle(snap);
     }
-    all
+    Some(all)
 }
 
 /// The child of `parent` among `now` that was not there `before`. A process keeps the number of a parent that
@@ -86,11 +139,12 @@ fn new_child(parent: u32, before: &[(u32, u32)], now: &[(u32, u32)]) -> Option<u
     now.iter().find(|p| p.1 == parent && !before.contains(p)).map(|p| p.0)
 }
 
-/// The program a conhost started by `launch` runs: its new child process, looked for up to a second.
+/// The program a conhost started by `launch` runs: its new child process, looked for up to a second. `before`:
+/// the processes there were before conhost was started (without that list nothing is guessed).
 fn client_of(conhost: u32, before: &[(u32, u32)]) -> Option<u32> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
-        let found = new_child(conhost, before, &processes());
+        let found = processes().and_then(|now| new_child(conhost, before, &now));
         if found.is_some() || std::time::Instant::now() >= until {
             return found;
         }
@@ -102,8 +156,7 @@ fn client_of(conhost: u32, before: &[(u32, u32)]) -> Option<u32> {
 /// child this GUI process's standard handles, which are not a console: powershell and cmd then read end-of-input
 /// and exit at once, even with -NoExit or /k. GUI programs ignore the flag. Same PATH search and .exe default.
 fn new_console(command: &str, args: &[String]) -> std::io::Result<u32> {
-    let line = std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ");
-    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let mut line: Vec<u16> = command_line(command, args).encode_utf16().chain([0]).collect();
     let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
@@ -164,14 +217,19 @@ fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{new_child, on_hidden, quote};
+    use super::{command_line, found, new_child, on_hidden, quote};
 
     #[test]
     fn the_shell_in_a_new_console_is_the_new_child_not_an_old_process_with_that_parent_number() {
         let before = [(10, 1), (500, 77), (20, 1)]; // 500 was started by an older process 77, long gone
         assert_eq!(new_child(77, &before, &[(10, 1), (500, 77), (20, 1), (77, 30)]), None, "not there yet");
         assert_eq!(new_child(77, &before, &[(10, 1), (500, 77), (20, 1), (77, 30), (600, 77)]), Some(600));
-        assert_eq!(new_child(77, &[], &[(600, 77)]), Some(600));
+    }
+
+    #[test]
+    fn a_shell_that_is_not_there_is_not_started() {
+        assert!(found("cmd") && found("cmd.exe") && found("CMD.EXE") && found(r"C:\Windows\System32\cmd.exe") && found("powershell"));
+        assert!(!found(r"C:\missing\cmd.exe") && !found("no-such-shell-here") && !found(r"C:\Windows\System32\cmd.exe\x"));
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -182,7 +240,9 @@ mod tests {
     fn notepad_is_refused_on_the_hidden_desktop_under_any_name() {
         for command in ["notepad", "notepad.exe", "NOTEPAD.EXE", "Notepad", r"C:\Windows\System32\notepad.exe", r"C:\WINDOWS\notepad.exe",
             "C:/Windows/System32/Notepad.exe", r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2410.21.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe",
-            r#""C:\Windows\System32\notepad.exe""#, " notepad.exe "]
+            r#""C:\Windows\System32\notepad.exe""#, " notepad.exe ",
+            // Win32 drops dots and spaces at the end of a file name before it opens it.
+            r"C:\Windows\System32\notepad.exe.", "notepad.exe...", "notepad.", r"C:\Windows\notepad.exe . ", r#""notepad.exe.""#]
         {
             let e = on_hidden(command, &s(&["a.txt"])).unwrap_err();
             assert!(e.contains("user's own tabs") && e.contains("Set-Content"), "{command}: {e}");
@@ -192,31 +252,35 @@ mod tests {
         assert!(on_hidden("cmd", &s(&["/c", "start", "", r"C:\Windows\notepad.exe", "a.txt"])).is_err());
         assert!(on_hidden("conhost.exe", &s(&["notepad"])).is_err());
         assert!(on_hidden("powershell.exe", &s(&["-Command", "Notepad"])).is_err());
-        // Not everything with the word in it: another program, a file to open, a longer name.
-        assert!(on_hidden("notepad++.exe", &[]).is_ok() && on_hidden("notepad2", &[]).is_ok());
-        assert!(on_hidden("code.exe", &s(&["notepad"])).is_ok());
-        assert!(on_hidden("cmd.exe", &s(&["/c", "type", "notepad.txt"])).is_ok());
+        assert!(on_hidden("pwsh", &s(&["-Command", r"C:\Windows\System32\notepad.exe."])).is_err());
+        // Not everything with the word in it: another program, a longer name, an argument of a program that is no shell.
+        assert_eq!(on_hidden("notepad++.exe", &[]), Ok(false));
+        assert_eq!(on_hidden("notepad2", &[]), Ok(false));
+        assert_eq!(on_hidden("code.exe", &s(&["notepad"])), Ok(false));
+        // Nor a shell's argument that is a text or a path with the word in it, not Notepad to run.
+        assert_eq!(on_hidden("powershell.exe", &s(&["-NoProfile", "-Command", r"Write-Output C:\notes\notepad"])), Ok(true));
+        assert_eq!(on_hidden("cmd.exe", &s(&["/c", "type", "notepad.txt"])), Ok(true));
+        assert_eq!(on_hidden("cmd.exe", &s(&["/c", "dir", r"C:\notes\notepad"])), Ok(true));
+        assert_eq!(on_hidden("cmd.exe", &s(&["/c", "echo notepad.exe is not started"])), Ok(true));
     }
 
     #[test]
-    fn shells_get_a_console_of_their_own_on_the_hidden_desktop() {
-        let args = s(&["/k", "echo two words", r#"say "hi""#, r"C:\dir with space\", "", "한글 & <tab>\t"]);
+    fn only_shells_get_a_console_of_their_own_on_the_hidden_desktop() {
         for command in ["cmd", "cmd.exe", "CMD.EXE", r"C:\Windows\System32\cmd.exe", "powershell", "PowerShell.exe",
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "pwsh", r"C:\Program Files\PowerShell\7\pwsh.exe"]
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "pwsh", r"C:\Program Files\PowerShell\7\pwsh.exe", "cmd.exe."]
         {
-            let (program, wrapped) = on_hidden(command, &args).unwrap();
-            assert_eq!(program, "conhost.exe", "{command}");
-            // The command as it was given, then every argument as it was given: nothing joined, split or quoted here.
-            assert_eq!(wrapped[0], command);
-            assert_eq!(wrapped[1..], args[..], "{command}");
+            assert_eq!(on_hidden(command, &s(&["/k", "echo two words"])), Ok(true), "{command}");
         }
-        assert_eq!(on_hidden("powershell.exe", &[]).unwrap(), ("conhost.exe".to_string(), s(&["powershell.exe"])));
-        // Already in conhost: not wrapped again. Other programs: as given.
-        assert_eq!(on_hidden("conhost.exe", &s(&["cmd.exe", "/k"])).unwrap(), ("conhost.exe".to_string(), s(&["cmd.exe", "/k"])));
-        assert_eq!(on_hidden(r"C:\Windows\System32\conhost.exe", &s(&["pwsh"])).unwrap().0, r"C:\Windows\System32\conhost.exe");
-        for command in ["msedge.exe", "cmdkey.exe", "powershell_ise.exe", r"C:\tools\cmd\app.exe", "python.exe"] {
-            assert_eq!(on_hidden(command, &args).unwrap(), (command.to_string(), args.clone()), "{command}");
+        for command in ["conhost.exe", "msedge.exe", "cmdkey.exe", "powershell_ise.exe", r"C:\tools\cmd\app.exe", "python.exe"] {
+            assert_eq!(on_hidden(command, &s(&["cmd.exe"])), Ok(false), "{command}");
         }
+    }
+
+    /// What conhost finds in the variable and starts: every argument as one, `%NAME%` as written.
+    #[test]
+    fn a_shells_command_line_keeps_each_argument_whole() {
+        assert_eq!(command_line("cmd.exe", &s(&["/c", "echo two words", "%TEMP%", r#"say "hi""#, "", r"C:\dir with space\"])),
+            r#"cmd.exe /c "echo two words" %TEMP% "say \"hi\"" "" "C:\dir with space\\""#);
     }
 
     #[test]

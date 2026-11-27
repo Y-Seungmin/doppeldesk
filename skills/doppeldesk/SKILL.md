@@ -85,8 +85,8 @@ with the file path) and read it back with `ui_tree` before saying it is saved. C
 read it from a `screenshot`.
 
 Console programs (hidden desktop): `launch` starts `cmd`, `powershell` and `pwsh` inside `conhost.exe`, which
-gives them a console window on the agent desktop (started plainly they get none); the reply names the shell's
-own process. Typing and keys work as above. Their replies say `unverified: nothing visible changed` every time,
+gives them a console window on the agent desktop (started plainly they get none, or one in the user's own
+terminal); the reply names the shell's own process. Typing and keys work as above. Their replies say `unverified: nothing visible changed` every time,
 because a console's text is not a value that can be read back: that is expected there, so check with a
 `screenshot`.
 

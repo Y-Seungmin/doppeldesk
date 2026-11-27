@@ -30,17 +30,18 @@ impl Session {
         }
     }
 
-    /// Dropping a Hidden session kills its job; a Sandbox has to be closed by hand.
-    fn stop(&mut self) -> Result<(), String> {
+    /// Dropping a Hidden session kills its job; a Sandbox has to be closed by hand. Ok: the processes of a hidden
+    /// session outside its job (packaged apps) that could not be ended.
+    fn stop(&mut self) -> Result<Vec<u32>, String> {
         match self {
             Session::Sandbox(s) => {
                 if !s.killed {
                     sandbox::kill();
                     s.killed = true;
                 }
-                sandbox::wait_gone()
+                sandbox::wait_gone().map(|()| Vec::new())
             }
-            Session::Hidden(_) => Ok(()),
+            Session::Hidden(h) => Ok(h.end_strays()),
         }
     }
 
@@ -462,6 +463,15 @@ pub struct HandOffArgs {
     pub wait_s: Option<u32>,
 }
 
+/// session_stop's answer. `left`: processes the session started outside its job that could not be ended.
+fn stopped_text(left: &[u32]) -> String {
+    if left.is_empty() {
+        return "stopped".into();
+    }
+    let pids = left.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+    format!("stopped, but {} started in the session could not be ended and still run{} without a window (pid {pids}): tell the user", if left.len() == 1 { "a program" } else { "programs" }, if left.len() == 1 { "s" } else { "" })
+}
+
 /// Whether session_stop may stop now. `answer`: what the guest said to the one request that asks whose turn it is
 /// and has it give no more control (the turn, and whether it took that lock); None when no good answer came (no
 /// reply, an error sending, a reply that cannot be read). `beat_age`: how old the guest's last beat is (None: no
@@ -775,10 +785,10 @@ impl Doppel {
         }
         // Keep the session while it is not really gone, so session_stop can be called again.
         match s.stop() {
-            Ok(()) => {
+            Ok(left) => {
                 guard.take();
                 self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                done("stopped")
+                done(stopped_text(&left))
             }
             Err(e) => fail(e),
         }
@@ -912,8 +922,7 @@ Off on the hidden desktop unless the user allowed it, because that clipboard is 
 
     #[tool(
         description = "Start a program on the agent desktop (path, or a name found on its PATH such as msedge). Hidden desktop only: \
-notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing would go into their documents); cmd, \
-powershell and pwsh get a console window of their own; \
+notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing would go into their documents); \
 a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
 screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
 --user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance; Edge also \
@@ -1094,6 +1103,13 @@ impl ServerHandler for Doppel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_stop_says_what_it_could_not_end() {
+        assert_eq!(stopped_text(&[]), "stopped");
+        assert_eq!(stopped_text(&[412]), "stopped, but a program started in the session could not be ended and still runs without a window (pid 412): tell the user");
+        assert_eq!(stopped_text(&[412, 9]), "stopped, but programs started in the session could not be ended and still run without a window (pid 412, 9): tell the user");
+    }
 
     #[test]
     fn session_stop_stops_only_on_the_guests_word_or_a_dead_guest() {

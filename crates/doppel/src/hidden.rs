@@ -64,25 +64,50 @@ fn filetime_now() -> u64 {
 }
 
 impl Hidden {
-    /// End what `stray` names. Called when the session stops, while the hidden desktop's windows still exist.
-    unsafe fn end_strays(&self) {
+    /// End what `stray` names; the process ids it could not end come back. Called when the session stops, while
+    /// the hidden desktop's windows still exist.
+    ///
+    /// The processes are opened first and looked at again while their handles are held: a process id can pass to
+    /// another process only once the last handle to the old one is closed, so what the second look says about a
+    /// number is about the process that is open here. When either desktop's windows cannot be listed whole,
+    /// nothing is ended: a process missing from the user's list would look like one of the session's.
+    pub fn end_strays(&self) -> Vec<u32> {
+        let mut left = Vec::new();
         unsafe {
-            let (mut ours, mut theirs) = (Vec::<u32>::new(), Vec::<u32>::new());
-            let _ = EnumDesktopWindows(Some(self.desktop), Some(window_pid), LPARAM(&mut ours as *mut _ as isize));
-            // This process lives on the user's desktop: EnumWindows lists that one.
-            let _ = EnumWindows(Some(window_pid), LPARAM(&mut theirs as *mut _ as isize));
-            for pid in ours {
-                let Ok(process) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
-                let (mut created, mut x, mut y, mut z) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-                let created = GetProcessTimes(process, &mut created, &mut x, &mut y, &mut z)
-                    .ok()
-                    .map(|_| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64);
-                if stray(pid, std::process::id(), &theirs, created, self.since) {
-                    let _ = TerminateProcess(process, 0);
+            let list = |desktop: Option<HDESK>| {
+                let mut pids = Vec::<u32>::new();
+                let to = LPARAM(&mut pids as *mut _ as isize);
+                let whole = match desktop {
+                    Some(d) => EnumDesktopWindows(Some(d), Some(window_pid), to).is_ok(),
+                    None => EnumWindows(Some(window_pid), to).is_ok(), // this process lives on the user's desktop
+                };
+                whole.then_some(pids)
+            };
+            let Some(first) = list(Some(self.desktop)) else { return left };
+            let held: Vec<(u32, HANDLE, bool)> = first
+                .into_iter()
+                .filter_map(|pid| {
+                    let open = |rights| OpenProcess(rights, false, pid).ok();
+                    open(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+                        .map(|h| (pid, h, true))
+                        .or_else(|| open(PROCESS_QUERY_LIMITED_INFORMATION).map(|h| (pid, h, false)))
+                })
+                .collect();
+            let looked = list(Some(self.desktop)).zip(list(None));
+            for (pid, process, may_end) in held {
+                if let Some((ours, theirs)) = &looked {
+                    let (mut created, mut x, mut y, mut z) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                    let created = GetProcessTimes(process, &mut created, &mut x, &mut y, &mut z)
+                        .ok()
+                        .map(|_| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64);
+                    if ours.contains(&pid) && stray(pid, std::process::id(), theirs, created, self.since) && (!may_end || TerminateProcess(process, 0).is_err()) {
+                        left.push(pid);
+                    }
                 }
                 let _ = CloseHandle(process);
             }
         }
+        left
     }
 }
 
@@ -92,7 +117,7 @@ unsafe impl Send for Hidden {}
 impl Drop for Hidden {
     fn drop(&mut self) {
         unsafe {
-            self.end_strays();
+            let _ = self.end_strays();
             let _ = TerminateJobObject(self.job, 0);
             let _ = CloseHandle(self.job);
             // Windows destroys the desktop once its last handle is closed and no thread uses it any more.
