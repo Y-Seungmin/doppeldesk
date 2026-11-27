@@ -97,12 +97,28 @@ fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
         if line.encode_utf16().count() > 32_000 {
             return Err(format!("{command}: the command line is too long ({} characters; at most 32000)", line.chars().count()));
         }
-        std::process::Command::new("conhost.exe").arg(format!("%{LINE}%")).env(LINE, line).spawn()
+        // Windows' own conhost by its path: by name, one in a folder that is earlier in PATH would be started.
+        std::process::Command::new(std::path::Path::new(&system_dir()).join("conhost.exe")).arg(format!("%{LINE}%")).env(LINE, line).spawn()
     } else {
         std::process::Command::new(command).args(args).spawn()
     }
     .map_err(|e| format!("{command}: {e}"))?;
-    Ok(before.and_then(|b| client_of(child.id(), &b)).unwrap_or(child.id()))
+    let mut child = child;
+    let pid = child.id();
+    Ok(before.and_then(|b| client_of(pid, &b, || !matches!(child.try_wait(), Ok(None)))).unwrap_or(pid))
+}
+
+fn system_dir() -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32")
+}
+
+/// The folders a bare program name is looked for in: Windows' own, then those of PATH that are whole paths.
+/// Never the current folder, and no folder that depends on it (`.`, a relative one): it is the folder the agent's
+/// client works in, which may be a repository nobody vouches for, and a `cmd.exe` put there would be started.
+fn search_dirs(system: &str, path: &str) -> String {
+    let whole = |d: &&str| std::path::Path::new(d.trim_matches('"')).is_absolute();
+    std::iter::once(system).chain(path.split(';').map(str::trim).filter(whole)).collect::<Vec<_>>().join(";")
 }
 
 /// The command line CreateProcess gets for `command args`.
@@ -110,12 +126,16 @@ fn command_line(command: &str, args: &[String]) -> String {
     std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ")
 }
 
-/// Where CreateProcess would find `command`: the full path of a path, or of a name in the folders it searches
-/// (`.exe` added when the name has no extension). None when it is not there.
+/// Where `command` is: the full path of a path (as it is given, also one from the current folder), or of a bare
+/// name in `search_dirs` (`.exe` added when the name has no extension). None when it is not there.
 fn found(command: &str) -> Option<String> {
-    let name = HSTRING::from(command.trim().trim_matches('"'));
+    let command = command.trim().trim_matches('"');
+    let name = HSTRING::from(command);
+    // SearchPathW's own order (no folders given) has the current folder before PATH.
+    let dirs = (!command.contains(['\\', '/', ':'])).then(|| HSTRING::from(search_dirs(&system_dir(), &std::env::var("PATH").unwrap_or_default())));
+    let dirs = dirs.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
     let mut path = vec![0u16; 32_768];
-    let n = unsafe { SearchPathW(PCWSTR::null(), &name, windows::core::w!(".exe"), Some(&mut path), None) } as usize;
+    let n = unsafe { SearchPathW(dirs, &name, windows::core::w!(".exe"), Some(&mut path), None) } as usize;
     (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n]))
 }
 
@@ -143,13 +163,14 @@ fn new_child(parent: u32, before: &[(u32, u32)], now: &[(u32, u32)]) -> Option<u
     now.iter().find(|p| p.1 == parent && !before.contains(p)).map(|p| p.0)
 }
 
-/// The program a conhost started by `launch` runs: its new child process, looked for up to a second. `before`:
-/// the processes there were before conhost was started (without that list nothing is guessed).
-fn client_of(conhost: u32, before: &[(u32, u32)]) -> Option<u32> {
+/// The program a conhost started by `launch` runs: its new child process, looked for up to a second, or until
+/// conhost has `ended` (its program is done already, as `cmd /c echo hi` is at once). `before`: the processes
+/// there were before conhost was started (without that list nothing is guessed).
+fn client_of(conhost: u32, before: &[(u32, u32)], mut ended: impl FnMut() -> bool) -> Option<u32> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
         let found = processes().and_then(|now| new_child(conhost, before, &now));
-        if found.is_some() || std::time::Instant::now() >= until {
+        if found.is_some() || ended() || std::time::Instant::now() >= until {
             return found;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -221,7 +242,34 @@ fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_line, found, new_child, on_hidden, quote};
+    use super::{client_of, command_line, found, new_child, on_hidden, quote, search_dirs};
+
+    #[test]
+    fn a_bare_name_is_never_looked_for_in_the_current_folder() {
+        let sys = r"C:\Windows\System32";
+        assert_eq!(search_dirs(sys, r"C:\tools;.;bin;..\x;;\rooted;C:relative; D:\more ;"), format!(r"{sys};C:\tools;D:\more"));
+        assert_eq!(search_dirs(sys, ""), sys);
+        // A program of that name in the current folder is not the one found; asked for by a path, it is.
+        let dir = std::env::temp_dir().join(format!("doppel-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmd.exe"), b"not a program").unwrap();
+        std::fs::write(dir.join("only-here.exe"), b"not a program").unwrap();
+        let was = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let (cmd, only, by_path) = (found("cmd"), found("only-here"), found(r".\only-here.exe"));
+        std::env::set_current_dir(was).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cmd.is_some_and(|p| p.to_ascii_lowercase().ends_with(r"\system32\cmd.exe")));
+        assert_eq!(only, None);
+        assert!(by_path.is_some_and(|p| p.ends_with("only-here.exe")));
+    }
+
+    #[test]
+    fn a_console_that_has_ended_is_not_waited_for() {
+        let t = std::time::Instant::now();
+        assert_eq!(client_of(u32::MAX, &[], || true), None);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn the_shell_in_a_new_console_is_the_new_child_not_an_old_process_with_that_parent_number() {

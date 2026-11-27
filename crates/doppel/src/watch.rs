@@ -20,10 +20,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
     FW_NORMAL, FillRect, GetStockObject, HALFTONE, HDC, HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, Polygon, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    PS_SOLID, Polygon, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_VendorMicrosoftBuiltIn, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
@@ -213,6 +214,7 @@ fn watch_files(hwnd: isize) {
                     if !CHANGED.swap(true, std::sync::atomic::Ordering::SeqCst)
                         && unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_FILES_CHANGED, WPARAM(0), LPARAM(0)) }.is_err()
                     {
+                        let _ = unsafe { FindCloseChangeNotification(h) };
                         return; // the window is gone
                     }
                     if unsafe { FindNextChangeNotification(h) }.is_err() {
@@ -355,7 +357,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let used = STATE.with_borrow_mut(|s| {
                     s.as_mut().is_some_and(|s| {
                         let used = input(s, hwnd, msg, wp, lp);
-                        if used && s.ctl.on {
+                        // Also the hand-back ("done" without control): control is off then, the word still goes.
+                        if used && (s.ctl.on || s.ctl.say.release) {
                             control_tick(s);
                         }
                         used
@@ -742,11 +745,14 @@ fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
 
 /// The longest side of a picture that is shown (the biggest screens are 8K, 7680 wide).
 const SIDE_MAX: u32 = 16384;
+/// The most pixels of a picture that is shown: a little over 8K (7680 x 4320 is 33 million; 140 MB as BGRA).
+/// SIDE_MAX alone lets a small file ask for 16384 x 16384, a gigabyte.
+const PIXELS_MAX: u64 = 35_000_000;
 
-/// Bytes of a `w` x `h` picture as BGRA, or None for one that is not shown: no width or height, or a side past
-/// SIDE_MAX (what the file says its size is decides how much memory is asked for).
+/// Bytes of a `w` x `h` picture as BGRA, or None for one that is not shown: no width or height, a side past
+/// SIDE_MAX or more pixels than PIXELS_MAX (what the file says its size is decides how much memory is asked for).
 fn frame_len(w: u32, h: u32) -> Option<usize> {
-    if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX {
+    if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX || w as u64 * h as u64 > PIXELS_MAX {
         return None;
     }
     (w as usize).checked_mul(h as usize)?.checked_mul(4)
@@ -776,7 +782,8 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
     unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(raw).ok()?;
-        let dec = wic.CreateDecoder(&GUID_ContainerFormatJpeg, std::ptr::null()).ok()?;
+        // Windows' own JPEG decoder before any other that is installed for JPEG (the vendor is a preference).
+        let dec = wic.CreateDecoder(&GUID_ContainerFormatJpeg, &GUID_VendorMicrosoftBuiltIn).ok()?;
         dec.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
@@ -793,7 +800,8 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
 /// The picture's place in the window: centred, aspect kept, above the status line.
 fn picture_rect(area: RECT, f: &Frame) -> RECT {
     let (aw, ah) = ((area.right - area.left) as f64, (area.bottom - area.top - BAR) as f64);
-    let k = (aw / f.w as f64).min(ah / f.h as f64);
+    // Never less than nothing: a window lower than its status line has no room for the picture.
+    let k = (aw / f.w as f64).min(ah / f.h as f64).max(0.0);
     let (w, h) = ((f.w as f64 * k) as i32, (f.h as f64 * k) as i32);
     let (x, y) = (area.left + (aw as i32 - w) / 2, area.top + (ah as i32 - h) / 2);
     RECT { left: x, top: y, right: x + w, bottom: y + h }
@@ -803,6 +811,9 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
     unsafe {
         let area = client(hwnd);
         let (cw, ch) = (area.right - area.left, area.bottom - area.top);
+        if cw <= 0 || ch <= 0 {
+            return; // minimized: nothing to draw on
+        }
         let dc = CreateCompatibleDC(Some(target));
         let bmp = CreateCompatibleBitmap(target, cw, ch);
         let old = SelectObject(dc, bmp.into());
@@ -814,6 +825,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         if let (Some(f), Some((_, _, live))) = (&s.frame, &s.shown) {
             let pr = picture_rect(area, f);
             SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None); // asked for after HALFTONE (SetStretchBltMode's documentation)
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1207,11 +1219,25 @@ mod tests {
     #[test]
     fn a_picture_has_a_size_that_can_be_shown() {
         assert_eq!(frame_len(1920, 1200), Some(1920 * 1200 * 4));
-        assert_eq!(frame_len(SIDE_MAX, SIDE_MAX), Some(SIDE_MAX as usize * SIDE_MAX as usize * 4));
-        // Nothing to show, or more than any screen: w * h * 4 wrapped to 0 in 32 bits for 32768 x 32768.
-        for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX)] {
+        assert_eq!(frame_len(7680, 4320), Some(7680 * 4320 * 4), "8K");
+        assert_eq!(frame_len(SIDE_MAX, 2000), Some(SIDE_MAX as usize * 2000 * 4), "a long strip of screens");
+        // Nothing to show, or more than any screen: w * h * 4 wrapped to 0 in 32 bits for 32768 x 32768; each side
+        // allowed but a gigabyte together.
+        for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
             assert_eq!(frame_len(w, h), None, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn the_picture_has_no_place_in_a_window_without_room() {
+        let f = Frame { w: 1920, h: 1080, bgra: Vec::new() };
+        // Minimized (no client area at all), and lower than the status line.
+        for area in [RECT::default(), RECT { left: 0, top: 0, right: 400, bottom: BAR - 4 }] {
+            let r = picture_rect(area, &f);
+            assert!(r.right == r.left && r.bottom == r.top, "{r:?}");
+        }
+        let r = picture_rect(RECT { left: 0, top: 0, right: 960, bottom: 540 + BAR }, &f);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 960, 540));
     }
 
     #[test]

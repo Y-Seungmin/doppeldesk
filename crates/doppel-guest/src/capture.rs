@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACKNESS, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDIBits,
-    HALFTONE, HBITMAP, HDC, HGDIOBJ, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
+    HALFTONE, HBITMAP, HDC, HGDIOBJ, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -111,7 +111,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
         let on_screen = |f: &RECT| [f.left.max(0), f.top.max(0), f.right.min(w), f.bottom.min(h)];
         let frames: Vec<[i32; 4]> = plan.iter().map(|(_, _, f, _)| on_screen(f)).collect();
         let mut behind = hidden_behind(&plan.iter().zip(&frames).map(|((_, _, _, solid), frame)| (*frame, *solid)).collect::<Vec<_>>());
-        // Windows that came out black in this picture: not drawn a second time in it.
+        // Windows that came out black in this picture, or could not be printed: not asked a second time in it.
         let mut black_now = vec![false; plan.len()];
         // Twice at most: when a window counted on to hide others did not get onto the canvas, once more with
         // every window drawn.
@@ -142,6 +142,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
                 let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
                 let black = win.all_black(ww, wh);
+                black_now[i] = !printed;
                 blank.retain(|b| b.0 != id);
                 if printed && black {
                     black_now[i] = true;
@@ -282,6 +283,7 @@ impl Surface {
             }
             let old = SelectObject(dc, bmp.into());
             SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None); // asked for after HALFTONE (SetStretchBltMode's documentation)
             Some(Surface { dc, bmp, old, bits: bits.cast(), w, h })
         }
     }

@@ -11,15 +11,15 @@
 use std::time::{Duration, Instant};
 
 use doppel_proto::READY_NAME;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess,
+    CREATE_SUSPENDED, CreateProcessW, GetProcessTimes, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, GetWindowThreadProcessId};
 use windows::core::{BOOL, HSTRING, PWSTR};
@@ -36,6 +36,18 @@ pub struct Hidden {
     desktop: HDESK,
     /// When the session began, as a FILETIME number (100 ns since 1601), to tell its processes from older ones.
     since: u64,
+    /// `end_strays` was called (session_stop reports what it left): not done a second time when dropped.
+    strays_ended: bool,
+}
+
+/// How many hidden desktops this server has made: each gets a name of its own (`desktop_name`).
+static DESKTOPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The hidden desktop's name: this server's (two clients each have their own), and never one this server used
+/// before. A desktop lives on while a program that could not be ended is still on it, and CreateDesktop with its
+/// name would hand that one back, old windows and all (measured 2026-11-27).
+fn desktop_name(pid: u32, nth: u32) -> String {
+    format!("doppeldesk-{pid}-{nth}")
 }
 
 /// Whether the process `pid`, which has a window on the hidden desktop, is ended with the session although it
@@ -82,15 +94,17 @@ impl Hidden {
     /// another process only once the last handle to the old one is closed, so what the second look says about a
     /// number is about the process that is open here. When either desktop's windows cannot be listed whole,
     /// nothing is ended: a process missing from the user's list would look like one of the session's.
-    pub fn end_strays(&self) -> Vec<u32> {
+    pub fn end_strays(&mut self) -> Vec<u32> {
+        self.strays_ended = true;
         let mut left = Vec::new();
         unsafe {
             let list = |desktop: Option<HDESK>| {
                 let mut pids = Vec::<u32>::new();
                 let to = LPARAM(&mut pids as *mut _ as isize);
+                // Every window, also those inside others (EnumChildWindows works on another desktop's windows too,
+                // measured 2026-11-27). This process lives on the user's desktop.
                 let whole = match desktop {
-                    Some(d) => EnumDesktopWindows(Some(d), Some(window_pid), to).is_ok(),
-                    // This process lives on the user's desktop. Every window there, also those inside others.
+                    Some(d) => EnumDesktopWindows(Some(d), Some(window_pid_deep), to).is_ok(),
                     None => EnumWindows(Some(window_pid_deep), to).is_ok(),
                 };
                 whole.then_some(pids)
@@ -141,7 +155,11 @@ unsafe impl Send for Hidden {}
 impl Drop for Hidden {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.end_strays();
+            // Before the job is ended: its processes are then still whole, and ending them here cannot fail on
+            // one that is already going.
+            if !self.strays_ended {
+                let _ = self.end_strays();
+            }
             let _ = TerminateJobObject(self.job, 0);
             let _ = CloseHandle(self.job);
             // Windows destroys the desktop once its last handle is closed and no thread uses it any more.
@@ -171,7 +189,7 @@ impl Hidden {
         remove_stale(&all);
         let mailbox = Mailbox::create(all.join(std::process::id().to_string()).join("mailbox"))?;
         // Unique per server process, so two clients each get their own desktop.
-        let name = format!("doppeldesk-{}", std::process::id());
+        let name = desktop_name(std::process::id(), DESKTOPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
 
         let t0 = Instant::now();
         let since = filetime_now();
@@ -188,7 +206,7 @@ impl Hidden {
             (desktop, job)
         };
         // From here Drop cleans up whatever happens.
-        let mut me = Hidden { mailbox, boot: Duration::ZERO, job, desktop, since };
+        let mut me = Hidden { mailbox, boot: Duration::ZERO, job, desktop, since, strays_ended: false };
         unsafe { me.spawn_guest(&guest, &name)? };
 
         let ready = me.mailbox.dir().join(READY_NAME);
@@ -238,12 +256,12 @@ fn remove_stale(all: &std::path::Path) {
     }
 }
 
+/// Not by its exit code: a process that ended with 259 would read as still running (GetExitCodeProcess's
+/// documentation). A process that has ended is signalled.
 pub(crate) fn process_alive(pid: u32) -> bool {
-    const STILL_ACTIVE: u32 = 259;
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE;
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
         let _ = CloseHandle(h);
         alive
     }
@@ -270,7 +288,25 @@ unsafe fn kill_on_close_job() -> Result<HANDLE, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::stray;
+    use super::{desktop_name, process_alive, stray};
+
+    #[test]
+    fn a_desktop_name_is_never_used_twice_by_one_server() {
+        assert_eq!(desktop_name(412, 0), "doppeldesk-412-0");
+        assert_ne!(desktop_name(412, 0), desktop_name(412, 1));
+        assert_ne!(desktop_name(41, 20), desktop_name(412, 0));
+    }
+
+    #[test]
+    fn a_process_that_ended_is_not_alive_whatever_it_ended_with() {
+        assert!(process_alive(std::process::id()));
+        for code in ["0", "259"] {
+            // The child is kept until the end: its number cannot pass to another process meanwhile.
+            let mut child = std::process::Command::new("cmd.exe").args(["/c", "exit", code]).spawn().unwrap();
+            assert_eq!(child.wait().unwrap().code(), code.parse().ok());
+            assert!(!process_alive(child.id()), "ended with {code}");
+        }
+    }
 
     #[test]
     fn only_what_is_certainly_the_sessions_is_ended_with_it() {

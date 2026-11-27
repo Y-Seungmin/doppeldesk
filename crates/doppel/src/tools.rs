@@ -791,7 +791,10 @@ impl Doppel {
         // Keep the session while it is not really gone, so session_stop can be called again.
         match s.stop() {
             Ok(left) => {
-                guard.take();
+                // A hidden session waits for its folder to be free when dropped (up to a second while the guest
+                // still holds a file): not on the async runtime's thread.
+                let gone = guard.take();
+                let _ = tokio::task::spawn_blocking(move || drop(gone)).await;
                 self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 done(stopped_text(&left))
             }

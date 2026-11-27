@@ -24,15 +24,16 @@ const BLANK_PAUSE: Duration = Duration::from_millis(250);
 const BLANK_TRIES: u32 = 240;
 
 /// Leave nothing of the answered request `seq` in the inbox file (`doppel_proto::answered_inbox`). When the file
-/// cannot be written now, it is tried again in the background until it worked or another request was written.
-fn blank_answered(path: PathBuf, current: std::sync::Arc<std::sync::Mutex<u64>>, seq: u64, sent_ms: u64, pause: Duration) {
+/// cannot be written now, it is tried again in the background until it worked, another request was written, or
+/// the mailbox is gone (`Mailbox::drop`); that thread is handed back.
+fn blank_answered(path: PathBuf, current: std::sync::Arc<std::sync::Mutex<u64>>, seq: u64, sent_ms: u64, pause: Duration) -> Option<std::thread::JoinHandle<()>> {
     let raw = doppel_proto::answered_inbox(seq, sent_ms);
     // True when there is nothing left to do: blanked, or the file holds a newer request.
     let once = move || {
         let cur = current.lock().unwrap_or_else(|e| e.into_inner());
         *cur != seq || write_in_place(&path, &raw).is_ok()
     };
-    if !once() {
+    (!once()).then(|| {
         std::thread::spawn(move || {
             for _ in 0..BLANK_TRIES {
                 std::thread::sleep(pause);
@@ -40,7 +41,16 @@ fn blank_answered(path: PathBuf, current: std::sync::Arc<std::sync::Mutex<u64>>,
                     break;
                 }
             }
-        });
+        })
+    })
+}
+
+impl Drop for Mailbox {
+    /// Nothing of this mailbox is written once it is gone: a blanking still being tried would land on the request
+    /// of the next session in the same folder (its own `current` starts anew). The number no request has; set
+    /// while no write is under way.
+    fn drop(&mut self) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = u64::MAX;
     }
 }
 
@@ -110,13 +120,13 @@ impl Mailbox {
         loop {
             if let Some(read) = reply_file(&res) {
                 let _ = std::fs::remove_file(&res);
+                // The guest has read this request (the reply is to it, whatever it is worth): what it carried (a
+                // text to type, a value for a box) does not stay in the file until the next request.
+                blank_answered(self.dir.join(INBOX_NAME), self.current.clone(), self.seq, sent_ms, BLANK_PAUSE);
                 let r: Response = serde_json::from_slice(&read?).map_err(|e| format!("bad reply: {e}"))?;
                 if r.seq != self.seq {
                     return Err(format!("reply {} does not match request {}", r.seq, self.seq));
                 }
-                // The guest has read this request (the reply is to it): what it carried (a text to type, a value
-                // for a box) does not stay in the file until the next request.
-                blank_answered(self.dir.join(INBOX_NAME), self.current.clone(), self.seq, sent_ms, BLANK_PAUSE);
                 // What the person did while they had the desktop (the guest repeats it until the agent acted). Also
                 // from a reply that came too late: the guest may have counted that request as the agent acting.
                 if let Some(n) = r.data.get("person").and_then(|n| n.as_str()) {
@@ -129,6 +139,8 @@ impl Mailbox {
                 return if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "guest error".into())) };
             }
             if Instant::now() > deadline {
+                // The guest does not start it any more (`expires_ms`): what it carried does not stay either.
+                blank_answered(self.dir.join(INBOX_NAME), self.current.clone(), self.seq, sent_ms, BLANK_PAUSE);
                 if looks {
                     return Err("no reply from the agent desktop in time".into());
                 }
@@ -230,13 +242,12 @@ mod tests {
         // Held open by someone who lets nobody write: tried again until it is let go.
         std::fs::write(&path, &secret).unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&path).unwrap();
-        blank_answered(path.clone(), Arc::new(Mutex::new(3)), 3, 1_000, Duration::from_millis(20));
+        let tries = blank_answered(path.clone(), Arc::new(Mutex::new(3)), 3, 1_000, Duration::from_millis(20));
         assert!(holds("hunter2"), "could not be written yet");
         drop(held);
-        let t = Instant::now();
-        while holds("hunter2") && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Until the thread is done, not until the text is gone: it still has the file open for a moment after
+        // writing (the next step, which lets nobody write, failed on that once in a while).
+        tries.expect("tried again in the background").join().unwrap();
         assert!(!holds("hunter2"), "blanked once the file was free");
         // A newer request written meanwhile is never blanked: neither at once nor by the tries in the background.
         let newer = doppel_proto::encode_inbox(&doppel_proto::Request { seq: 4, expires_ms: 0, action: Action::Key { keys: "ctrl+end".into() } }).unwrap();
@@ -244,12 +255,50 @@ mod tests {
         blank_answered(path.clone(), Arc::new(Mutex::new(4)), 3, 1_000, Duration::from_millis(20));
         let current = Arc::new(Mutex::new(3));
         let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&path).unwrap();
-        blank_answered(path.clone(), current.clone(), 3, 1_000, Duration::from_millis(20));
+        let tries = blank_answered(path.clone(), current.clone(), 3, 1_000, Duration::from_millis(20));
         *current.lock().unwrap() = 4; // the next request went out
         drop(held);
-        std::thread::sleep(Duration::from_millis(200));
+        tries.unwrap().join().unwrap();
         assert!(holds("ctrl+end"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A session ends while the blanking of its last request is still being tried; the next session's mailbox is
+    /// the same folder. Its first request must not be written over.
+    #[test]
+    fn a_mailbox_that_is_gone_blanks_nothing_any_more() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("doppel-gone-{}", std::process::id()));
+        let old = Mailbox::create(dir.clone()).unwrap();
+        let inbox = dir.join(INBOX_NAME);
+        *old.current.lock().unwrap() = 3;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&inbox).unwrap();
+        let tries = blank_answered(inbox.clone(), old.current.clone(), 3, 1_000, Duration::from_millis(20));
+        drop(old);
+        drop(held);
+        let first = doppel_proto::encode_inbox(&doppel_proto::Request { seq: 1, expires_ms: 0, action: Action::Key { keys: "ctrl+end".into() } }).unwrap();
+        std::fs::write(&inbox, &first).unwrap();
+        tries.unwrap().join().unwrap();
+        assert!(std::fs::read_to_string(&inbox).unwrap().contains("ctrl+end"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a request carried is out of the inbox also when its reply is not one, and when none came in time.
+    #[tokio::test]
+    async fn a_request_without_a_good_reply_is_blanked_too() {
+        let dir = std::env::temp_dir().join(format!("doppel-noreply-{}", std::process::id()));
+        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let secret = || Action::SetValue { target: "@1.1".into(), value: "hunter2".into() };
+        let inbox = || std::fs::read_to_string(dir.join(INBOX_NAME)).unwrap();
+        std::fs::write(dir.join(response_name(1)), "not a reply").unwrap();
+        let e = mb.request(secret(), Instant::now() + Duration::from_secs(2)).await.unwrap_err();
+        assert!(e.starts_with("bad reply"), "{e}");
+        assert!(!inbox().contains("hunter2") && inbox().contains(r#""seq":1"#), "{}", inbox());
+        let e = mb.request(secret(), Instant::now() + Duration::from_millis(30)).await.unwrap_err();
+        assert!(e.starts_with("no reply"), "{e}");
+        assert!(!inbox().contains("hunter2") && inbox().contains(r#""seq":2"#), "{}", inbox());
+        // No take_notes here: the notes are the whole process's, and another test counts its own.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// No guest: a click times out, its reply shows up afterwards, and the next request turns it into a note.
