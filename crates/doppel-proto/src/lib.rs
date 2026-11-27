@@ -243,7 +243,14 @@ pub struct Live {
     /// Different for every guest run (`fresh_id`): tells a restarted session in the same folder from the old one.
     #[serde(default)]
     pub session: u64,
+    /// Titles of the minimized windows (at most MINIMIZED_MAX, each cut to MINIMIZED_TITLE characters): the
+    /// agent desktop has no taskbar, so a viewer offers them to the person in control, to bring back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimized: Vec<String>,
 }
+
+pub const MINIMIZED_MAX: usize = 8;
+pub const MINIMIZED_TITLE: usize = 60;
 
 impl Live {
     /// What tells one frame from another: the frame number alone restarts at 1 when a session in the same folder

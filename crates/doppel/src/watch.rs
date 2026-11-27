@@ -229,6 +229,23 @@ fn watch_files(hwnd: isize) {
     }
 }
 
+/// The minimized windows of the session on screen, as the viewer shows them (what the agent desktop says is
+/// not trusted to be few or short).
+fn minimized(s: &State) -> Vec<String> {
+    let titles = s.shown.iter().flat_map(|(_, _, l)| l.minimized.iter());
+    titles.take(doppel_proto::MINIMIZED_MAX).map(|t| t.chars().take(doppel_proto::MINIMIZED_TITLE).collect()).collect()
+}
+
+/// The buttons for `n` minimized windows: a row at the bottom left of the picture's area, as many as fit.
+fn chip_rects(area: RECT, n: usize) -> Vec<RECT> {
+    let (w, h, gap) = (200, 28, 6);
+    let bottom = area.bottom - BAR - gap;
+    (0..n as i32)
+        .map(|i| RECT { left: area.left + gap + i * (w + gap), top: bottom - h, right: area.left + gap + i * (w + gap) + w, bottom })
+        .take_while(|r| r.right <= area.right && r.top >= area.top)
+        .collect()
+}
+
 /// The "done" button in the status line while the agent asks for the person: hands back without taking control.
 fn done_rect(area: RECT) -> RECT {
     RECT { left: area.right - 14 - 92, top: area.bottom - BAR + 5, right: area.right - 14, bottom: area.bottom - 5 }
@@ -652,6 +669,15 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Button::Middle,
                 _ => Button::Left,
             };
+            // A minimized window's button: bring it back (there is no taskbar on the agent desktop).
+            let titles = minimized(s);
+            if let Some(i) = chip_rects(client(hwnd), titles.len()).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                if button == Button::Left {
+                    ctl(s, Action::Window { window: titles[i].clone(), op: doppel_proto::WindowOp::Restore, rect: None });
+                }
+                (s.ctl.press, s.ctl.clicked) = (None, None);
+                return true;
+            }
             let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
             let second = again && second_press(s.ctl.clicked.take(), button);
             s.ctl.clicked = None;
@@ -917,6 +943,20 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         let bb = CreateSolidBrush(if asking.is_some() { rgb(darker(s.agent.1)) } else { BAR_BG });
         FillRect(dc, &bar, bb);
         let _ = DeleteObject(bb.into());
+        // Minimized windows, over the picture's bottom edge: bright while this window has control (a click brings
+        // one back), dim otherwise.
+        let titles = minimized(s);
+        for (r, title) in chip_rects(area, titles.len()).iter().zip(&titles) {
+            let brush = CreateSolidBrush(COLORREF(if s.ctl.on { 0x0050_4640 } else { 0x0038_322e }));
+            let ob = SelectObject(dc, HGDIOBJ(brush.0));
+            let op = SelectObject(dc, GetStockObject(NULL_PEN));
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            let _ = DeleteObject(brush.into());
+            let mut label = RECT { left: r.left + 10, right: r.right - 8, ..*r };
+            text(dc, &mut label, &format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE)), COLORREF(if s.ctl.on { 0x00ff_ffff } else { 0x00a0_a0a0 }), false);
+        }
         bar.left += 14;
         bar.right -= 14;
         if s.shown.is_some() {
@@ -1226,6 +1266,16 @@ mod tests {
         for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
             assert_eq!(frame_len(w, h), None, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn minimized_windows_get_buttons_as_far_as_they_fit() {
+        let area = RECT { left: 0, top: 0, right: 640, bottom: 400 + BAR };
+        let r = chip_rects(area, 8);
+        assert_eq!(r.len(), 3, "three of 200 fit in 640");
+        assert!(r.iter().all(|c| c.bottom <= area.bottom - BAR && c.top >= 0 && c.right <= area.right));
+        assert!(r.windows(2).all(|p| p[0].right < p[1].left));
+        assert!(chip_rects(area, 0).is_empty() && chip_rects(RECT::default(), 3).is_empty());
     }
 
     #[test]

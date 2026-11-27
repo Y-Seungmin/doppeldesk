@@ -74,6 +74,13 @@ pub fn visible(titled: bool) -> Vec<HWND> {
 
 /// The foreground window if it is on this desktop, else the front-most titled, not minimized window. On the
 /// hidden desktop GetForegroundWindow can name a window of the user's own desktop, which must not be used.
+/// Titles of the minimized windows, front to back, for the viewers (`Live::minimized`).
+pub fn minimized() -> Vec<String> {
+    let iconic = |h: &HWND| unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(*h).as_bool() };
+    let titles = visible(true).into_iter().filter(iconic).map(title_of);
+    titles.map(|t| t.chars().take(doppel_proto::MINIMIZED_TITLE).collect()).take(doppel_proto::MINIMIZED_MAX).collect()
+}
+
 pub fn foreground() -> Option<HWND> {
     let wins = visible(true);
     let fg = unsafe { GetForegroundWindow() };

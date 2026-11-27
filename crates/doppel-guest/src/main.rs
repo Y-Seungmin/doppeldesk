@@ -256,13 +256,13 @@ fn main() {
             for (i, a) in c.actions.into_iter().enumerate().filter(|_| !refused) {
                 let failed = if c.expires_ms != 0 && doppel_proto::now_ms() > c.expires_ms {
                     Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
-                } else if matches!(a, Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. }) {
-                    let error = handle(&dir, 0, a, hidden, 0).error;
+                } else if viewer_may(&a) {
+                    let error = viewer_error(handle(&dir, 0, a, hidden, 0).error);
                     // After each one, not after the batch: a click followed by ten chords is seen after the click.
                     live::input_ran();
                     error
                 } else {
-                    Some("only clicks, drags, typing, keys and scrolling can come from the viewer".to_string())
+                    Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
                 };
                 if let Some(e) = failed {
                     error = Some(format!("input {} of {total} failed, the rest skipped: {e}", i + 1));
@@ -284,6 +284,22 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// What a viewer may send for the person in control: input, and bringing back a minimized window (the agent
+/// desktop has no taskbar to do it from).
+fn viewer_may(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } | Action::Key { .. } | Action::Scroll { .. } | Action::Window { op: doppel_proto::WindowOp::Restore, .. }
+    )
+}
+
+/// The failure of a viewer's input that ends the person's control. Not a click, drag or wheel where no window
+/// is: a person clicks the empty desktop all the time (found in the first test together, 2026-11-27: a click
+/// beside the windows threw them out of control).
+fn viewer_error(e: Option<String>) -> Option<String> {
+    e.filter(|e| !e.starts_with("no window at "))
 }
 
 /// Whether a viewer's batch is one the guest has not run yet.
@@ -508,6 +524,26 @@ fn read_shared(path: &Path) -> Option<Vec<u8>> {
 fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
     let tmp = dir.join(format!(".tmp-{name}"));
     fs::write(&tmp, value.to_string()).is_ok() && fs::rename(&tmp, dir.join(name)).is_ok()
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::{Action, viewer_error, viewer_may};
+    use doppel_proto::WindowOp;
+
+    #[test]
+    fn a_viewer_sends_input_and_brings_windows_back_and_nothing_else() {
+        let window = |op| Action::Window { window: "x".into(), op, rect: None };
+        assert!(viewer_may(&Action::Key { keys: "a".into() }) && viewer_may(&window(WindowOp::Restore)));
+        assert!(!viewer_may(&window(WindowOp::Close)) && !viewer_may(&window(WindowOp::Minimize)) && !viewer_may(&Action::ListWindows));
+    }
+
+    #[test]
+    fn a_click_on_the_empty_desktop_does_not_end_control() {
+        assert_eq!(viewer_error(Some("no window at 1700,1000".into())), None);
+        assert_eq!(viewer_error(None), None);
+        assert_eq!(viewer_error(Some("the window did not answer".into())), Some("the window did not answer".into()));
+    }
 }
 
 #[cfg(test)]

@@ -158,6 +158,15 @@ impl Viewer {
             return false;
         }
         self.last_capture = Some(now);
+        // Looked at as often as the screen: a window that was minimized or brought back is told with the frame
+        // that shows it, or by itself when the picture did not change.
+        let minimized = if v.jpeg { crate::windows_list::minimized() } else { Vec::new() };
+        if minimized != self.meta.minimized && self.frame > 0 {
+            let before = std::mem::replace(&mut self.meta.minimized, minimized.clone());
+            if !self.write_meta(dir) {
+                self.meta.minimized = before; // try again next time
+            }
+        }
         let Ok((sw, sh, px)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let (w, h) = sixel::fit(sw, sh, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
@@ -188,7 +197,7 @@ impl Viewer {
             let _ = std::fs::remove_file(dir.join(live_file(old, self.jpeg)));
         }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
-        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session };
+        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized };
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };
