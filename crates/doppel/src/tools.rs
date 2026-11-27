@@ -929,7 +929,7 @@ Off on the hidden desktop unless the user allowed it, because that clipboard is 
     }
 
     #[tool(
-        description = "Start a program on the agent desktop (path, or a name found on its PATH such as msedge). Hidden desktop only: \
+        description = "Start a program on the agent desktop (path, or a name: one found in Windows' own folder or on the PATH, or a registered program such as msedge). Hidden desktop only: \
 notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing would go into their documents); \
 a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
 screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
@@ -1103,7 +1103,7 @@ impl ServerHandler for Doppel {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("doppeldesk", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch. For what only the person can do there (a sign-in, a robot check), ask with hand_off.",
+                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch. For what only the person can do there (a sign-in, a robot check), ask with hand_off. If the doppeldesk skill is installed, read it before the first session. When a tool fails, do it again only if the error says nothing was done or to try again; otherwise look (screenshot, list_windows) at what happened first.",
             )
     }
 }

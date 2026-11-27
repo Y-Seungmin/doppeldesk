@@ -91,9 +91,31 @@ fn get(r: &str) -> Result<IUIAutomationElement, String> {
     }
     let el = TABLE.with_borrow(|t| t.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1).cloned()));
     let el = el.ok_or_else(|| format!("stale ref {r}: it is not from one of the last {KEEP} ui_tree calls; run ui_tree again"))?;
-    // Reading the rectangle fails once the control is gone (UIA_E_ELEMENTNOTAVAILABLE).
-    unsafe { el.CurrentBoundingRectangle() }.map_err(|_| format!("stale ref {r}: that control is gone; run ui_tree again"))?;
+    // Reading the rectangle fails once the control is gone, and says why when it is something else.
+    unsafe { el.CurrentBoundingRectangle() }.map_err(|e| unreadable(r, e.code().0))?;
     Ok(el)
+}
+
+/// What to say when the control of the ref `r` could not be read, by the HRESULT of the failure: the control is
+/// gone (the ref is stale), its program did not answer in time (the ref may still be good), its program ended or
+/// refuses the call, or something else (told with its number, not guessed at).
+fn unreadable(r: &str, code: i32) -> String {
+    match code as u32 {
+        // UIA_E_ELEMENTNOTAVAILABLE
+        0x8004_0201 => format!("stale ref {r}: that control is gone; run ui_tree again"),
+        // UIA_E_TIMEOUT
+        0x8013_1505 => format!(
+            "{r}: its program did not answer in time (busy or hanging); nothing was done, and the ref may still be good: \
+             try again, or look with screenshot"
+        ),
+        // RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER: alive, not taking calls now.
+        0x8001_0001 | 0x8001_010A => format!("{r}: its program is busy and refused the call; nothing was done: try again"),
+        // RPC_E_SERVER_DIED, RPC_E_SERVER_DIED_DNE, RPC_E_DISCONNECTED, RPC_S_SERVER_UNAVAILABLE, RPC_S_CALL_FAILED(_DNE)
+        0x8001_0007 | 0x8001_0012 | 0x8001_0108 | 0x8007_06BA | 0x8007_06BE | 0x8007_06BF => {
+            format!("stale ref {r}: its program does not answer any more (it ended or hangs); see list_windows, then run ui_tree again")
+        }
+        other => format!("{r} could not be read (error {other:#010X}); run ui_tree again"),
+    }
 }
 
 struct SendInvoke(IUIAutomationInvokePattern);
@@ -431,6 +453,19 @@ fn is_combo_class(class: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn why_a_ref_could_not_be_read_is_told_apart() {
+        let say = |code: u32| super::unreadable("@3.4", code as i32);
+        assert!(say(0x8004_0201).starts_with("stale ref @3.4: that control is gone"));
+        // A program that was slow has not lost the control: the ref is not called stale.
+        assert!(say(0x8013_1505).contains("did not answer in time") && !say(0x8013_1505).contains("stale"));
+        assert!(say(0x8001_0001).contains("refused the call") && !say(0x8001_0001).contains("stale"));
+        for gone in [0x8001_0007, 0x8001_0012, 0x8001_0108, 0x8007_06BA, 0x8007_06BE, 0x8007_06BF] {
+            assert!(say(gone).starts_with("stale ref @3.4: its program does not answer any more"), "{gone:#X}: {}", say(gone));
+        }
+        assert_eq!(say(0x8000_4005), "@3.4 could not be read (error 0x80004005); run ui_tree again");
+    }
+
     use super::{is_combo_class, parse};
 
     #[test]

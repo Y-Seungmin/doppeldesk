@@ -72,7 +72,7 @@ not try to decode the reply as base64 there.
 
 ## Starting programs
 
-Use `launch` (a path, or a name on the PATH) rather than the Start menu, which the hidden desktop does not have.
+Use `launch` (a path, or a name: on the PATH, or a registered program such as `msedge`) rather than the Start menu, which the hidden desktop does not have.
 Windows 11 Sandbox images have no Notepad; Edge is there
 (`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`).
 

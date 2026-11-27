@@ -100,7 +100,14 @@ fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
         // Windows' own conhost by its path: by name, one in a folder that is earlier in PATH would be started.
         std::process::Command::new(std::path::Path::new(&system_dir()).join("conhost.exe")).arg(format!("%{LINE}%")).env(LINE, line).spawn()
     } else {
-        std::process::Command::new(command).args(args).spawn()
+        match std::process::Command::new(command).args(args).spawn() {
+            // Not in Windows' folders or on the PATH: a bare name may be a registered program (`msedge`).
+            Err(e) if e.kind() == ErrorKind::NotFound => match registered(command.trim().trim_matches('"')) {
+                Some(path) => std::process::Command::new(path).args(args).spawn(),
+                None => Err(e),
+            },
+            started => started,
+        }
     }
     .map_err(|e| format!("{command}: {e}"))?;
     let mut child = child;
@@ -124,22 +131,61 @@ fn search_dirs(system: &str, path: &str) -> String {
     std::iter::once(system).chain(dirs).collect::<Vec<_>>().join(";")
 }
 
+/// The registry key a program registers its path under by name (what Start's Run box and ShellExecute find
+/// `msedge` by: browsers and Office are in no folder of PATH). None for anything but a bare name: the name is
+/// one part of the key and must not lead out of it. `.exe` is added to a name without an extension.
+fn app_paths_key(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"']) {
+        return None;
+    }
+    let ext = if std::path::Path::new(name).extension().is_some() { "" } else { ".exe" };
+    Some(format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}{ext}"))
+}
+
+/// The path such a key holds, if it is one that can be started as it is: a whole path (never one that depends
+/// on the current folder), without the quotes some programs register it with.
+fn registered_path(value: &str) -> Option<String> {
+    let path = value.trim().trim_matches('"').trim();
+    std::path::Path::new(path).is_absolute().then(|| path.to_string())
+}
+
+/// Where the program registered as `name` is: the user's registration first, then the machine's (64-bit, then
+/// 32-bit view), as the shell looks. None when there is none or its file is not there.
+fn registered(name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RegGetValueW};
+    let key = HSTRING::from(app_paths_key(name)?);
+    [(HKEY_CURRENT_USER, REG_ROUTINE_FLAGS(0)), (HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS(0)), (HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6432KEY)].into_iter().find_map(|(root, view)| {
+        let mut buf = vec![0u16; 32_768];
+        let mut bytes = (buf.len() * 2) as u32;
+        // The default value; a REG_EXPAND_SZ one comes with its variables put in.
+        let got = unsafe { RegGetValueW(root, &key, PCWSTR::null(), RRF_RT_REG_SZ | view, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut bytes)) };
+        if got.is_err() {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..(bytes as usize / 2).min(buf.len())]);
+        registered_path(text.trim_end_matches('\0')).filter(|p| std::path::Path::new(p).is_file())
+    })
+}
+
 /// The command line CreateProcess gets for `command args`.
 fn command_line(command: &str, args: &[String]) -> String {
     std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ")
 }
 
 /// Where `command` is: the full path of a path (as it is given, also one from the current folder), or of a bare
-/// name in `search_dirs` (`.exe` added when the name has no extension). None when it is not there.
+/// name in `search_dirs` (`.exe` added when the name has no extension), or else as the program registered under
+/// that name (`registered`: `msedge`). None when it is not there.
 fn found(command: &str) -> Option<String> {
     let command = command.trim().trim_matches('"');
     let name = HSTRING::from(command);
     // SearchPathW's own order (no folders given) has the current folder before PATH.
-    let dirs = (!command.contains(['\\', '/', ':'])).then(|| HSTRING::from(search_dirs(&system_dir(), &std::env::var("PATH").unwrap_or_default())));
+    let bare = !command.contains(['\\', '/', ':']);
+    let dirs = bare.then(|| HSTRING::from(search_dirs(&system_dir(), &std::env::var("PATH").unwrap_or_default())));
     let dirs = dirs.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
     let mut path = vec![0u16; 32_768];
     let n = unsafe { SearchPathW(dirs, &name, windows::core::w!(".exe"), Some(&mut path), None) } as usize;
-    (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n]))
+    (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n])).or_else(|| bare.then(|| registered(command)).flatten())
 }
 
 /// Every process now, as (pid, parent's pid); None when they cannot be listed.
@@ -245,6 +291,24 @@ fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bare_name_is_looked_up_as_a_registered_program_and_nothing_else_is() {
+        use super::{app_paths_key, registered_path};
+        let key = r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe";
+        assert_eq!(app_paths_key("msedge").as_deref(), Some(key));
+        assert_eq!(app_paths_key(" msedge.exe ").as_deref(), Some(key));
+        // Nothing that would lead out of the key or is not a name.
+        for no in ["", r"..\..\Run", "a/b", r"C:\x\msedge.exe", "ms*", "a\"b"] {
+            assert_eq!(app_paths_key(no), None, "{no}");
+        }
+        // Only a whole path is started; quotes around it are the registration's, not the path's.
+        assert_eq!(registered_path("\"C:\\Program Files\\X\\x.exe\"").as_deref(), Some(r"C:\Program Files\X\x.exe"));
+        assert_eq!(registered_path(r"C:\X\x.exe").as_deref(), Some(r"C:\X\x.exe"));
+        for no in ["x.exe", r".\x.exe", r"bin\x.exe", ""] {
+            assert_eq!(registered_path(no), None, "{no}");
+        }
+    }
+
     use super::{client_of, command_line, found, new_child, on_hidden, quote, search_dirs};
 
     #[test]

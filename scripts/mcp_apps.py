@@ -53,13 +53,34 @@ $f.Add_Shown({ [void]$m.ShowDialog($f) })
 [void]$f.ShowDialog()"""
 
 
+# A form that stops taking messages for 15 s, 4 s after it showed (its title says when).
+HUNG = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'dd soon'; $f.Width = 400; $f.Height = 200
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(200, 700)
+$b = New-Object Windows.Forms.Button; $b.Text = 'Still here'; $b.Dock = 'Fill'; $f.Controls.Add($b)
+$t = New-Object Windows.Forms.Timer; $t.Interval = 4000
+$t.Add_Tick({ $t.Stop(); $f.Text = 'dd hung'; [Threading.Thread]::Sleep(15000); $f.Text = 'dd awake' })
+$f.Add_Shown({ $t.Start() })
+[void]$f.ShowDialog()"""
+
+
 def frames(c):
     text = lambda r: " ".join(x["text"] for x in r["content"])
     at = lambda w: (w["x"], w["y"], w["w"], w["h"])
-    for script in (STUCK, OWNER):
+    for script in (STUCK, OWNER, HUNG):
         c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
     if not check("frames: the test windows open", wait(lambda: find_window(c, "dd stuck") and find_window(c, "dd owner") and find_window(c, "dd modal"), 40)):
         return
+    # A window whose program hangs is said to not answer, at once, not after UI Automation's time limit; the
+    # other windows are read meanwhile, and it is read again when it is back.
+    if check("frames: (a window hangs)", wait(lambda: find_window(c, "dd hung"), 40, 0.2)):
+        t0 = time.time()
+        r, _ = c.call("ui_tree", window="dd hung")
+        took = time.time() - t0
+        check("frames: ui_tree of a window that hangs says so soon", r.get("isError") and "does not answer" in text(r) and took < 2.5, "%.1f s: %s" % (took, text(r)[:100]))
+        t0 = time.time()
+        r, _ = c.call("ui_tree", window="dd owner")
+        check("frames: ... and another window is read meanwhile", not r.get("isError") and time.time() - t0 < 4, "%.1f s" % (time.time() - t0))
     time.sleep(1)
     # A close button that is greyed out closes nothing, pressed on the title bar either.
     w = find_window(c, "dd stuck")
@@ -83,6 +104,9 @@ def frames(c):
     r, _ = c.call("window", window="dd stuck", action="front")
     check("frames: window front of a window that stays minimized is an error, not \"in front\"",
           r.get("isError") and "in front" not in text(r) and find_window(c, "dd stuck")["minimized"], text(r)[:120])
+    if check("frames: (the window that hung is back)", wait(lambda: find_window(c, "dd awake"), 30)):
+        r, _ = c.call("ui_tree", window="dd awake")
+        check("frames: ui_tree reads it again", not r.get("isError") and "Still here" in text(r), text(r)[:100])
 
 
 def check(name, ok, detail=""):
@@ -134,8 +158,9 @@ def edge(c):
     # InPrivate: a fresh Edge profile otherwise signs itself in with the user's Microsoft account and syncs into it.
     args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
             "--disable-sync", "--window-position=80,60", "--window-size=1300,950", "--new-window", PAGE]
-    r, _ = c.call("launch", command=EDGE, args=args)
-    if not check("edge: launch", not r.get("isError")):
+    # By its registered name (App Paths): Edge is in no folder of PATH.
+    r, _ = c.call("launch", command="msedge", args=args)
+    if not check("edge: launch by its registered name (msedge)", not r.get("isError"), " ".join(x["text"] for x in r["content"])[:120]):
         return
     check("edge: window on the hidden desktop", wait(lambda: page_state(c) is not None, 30))
     time.sleep(2)

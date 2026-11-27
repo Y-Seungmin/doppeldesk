@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_ENABLEDPOPUP, GetAncestor, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -77,11 +77,45 @@ fn told(title: &str) -> String {
     title.chars().take(doppel_proto::MINIMIZED_TITLE).collect()
 }
 
+/// Whose window `h` is: its process's id and when that process began (0 when it cannot be asked). A process id
+/// is used again as a handle is; the two together with the time are not.
+fn owner(h: HWND) -> (u32, u64) {
+    use windows::Win32::Foundation::FILETIME;
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return (pid, 0) };
+        let (mut began, mut a, mut b, mut c) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(p, &mut began, &mut a, &mut b, &mut c).is_ok();
+        let _ = CloseHandle(p);
+        (pid, if ok { (began.dwHighDateTime as u64) << 32 | began.dwLowDateTime as u64 } else { 0 })
+    }
+}
+
+/// Whose each window was when its handle was last told (to the viewers in `minimized`, to the agent in `list`):
+/// what `by_handle` holds a handle that comes back against. Kept here, not sent: a viewer cannot make it up.
+static TOLD: std::sync::Mutex<Vec<(u64, (u32, u64))>> = std::sync::Mutex::new(Vec::new());
+
+/// The windows `all` are the ones there are now, and `told` of them are being told by handle.
+fn remember(all: &[HWND], told: &[HWND]) {
+    let mut kept = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(n, _)| all.iter().any(|h| h.0 as usize as u64 == *n) && !told.iter().any(|h| h.0 as usize as u64 == *n));
+    kept.extend(told.iter().map(|&h| (h.0 as usize as u64, owner(h))));
+}
+
+/// Whether the window that has a handle now is the one that was told with it: told at all, and of the same
+/// process begun at the same time.
+fn same_owner(told: Option<(u32, u64)>, now: (u32, u64)) -> bool {
+    told == Some(now)
+}
+
 /// The minimized windows, front to back, for the viewers (`Live::minimized`).
 pub fn minimized() -> Vec<doppel_proto::Minimized> {
     let iconic = |h: &HWND| unsafe { IsIconic(*h).as_bool() };
-    let some = visible(true).into_iter().filter(iconic).take(doppel_proto::MINIMIZED_MAX);
-    some.map(|h| doppel_proto::Minimized { hwnd: h.0 as usize as u64, title: told(&title_of(h)) }).collect()
+    let all = visible(true);
+    let some: Vec<HWND> = all.iter().copied().filter(iconic).take(doppel_proto::MINIMIZED_MAX).collect();
+    remember(&all, &some);
+    some.into_iter().map(|h| doppel_proto::Minimized { hwnd: h.0 as usize as u64, title: told(&title_of(h)) }).collect()
 }
 
 /// How the failure of an action starts that found what it was meant for no longer there (a window named by
@@ -92,11 +126,17 @@ pub const NOTHING_DONE: &str = "nothing done: ";
 /// The window named by handle and title (`Minimized`), if it is one of this desktop's shown, titled windows now
 /// and still has that title. The number came in a file: Windows uses a handle again for another window once
 /// this one is gone, and nothing says it is a window of this desktop at all. So it is looked for among the
-/// windows listed here and never used as it came.
+/// windows listed here and never used as it came. A window of another process that got the handle and has the
+/// same title is not it either: its process (id and beginning) must be the one the handle was told with.
 pub fn by_handle(hwnd: u64, title: &str) -> Result<HWND, String> {
     let all = visible(true);
     let listed: Vec<(u64, String)> = all.iter().map(|&h| (h.0 as usize as u64, told(&title_of(h)))).collect();
-    known(&listed, hwnd, title).map(|i| all[i])
+    let h = known(&listed, hwnd, title).map(|i| all[i])?;
+    let was = TOLD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(n, _)| *n == hwnd).map(|(_, o)| *o);
+    if !same_owner(was, owner(h)) {
+        return Err(format!("{NOTHING_DONE}the window with that handle is not the one it was told for (another program's now, or never listed; see list_windows)"));
+    }
+    Ok(h)
 }
 
 /// `by_handle` over the windows listed (handle, title as told): which of them it is.
@@ -242,7 +282,9 @@ pub fn click_blocked(h: HWND) -> Option<String> {
 pub fn list() -> Result<Vec<Value>, String> {
     let fg = foreground();
     let mut out = Vec::new();
-    for hwnd in visible(true) {
+    let all = visible(true);
+    remember(&all, &all);
+    for hwnd in all {
         unsafe {
 
             let mut r = RECT::default();
@@ -265,7 +307,15 @@ pub fn list() -> Result<Vec<Value>, String> {
 
 #[cfg(test)]
 mod by_handle_tests {
-    use super::{NOTHING_DONE, known};
+    use super::{NOTHING_DONE, known, same_owner};
+
+    #[test]
+    fn a_handle_is_its_window_only_for_the_process_it_was_told_with() {
+        assert!(same_owner(Some((40, 1_000)), (40, 1_000)));
+        assert!(!same_owner(Some((40, 1_000)), (41, 1_000)), "another process");
+        assert!(!same_owner(Some((40, 1_000)), (40, 2_000)), "the same id, used again by a later process");
+        assert!(!same_owner(None, (40, 1_000)), "a handle that was never told");
+    }
 
     #[test]
     fn a_handle_names_a_window_only_while_this_desktop_lists_it_under_that_title() {

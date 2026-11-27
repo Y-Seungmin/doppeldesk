@@ -54,11 +54,17 @@ thread_local! {
     /// One UI Automation client for the life of the guest: elements kept as refs stay tied to the client that found
     /// them, and a fresh client per call made every later action on a kept element take seconds.
     static UIA: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok().inspect(|u: &IUIAutomation| {
+        // Needs CUIAutomation8: the older CUIAutomation has no IUIAutomation2.
+        let Ok(u2) = windows::core::Interface::cast::<IUIAutomation2>(u) else { return };
+        // How long a provider may take to answer at all, and one call to it: Windows' own 2 s and 20 s let one
+        // app that hangs hold a tool for 20 s per call. Past these the call fails with UIA_E_TIMEOUT.
+        unsafe {
+            let _ = u2.SetConnectionTimeout(CONNECTION_MS);
+            let _ = u2.SetTransactionTimeout(TRANSACTION_MS);
+        }
         // Pattern calls (Invoke, SetValue...) move focus to the element first by default; on the hidden desktop that
-        // held the app for 2 s before it acted. Needs CUIAutomation8: the older CUIAutomation has no IUIAutomation2.
-        if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
-            && let Ok(u2) = windows::core::Interface::cast::<IUIAutomation2>(u)
-        {
+        // held the app for 2 s before it acted.
+        if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = unsafe { u2.SetAutoSetFocus(false) };
         }
     });
@@ -67,6 +73,49 @@ thread_local! {
 /// The guest's UI Automation client.
 pub fn uia() -> Option<IUIAutomation> {
     UIA.with(|u| u.clone())
+}
+
+/// UI Automation's time limits (`IUIAutomation2`), in milliseconds.
+const CONNECTION_MS: u32 = 1000;
+const TRANSACTION_MS: u32 = 3000;
+/// How long a window's program has to answer WM_NULL before it is taken as not answering.
+const ANSWER_MS: u32 = 1000;
+
+/// Whether the program of the window `h` (or of the top-level window it is in) takes messages now. Asked before
+/// UI Automation is: its first call into a program that hangs waits out the whole time limit, and this says so
+/// at once when Windows already knows the program hangs (SMTO_ABORTIFHUNG), after `ANSWER_MS` otherwise.
+pub fn answers(h: HWND) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    unsafe {
+        let root = GetAncestor(h, GA_ROOT);
+        let asked = if root.is_invalid() { h } else { root };
+        SendMessageTimeoutW(asked, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_MS, None).0 != 0
+    }
+}
+
+/// The element of the window `h`. None also when its program does not answer (`answers`).
+pub fn element_of(h: HWND) -> Option<IUIAutomationElement> {
+    let uia = uia()?;
+    if !answers(h) {
+        return None;
+    }
+    unsafe { uia.ElementFromHandle(h) }.ok()
+}
+
+/// The element at the screen point (x, y). None also when the program of the window there does not answer.
+pub fn element_at(x: i32, y: i32) -> Option<IUIAutomationElement> {
+    use windows::Win32::Foundation::POINT;
+    let uia = uia()?;
+    let there = if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::hidden_input::window_at(x, y)
+    } else {
+        Some(unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(POINT { x, y }) }).filter(|h| !h.is_invalid())
+    };
+    if there.is_some_and(|h| !answers(h)) {
+        return None;
+    }
+    unsafe { uia.ElementFromPoint(POINT { x, y }) }.ok()
 }
 
 /// How a control is named in a reply: its role and name, or its id when it has no name (`Edit id="lineText"`).
@@ -129,7 +178,7 @@ pub fn native_window_of(el: &IUIAutomationElement) -> Option<HWND> {
 pub fn element_at_is(el: &IUIAutomationElement, x: i32, y: i32) -> Option<bool> {
     let uia = UIA.with(|u| u.clone())?;
     unsafe {
-        let mut cur = uia.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
+        let mut cur = element_at(x, y)?;
         let walker = uia.RawViewWalker().ok()?;
         for _ in 0..64 {
             if uia.CompareElements(&cur, el).is_ok_and(|b| b.as_bool()) {
@@ -635,6 +684,13 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
     };
     unsafe {
         let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
+        if !answers(hwnd) {
+            return Err(format!(
+                "\"{}\" does not answer (its program is busy or hangs); nothing was read. A screenshot still shows it; \
+                 try again later, or close it with the window tool",
+                crate::windows_list::title_of(hwnd)
+            ));
+        }
         let root = uia.ElementFromHandle(HWND(hwnd.0)).map_err(|e| format!("window: {e}"))?;
         let walker = uia.ControlViewWalker().map_err(|e| e.to_string())?;
         let raw = uia.RawViewWalker().map_err(|e| e.to_string())?;
@@ -647,7 +703,7 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
         let checked = candidates.len();
         let popups: Vec<IUIAutomationElement> = candidates
             .into_iter()
-            .filter_map(|p| uia.ElementFromHandle(p).ok())
+            .filter_map(element_of)
             .filter(|e| {
                 let top = walker.GetParentElement(e).ok().is_some_and(|parent| uia.CompareElements(&parent, &desktop).is_ok_and(|b| b.as_bool()));
                 let named = e.CurrentName().is_ok_and(|n| !n.is_empty());

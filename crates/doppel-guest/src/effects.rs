@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use doppel_proto::Action;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId,
@@ -64,7 +64,7 @@ pub fn applies(action: &Action) -> bool {
 /// Look before the action.
 pub fn before(action: &Action, hidden: bool) -> Before {
     let target = match action {
-        Action::Click { x, y, .. } => crate::ui_tree::uia().and_then(|u| unsafe { u.ElementFromPoint(POINT { x: *x, y: *y }) }.ok()),
+        Action::Click { x, y, .. } => crate::ui_tree::element_at(*x, *y),
         Action::ClickRef { target, .. } => crate::refs::element(target).ok(),
         _ => focused_control(hidden),
     }
@@ -171,7 +171,7 @@ fn focused_control(hidden: bool) -> Option<IUIAutomationElement> {
     }
     let uia = crate::ui_tree::uia()?;
     unsafe {
-        let el = uia.ElementFromHandle(HWND(f as *mut _)).ok()?;
+        let el = crate::ui_tree::element_of(HWND(f as *mut _))?;
         if el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok() {
             return Some(el);
         }
@@ -190,7 +190,7 @@ fn focused_inner(hidden: bool) -> Option<IUIAutomationElement> {
     }
     let uia = crate::ui_tree::uia()?;
     unsafe {
-        let el = uia.ElementFromHandle(HWND(f as *mut _)).ok()?;
+        let el = crate::ui_tree::element_of(HWND(f as *mut _))?;
         let cond = uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).ok()?;
         el.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Subtree, &cond).ok()
     }
@@ -274,8 +274,7 @@ fn describe(el: &IUIAutomationElement, a: &State, b: &State) -> Option<String> {
 }
 
 fn label_of_window(h: usize) -> String {
-    crate::ui_tree::uia()
-        .and_then(|u| unsafe { u.ElementFromHandle(HWND(h as *mut _)) }.ok())
+    crate::ui_tree::element_of(HWND(h as *mut _))
         .map(|el| crate::ui_tree::short_label(&el))
         .unwrap_or_else(|| "another control".into())
 }
