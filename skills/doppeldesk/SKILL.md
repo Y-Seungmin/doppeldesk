@@ -66,9 +66,9 @@ resolution, and the reply names the screen rectangle returned (clamped to the sc
 point on the image is that rectangle's corner plus its offset. A smaller `scale` saves tokens when you
 only need to see the layout.
 
-`screenshot` answers with a JPEG image. Where tool calls are made from code (Claude Code's code mode, a script
-driving the CLI), the client hands you the picture as the path of a JPEG file it saved, not as inline data: open
-that file to look, and do not try to decode the reply as base64.
+`screenshot` answers with a JPEG image, inline. Only in Claude Code's code mode (tool calls written as code)
+does the client hand you the picture as the path of a JPEG file it saved instead: open that file to look, and do
+not try to decode the reply as base64 there.
 
 ## Starting programs
 

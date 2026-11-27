@@ -463,13 +463,18 @@ pub struct HandOffArgs {
     pub wait_s: Option<u32>,
 }
 
-/// session_stop's answer. `left`: processes the session started outside its job that could not be ended.
+/// session_stop's answer. `left`: processes with a window on the hidden desktop, outside the session's job, that
+/// could not be ended (no right to end them, or even to look at them).
 fn stopped_text(left: &[u32]) -> String {
     if left.is_empty() {
         return "stopped".into();
     }
     let pids = left.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-    format!("stopped, but {} started in the session could not be ended and still run{} without a window (pid {pids}): tell the user", if left.len() == 1 { "a program" } else { "programs" }, if left.len() == 1 { "s" } else { "" })
+    let one = left.len() == 1;
+    format!(
+        "stopped, but {} with a window on the agent desktop could not be ended and may still run without a window (pid {pids}): tell the user",
+        if one { "a program" } else { "programs" }
+    )
 }
 
 /// Whether session_stop may stop now. `answer`: what the guest said to the one request that asks whose turn it is
@@ -1107,8 +1112,8 @@ mod tests {
     #[test]
     fn session_stop_says_what_it_could_not_end() {
         assert_eq!(stopped_text(&[]), "stopped");
-        assert_eq!(stopped_text(&[412]), "stopped, but a program started in the session could not be ended and still runs without a window (pid 412): tell the user");
-        assert_eq!(stopped_text(&[412, 9]), "stopped, but programs started in the session could not be ended and still run without a window (pid 412, 9): tell the user");
+        assert_eq!(stopped_text(&[412]), "stopped, but a program with a window on the agent desktop could not be ended and may still run without a window (pid 412): tell the user");
+        assert_eq!(stopped_text(&[412, 9]), "stopped, but programs with a window on the agent desktop could not be ended and may still run without a window (pid 412, 9): tell the user");
     }
 
     #[test]

@@ -5,7 +5,7 @@
   - arguments with spaces, quotes and %NAME% arrive whole and unchanged, in cmd and in PowerShell
   - a packaged app (Paint) started in the session is ended by session_stop; skipped when Paint is already open
 Run after `cargo build --release`: python scripts/hidden_launch.py"""
-import json, os, re, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import OUT, Client  # noqa: E402
@@ -45,8 +45,9 @@ try:
         check("launch %s is refused, with the reason" % command, r[0].get("isError") and "user's own tabs" in text(r), text(r)[:200])
     r = c.call("launch", command="cmd.exe", args=["/c", "start", "", "notepad.exe"])
     check("a shell asked to run notepad is refused too", r[0].get("isError") and "user's own tabs" in text(r), text(r)[:200])
-    r = c.call("launch", command=r"C:\Windows\System32\notepad.exe.", args=[])
-    check("a dot at the end of the name does not get past", r[0].get("isError") and "user's own tabs" in text(r), text(r)[:200])
+    for command in [r"C:\Windows\System32\notepad.exe.", "C:notepad.exe"]:
+        r = c.call("launch", command=command, args=[])
+        check("%s does not get past" % command, r[0].get("isError") and "user's own tabs" in text(r), text(r)[:200])
     r = c.call("launch", command=r"C:\missing\cmd.exe", args=["/k"])
     check("a shell that is not there is an error, not a pid", bool(r[0].get("isError")) and "pid" not in text(r), text(r)[:200])
     time.sleep(1)
@@ -66,6 +67,18 @@ try:
     c.call("type_text", text="exit")
     c.call("key", keys="enter")
     check("the console closes with its shell", wait(lambda: not [x for x in windows(c) if x["title"].endswith("dd console")], 10), str(windows(c)))
+
+    # A shell whose path has a blank in it: found, and started from there.
+    spaced = os.path.join(OUT, "dir with space")
+    os.makedirs(spaced, exist_ok=True)
+    shutil.copyfile(os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe"), os.path.join(spaced, "cmd.exe"))
+    r = c.call("launch", command=os.path.join(spaced, "cmd.exe"), args=["/k", "title dd spaced"])
+    said = re.search(r"\(pid (\d+)\)", text(r))
+    w = wait(lambda: [x for x in windows(c) if x["title"].endswith("dd spaced")], 10)
+    check("a shell in a folder with a blank in its name starts", bool(w and said) and int(said.group(1)) == w[0]["pid"], "%s | %s" % (text(r)[:200], windows(c)))
+    c.call("type_text", text="exit")
+    c.call("key", keys="enter")
+    wait(lambda: not [x for x in windows(c) if x["title"].endswith("dd spaced")], 10)
 
     r = c.call("launch", command="conhost.exe", args=["cmd.exe", "/k", "title dd by name"])
     said = re.search(r"\(pid (\d+)\)", text(r))
@@ -109,7 +122,7 @@ try:
 finally:
     c.p.stdin.close()
     c.p.wait(timeout=20)
-    for pid in set(paint or []) & set(pids("mspaint.exe")):  # only what this run saw on its own desktop
-        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+    # Nothing is killed here: a process id noted earlier may be another program's by now. When session_stop left
+    # the Paint of this run behind, the check above says so, with its pid.
 print("hidden launch FAILED: " + ", ".join(failed) if failed else "hidden launch ok")
 sys.exit(1 if failed else 0)

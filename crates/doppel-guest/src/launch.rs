@@ -28,11 +28,12 @@ pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Optio
     }
 }
 
-/// The file name a command or path ends in, as Win32 will look for it: no folder, no quotes around it, no dots or
-/// spaces at its end (`notepad.exe.` and `notepad.exe ` open notepad.exe), lower case.
+/// The file name a command or path ends in, as Win32 will look for it: no folder or drive (`C:notepad.exe` is
+/// notepad.exe in that drive's current folder), no quotes around it, no dots or spaces at its end (`notepad.exe.`
+/// and `notepad.exe ` open notepad.exe), lower case.
 fn file_name(path: &str) -> String {
     let unquoted = path.trim().trim_matches('"');
-    unquoted.rsplit(['\\', '/']).next().unwrap_or_default().trim_end_matches(['.', ' ']).to_ascii_lowercase()
+    unquoted.rsplit(['\\', '/', ':']).next().unwrap_or_default().trim_end_matches(['.', ' ']).to_ascii_lowercase()
 }
 
 /// A command's program: its file name without `.exe`. `C:\Windows\System32\NOTEPAD.EXE` is `notepad`.
@@ -47,7 +48,7 @@ fn program(command: &str) -> String {
 fn names_notepad(arg: &str) -> bool {
     let unquoted = arg.trim().trim_matches('"');
     let name = file_name(arg);
-    !unquoted.contains(char::is_whitespace) && (name == "notepad.exe" || (name == "notepad" && !unquoted.contains(['\\', '/'])))
+    !unquoted.contains(char::is_whitespace) && (name == "notepad.exe" || (name == "notepad" && !unquoted.contains(['\\', '/', ':'])))
 }
 
 const NO_NOTEPAD: &str = "notepad is not started on the hidden desktop: Windows 11 Notepad reopens the user's own tabs there, so what \
@@ -82,16 +83,17 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 ///   this desktop.
 /// - Not as `conhost.exe cmd.exe <args>`: conhost expands `%NAME%` in the command line it starts, so an argument
 ///   would arrive changed. It expands once: the line it finds in the variable is used as it is.
-/// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first.
+/// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first, and
+///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
 fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
     let shell = on_hidden(command, args)?;
     // The program the console window is listed under is conhost's child: that is the one to name.
     let before = if shell || program(command) == "conhost" { processes() } else { None };
     let child = if shell {
-        if !found(command) {
+        let Some(shell) = found(command) else {
             return Err(format!("{command}: {}", std::io::Error::from_raw_os_error(2)));
-        }
-        let line = command_line(command, args);
+        };
+        let line = command_line(&shell, args);
         if line.encode_utf16().count() > 32_000 {
             return Err(format!("{command}: the command line is too long ({} characters; at most 32000)", line.chars().count()));
         }
@@ -108,11 +110,13 @@ fn command_line(command: &str, args: &[String]) -> String {
     std::iter::once(command).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether CreateProcess would find `command`: as a path, or by name in the folders it searches (`.exe` added
-/// when the name has no extension).
-fn found(command: &str) -> bool {
+/// Where CreateProcess would find `command`: the full path of a path, or of a name in the folders it searches
+/// (`.exe` added when the name has no extension). None when it is not there.
+fn found(command: &str) -> Option<String> {
     let name = HSTRING::from(command.trim().trim_matches('"'));
-    unsafe { SearchPathW(PCWSTR::null(), &name, windows::core::w!(".exe"), Some(&mut [0u16; 1]), None) > 0 }
+    let mut path = vec![0u16; 32_768];
+    let n = unsafe { SearchPathW(PCWSTR::null(), &name, windows::core::w!(".exe"), Some(&mut path), None) } as usize;
+    (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n]))
 }
 
 /// Every process now, as (pid, parent's pid); None when they cannot be listed.
@@ -228,8 +232,24 @@ mod tests {
 
     #[test]
     fn a_shell_that_is_not_there_is_not_started() {
-        assert!(found("cmd") && found("cmd.exe") && found("CMD.EXE") && found(r"C:\Windows\System32\cmd.exe") && found("powershell"));
-        assert!(!found(r"C:\missing\cmd.exe") && !found("no-such-shell-here") && !found(r"C:\Windows\System32\cmd.exe\x"));
+        // By name, with or without `.exe`, or by path: the whole path of the file that will be started.
+        for command in ["cmd", "cmd.exe", "CMD.EXE", r"C:\Windows\System32\cmd.exe", r#""cmd.exe""#] {
+            let path = found(command).unwrap_or_else(|| panic!("{command} not found")).to_ascii_lowercase();
+            assert!(path.ends_with(r"\system32\cmd.exe") && path.as_bytes()[1] == b':', "{command}: {path}");
+        }
+        assert!(found("powershell").is_some_and(|p| p.to_ascii_lowercase().ends_with(r"\powershell.exe")));
+        for command in [r"C:\missing\cmd.exe", "no-such-shell-here", r"C:\Windows\System32\cmd.exe\x"] {
+            assert_eq!(found(command), None, "{command}");
+        }
+    }
+
+    /// The line conhost finds in the variable when the shell's path has a blank in it: the path quoted as one
+    /// argument, the rest as before.
+    #[test]
+    fn a_shells_path_with_a_blank_stays_one_argument() {
+        assert_eq!(command_line(r"C:\Program Files\PowerShell\7\pwsh.exe", &s(&["-NoProfile", "-Command", r#"Write-Output "a b" %TEMP%"#])),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "Write-Output \"a b\" %TEMP%""#);
+        assert_eq!(command_line(r"C:\Windows\System32\cmd.exe", &s(&["/k"])), r"C:\Windows\System32\cmd.exe /k");
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -242,7 +262,9 @@ mod tests {
             "C:/Windows/System32/Notepad.exe", r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2410.21.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe",
             r#""C:\Windows\System32\notepad.exe""#, " notepad.exe ",
             // Win32 drops dots and spaces at the end of a file name before it opens it.
-            r"C:\Windows\System32\notepad.exe.", "notepad.exe...", "notepad.", r"C:\Windows\notepad.exe . ", r#""notepad.exe.""#]
+            r"C:\Windows\System32\notepad.exe.", "notepad.exe...", "notepad.", r"C:\Windows\notepad.exe . ", r#""notepad.exe.""#,
+            // A drive with no folder: the file in that drive's current folder.
+            "C:notepad.exe", "c:Notepad", "C:notepad.exe."]
         {
             let e = on_hidden(command, &s(&["a.txt"])).unwrap_err();
             assert!(e.contains("user's own tabs") && e.contains("Set-Content"), "{command}: {e}");
@@ -253,6 +275,10 @@ mod tests {
         assert!(on_hidden("conhost.exe", &s(&["notepad"])).is_err());
         assert!(on_hidden("powershell.exe", &s(&["-Command", "Notepad"])).is_err());
         assert!(on_hidden("pwsh", &s(&["-Command", r"C:\Windows\System32\notepad.exe."])).is_err());
+        assert!(on_hidden("cmd.exe", &s(&["/c", "C:notepad.exe"])).is_err());
+        assert!(on_hidden("C:cmd.exe", &s(&["/c", "C:notepad.exe."])).is_err());
+        // Known to be too much: an argument that is only the name is refused also where it is not run.
+        assert!(on_hidden("cmd.exe", &s(&["/c", "echo", "notepad.exe"])).is_err());
         // Not everything with the word in it: another program, a longer name, an argument of a program that is no shell.
         assert_eq!(on_hidden("notepad++.exe", &[]), Ok(false));
         assert_eq!(on_hidden("notepad2", &[]), Ok(false));

@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, GetWindowThreadProcessId};
 use windows::core::{BOOL, HSTRING, PWSTR};
 
 use crate::mailbox::Mailbox;
@@ -58,6 +58,17 @@ unsafe extern "system" fn window_pid(h: HWND, to: LPARAM) -> BOOL {
     true.into()
 }
 
+/// A top-level window's process and those of every window inside it: a program can show itself inside another's
+/// window (a child window of its own in a host's frame) and have no top-level window at all.
+unsafe extern "system" fn window_pid_deep(h: HWND, to: LPARAM) -> BOOL {
+    unsafe {
+        let _ = window_pid(h, to);
+        // What EnumChildWindows returns is not used (the documentation says so): it does not say whether it failed.
+        let _ = EnumChildWindows(Some(h), Some(window_pid), to);
+    }
+    true.into()
+}
+
 fn filetime_now() -> u64 {
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
@@ -79,28 +90,41 @@ impl Hidden {
                 let to = LPARAM(&mut pids as *mut _ as isize);
                 let whole = match desktop {
                     Some(d) => EnumDesktopWindows(Some(d), Some(window_pid), to).is_ok(),
-                    None => EnumWindows(Some(window_pid), to).is_ok(), // this process lives on the user's desktop
+                    // This process lives on the user's desktop. Every window there, also those inside others.
+                    None => EnumWindows(Some(window_pid_deep), to).is_ok(),
                 };
                 whole.then_some(pids)
             };
             let Some(first) = list(Some(self.desktop)) else { return left };
-            let held: Vec<(u32, HANDLE, bool)> = first
+            let me = std::process::id();
+            // None: a process that cannot be opened even to look at. It is not ended; it is named.
+            let held: Vec<(u32, Option<(HANDLE, bool)>)> = first
                 .into_iter()
-                .filter_map(|pid| {
+                .filter(|pid| *pid != me)
+                .map(|pid| {
                     let open = |rights| OpenProcess(rights, false, pid).ok();
-                    open(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
-                        .map(|h| (pid, h, true))
-                        .or_else(|| open(PROCESS_QUERY_LIMITED_INFORMATION).map(|h| (pid, h, false)))
+                    let handle = open(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+                        .map(|h| (h, true))
+                        .or_else(|| open(PROCESS_QUERY_LIMITED_INFORMATION).map(|h| (h, false)));
+                    (pid, handle)
                 })
                 .collect();
             let looked = list(Some(self.desktop)).zip(list(None));
-            for (pid, process, may_end) in held {
+            for (pid, handle) in held {
+                let Some((process, may_end)) = handle else {
+                    // Still there with a window on the hidden desktop and none on the user's (one that ended
+                    // meanwhile is in neither list).
+                    if looked.as_ref().is_some_and(|(ours, theirs)| ours.contains(&pid) && !theirs.contains(&pid)) {
+                        left.push(pid);
+                    }
+                    continue;
+                };
                 if let Some((ours, theirs)) = &looked {
                     let (mut created, mut x, mut y, mut z) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
                     let created = GetProcessTimes(process, &mut created, &mut x, &mut y, &mut z)
                         .ok()
                         .map(|_| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64);
-                    if ours.contains(&pid) && stray(pid, std::process::id(), theirs, created, self.since) && (!may_end || TerminateProcess(process, 0).is_err()) {
+                    if ours.contains(&pid) && stray(pid, me, theirs, created, self.since) && (!may_end || TerminateProcess(process, 0).is_err()) {
                         left.push(pid);
                     }
                 }
