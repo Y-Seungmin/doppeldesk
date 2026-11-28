@@ -138,6 +138,19 @@ doppel skill install
 ```
 
 `doppel skill install --dir <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
+
+For Codex:
+
+```
+codex mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+```
+
+Codex asks before each MCP tool call, and `codex exec` (nobody to ask) refuses them: "MCP tool call requires
+approval, but approval policy is never". To let it use doppeldesk without asking, for one run add
+`-c mcp_servers.doppeldesk.default_tools_approval_mode="approve"`, or set `default_tools_approval_mode = "approve"`
+under `[mcp_servers.doppeldesk]` in `~/.codex/config.toml`. Run on 28 November 2026 with codex-cli 0.172.0 on the
+hidden desktop: `codex exec` started a session, opened Character Map, took a screenshot, read the controls, clicked a
+character and the Select button, read the field back and stopped the session; 9 tool calls, none failed, 36 s.
 The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
