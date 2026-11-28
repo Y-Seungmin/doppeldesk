@@ -188,7 +188,7 @@ impl Viewer {
         };
         let (w, h) = sixel::fit(pw, ph, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
-        (w, h, v.jpeg, crop).hash(&mut hasher);
+        (w, h, v.jpeg, crop, sw, sh).hash(&mut hasher); // the desktop's size is in the meta, with or without a new picture
         if v.jpeg {
             px.hash(&mut hasher);
         }

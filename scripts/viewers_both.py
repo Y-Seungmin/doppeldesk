@@ -86,6 +86,7 @@ try:
     j, size = shown(640, [100000, 0, 10, 10], None)
     check("a part wholly off the screen is the whole screen", "crop" not in j and size == (j.get("width"), j.get("height")) and size[0] > 400, str(j.get("crop")) + " " + str(size))
     j, size = shown(660, [100, 100, 400, 300], [100, 100, 400, 300])
+    check("the part is sent again once it is on the screen", j.get("crop") == [100, 100, 400, 300] and size == (400, 300), str(j.get("crop")) + " " + str(size))
     j, size = shown(680, [100, 100, 400, 300], None, also=23)
     check("with a second window viewer everyone gets the whole screen", "crop" not in j and size[0] > 400, str(j.get("crop")) + " " + str(size))
     time.sleep(3.2)  # these two viewers are gone before the next part counts frames

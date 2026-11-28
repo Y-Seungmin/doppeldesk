@@ -737,9 +737,18 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     changed || gliding || ringing || locked || s.action.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() % 1000 < 40)
 }
 
-/// A point of the window as a pixel of the agent desktop (`screen`: its size), whose picture is drawn in `pr`.
-/// Off the picture: none, or with `near` the pixel of the picture nearest to it.
-fn on_picture(pr: RECT, screen: (u32, u32), x: i32, y: i32, near: bool) -> Option<(i32, i32)> {
+/// The part of the agent desktop a frame's picture shows (x, y, w, h): all of it, or the part the guest says it
+/// cut out (`Live::crop`), as far as that is on the desktop (the file is the agent desktop's: nothing in it is
+/// taken as it comes). A part with nothing on the desktop, or a desktop without a size: all of it.
+fn part_shown(live: &Live) -> [i32; 4] {
+    let fit = |v: u32| v.min(i32::MAX as u32) as i32;
+    let all = [0, 0, fit(live.screen_width), fit(live.screen_height)];
+    live.crop.and_then(|c| doppel_proto::clamp_rect(c, all)).unwrap_or(all)
+}
+
+/// A point of the window as a pixel of the agent desktop, of which the picture drawn in `pr` shows `part`
+/// (x, y, w, h). Off the picture: none, or with `near` the pixel of the picture nearest to it.
+fn on_picture(pr: RECT, part: [i32; 4], x: i32, y: i32, near: bool) -> Option<(i32, i32)> {
     if pr.right <= pr.left || pr.bottom <= pr.top {
         return None;
     }
@@ -747,21 +756,21 @@ fn on_picture(pr: RECT, screen: (u32, u32), x: i32, y: i32, near: bool) -> Optio
     if x < pr.left || x >= pr.right || y < pr.top || y >= pr.bottom {
         return None;
     }
-    let ax = (x - pr.left) as f64 * screen.0 as f64 / (pr.right - pr.left) as f64;
-    let ay = (y - pr.top) as f64 * screen.1 as f64 / (pr.bottom - pr.top) as f64;
-    Some((ax as i32, ay as i32))
+    let ax = (x - pr.left) as f64 * part[2] as f64 / (pr.right - pr.left) as f64;
+    let ay = (y - pr.top) as f64 * part[3] as f64 / (pr.bottom - pr.top) as f64;
+    Some((part[0].saturating_add(ax as i32), part[1].saturating_add(ay as i32)))
 }
 
 /// Window pixels -> agent desktop pixels, on the picture only.
 fn to_agent(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
     let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
-    on_picture(picture_rect(client(hwnd), f), (live.screen_width, live.screen_height), x, y, false)
+    on_picture(picture_rect(client(hwnd), f), part_shown(live), x, y, false)
 }
 
 /// The same for a drag that goes on off the picture: it stays at the picture's edge.
 fn to_agent_near(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
     let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
-    on_picture(picture_rect(client(hwnd), f), (live.screen_width, live.screen_height), x, y, true)
+    on_picture(picture_rect(client(hwnd), f), part_shown(live), x, y, true)
 }
 
 fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
@@ -1068,10 +1077,11 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             };
             StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
             // Agent desktop pixels -> window pixels.
-            let (sx, sy) = ((pr.right - pr.left) as f64 / live.screen_width.max(1) as f64, (pr.bottom - pr.top) as f64 / live.screen_height.max(1) as f64);
+            let part = part_shown(live);
+            let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
             // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
-            let map = |p: (f64, f64)| (near(pr.left as f64 + p.0 * sx), near(pr.top as f64 + p.1 * sy));
+            let map = |p: (f64, f64)| (near(pr.left as f64 + (p.0 - part[0] as f64) * sx), near(pr.top as f64 + (p.1 - part[1] as f64) * sy));
             let colour = s.agent.1;
             if s.ctl.on && s.ctl.say.acked {
                 // A frame round the picture: what you click and type now goes to the agent desktop.
@@ -1544,7 +1554,7 @@ mod tests {
     #[test]
     fn a_drag_off_the_picture_stays_at_its_edge() {
         // The picture of a 2000 x 1000 desktop, drawn at half its size from (10, 20).
-        let (pr, screen) = (RECT { left: 10, top: 20, right: 1010, bottom: 520 }, (2000, 1000));
+        let (pr, screen) = (RECT { left: 10, top: 20, right: 1010, bottom: 520 }, [0, 0, 2000, 1000]);
         assert_eq!(on_picture(pr, screen, 10, 20, false), Some((0, 0)));
         assert_eq!(on_picture(pr, screen, 510, 270, false), Some((1000, 500)));
         assert_eq!(on_picture(pr, screen, 1010, 270, false), None);
@@ -1555,6 +1565,23 @@ mod tests {
         assert_eq!(on_picture(pr, screen, 510, 9000, true), Some((1000, 998)));
         // No room for the picture: nowhere.
         assert_eq!(on_picture(RECT { left: 10, top: 20, right: 10, bottom: 20 }, screen, 10, 20, true), None);
+    }
+
+    #[test]
+    fn a_picture_of_a_part_of_the_desktop_is_that_part() {
+        let live = |crop| Live { screen_width: 1920, screen_height: 1200, crop, ..Default::default() };
+        assert_eq!(part_shown(&live(None)), [0, 0, 1920, 1200]);
+        assert_eq!(part_shown(&live(Some([100, 100, 400, 300]))), [100, 100, 400, 300]);
+        // What the file says is cut to the desktop; a part with nothing on it is all of the desktop.
+        assert_eq!(part_shown(&live(Some([1800, 1100, 400, 300]))), [1800, 1100, 120, 100]);
+        assert_eq!(part_shown(&live(Some([5000, 0, 10, 10]))), [0, 0, 1920, 1200]);
+        assert_eq!(part_shown(&live(Some([0, 0, -5, i32::MIN]))), [0, 0, 1920, 1200]);
+        // The middle of a 400 x 300 picture of the part at (100, 100) is (300, 250) on the desktop, not the
+        // middle of the desktop.
+        let pr = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        assert_eq!(on_picture(pr, [100, 100, 400, 300], 400, 300, false), Some((300, 250)));
+        assert_eq!(on_picture(pr, [100, 100, 400, 300], 0, 0, false), Some((100, 100)));
+        assert_eq!(on_picture(pr, [100, 100, 400, 300], 9000, 9000, true), Some((499, 399)), "never past the part that shows");
     }
 
     #[test]

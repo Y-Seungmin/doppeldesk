@@ -87,7 +87,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
         let mut plan = Vec::new();
         let mut kinds = Vec::new();
         for hwnd in windows {
-            let Some((r, f, solid, kind)) = framed(hwnd) else { continue };
+            let Some((r, f, solid, kind)) = framed(hwnd, true) else { continue };
             let rect = [r.left, r.top, r.right, r.bottom];
             forget_moved(blank, hwnd.0 as usize, rect);
             let seen = blank.iter().find(|b| b.0 == hwnd.0 as usize);
@@ -187,7 +187,11 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
             }
             behind.fill(false);
         }
-        let told = plan.iter().zip(&kinds).zip(&drawn).filter(|(_, drawn)| **drawn).filter_map(|(((hwnd, _, f, _), kind), _)| told(*hwnd, f, *kind, (w, h)));
+        // In the picture: on the canvas, and not wholly under solid windows that are on it too (when the canvas
+        // was composed a second time every window was drawn, also those nothing can be seen of).
+        let under = hidden_behind(&plan.iter().zip(&frames).zip(&drawn).map(|(((_, _, _, solid), frame), drawn)| (*frame, *solid && *drawn)).collect::<Vec<_>>());
+        let shows = plan.iter().zip(&kinds).zip(drawn.iter().zip(&under)).filter(|(_, (drawn, under))| **drawn && !**under);
+        let told = shows.filter_map(|(((hwnd, _, f, _), kind), _)| told(*hwnd, f, *kind, (w, h)));
         Ok((w as u32, h as u32, canvas.pixels().to_vec(), told.take(WINDOWS_MAX).collect()))
     })
 }
@@ -197,8 +201,9 @@ pub type Pictured = (u32, u32, Vec<u8>, Vec<WinRect>);
 
 /// A window as it goes into a picture: its rectangle, the frame that shows inside it (the rectangle includes
 /// the invisible resize border), whether it hides what is behind it (a layered window may be see-through), and
-/// its kind. None for one that is not in pictures: minimized, without a size, or a class left out (`not_pictured`).
-unsafe fn framed(hwnd: HWND) -> Option<(RECT, RECT, bool, WinKind)> {
+/// its kind. None for one that is not in pictures: minimized, without a size, or, in a picture composed of the
+/// hidden desktop's windows (`composed`), of a class left out of it (`not_pictured`).
+unsafe fn framed(hwnd: HWND, composed: bool) -> Option<(RECT, RECT, bool, WinKind)> {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             return None;
@@ -210,7 +215,7 @@ unsafe fn framed(hwnd: HWND) -> Option<(RECT, RECT, bool, WinKind)> {
         let mut class = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
-        if not_pictured(&class) {
+        if composed && not_pictured(&class) {
             return None;
         }
         let mut f = r;
@@ -238,7 +243,7 @@ fn told(hwnd: HWND, f: &RECT, kind: WinKind, screen: (i32, i32)) -> Option<WinRe
 fn shown_windows() -> Vec<WinRect> {
     let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let all = crate::windows_list::visible(false).into_iter();
-    all.filter_map(|hwnd| unsafe { framed(hwnd) }.and_then(|(_, f, _, kind)| told(hwnd, &f, kind, screen))).take(WINDOWS_MAX).collect()
+    all.filter_map(|hwnd| unsafe { framed(hwnd, false) }.and_then(|(_, f, _, kind)| told(hwnd, &f, kind, screen))).take(WINDOWS_MAX).collect()
 }
 
 /// The part (x, y, w, h) of a top-down BGRA picture `w` pixels wide. The part must lie inside the picture.
