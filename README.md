@@ -151,7 +151,7 @@ on them:
 | Cursor (editor and CLI) | `.cursor/mcp.json` of a project or `~/.cursor/mcp.json`, form A | [MCP](https://cursor.com/docs/cli/mcp), [permissions](https://cursor.com/docs/cli/reference/permissions), [parameters](https://cursor.com/docs/cli/reference/parameters) |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json`, form A with `"type": "local", "tools": ["*"]` added | [MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
 | Antigravity CLI | `agy mcp add doppeldesk "C:\path\to\doppel.exe" mcp` | [MCP](https://antigravity.google/docs/mcp) |
-| Pi (0.99 or later) | `.pi/mcp.json` of a project or `~/.pi/agent/mcp.json`, form A | [mcp.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) |
+| Pi (0.99 or later) | `.pi/mcp.json` of a project Pi was told to trust, or `~/.pi/agent/mcp.json`, form A | [mcp.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) |
 | OpenCode | `opencode.jsonc`, form B | [MCP servers](https://opencode.ai/docs/mcp-servers/) |
 | Hermes Agent | `config.yaml` (on Windows in `%LOCALAPPDATA%\hermes`), form C | [MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) |
 | Kiro CLI | `.kiro/settings/mcp.json` of a workspace, form A | [MCP](https://kiro.dev/docs/mcp/), [headless mode](https://kiro.dev/docs/cli/headless/) |
@@ -189,7 +189,7 @@ character and the Select button, read the field back, stop the session.
 |---|---|---|---|---|---|---|
 | Codex | 0.172.0 | its default | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
 | Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`, `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, `agent -p --trust` |
-| GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --additional-mcp-config '@file' --allow-tool doppeldesk` |
+| GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --allow-tool doppeldesk --additional-mcp-config` and `@` with the path of a file of form A |
 | Antigravity CLI | 1.5.18 | its default | 9 | 0 | 124 s | `agy -p --settings file`, the file allowing `mcp(doppeldesk/*)` |
 | Pi | 1.5.2 | claude-opus-4-8 | 11 | 1 | 65 s | `pi -p --approve` |
 | OpenCode | 2.3.0 | claude-opus-4-8 | 11 | 2 | 50 s | `opencode run --standalone -m anthropic/claude-opus-4-8` |
@@ -198,7 +198,7 @@ character and the Select button, read the field back, stop the session.
 
 The five failed calls were the agents' own and each was put right at the next call: four asked for the window by
 its English name, "Character Map", on a Korean Windows where it is "문자표" (the answer says no window has
-that title), and one gave `launch` a `path` where it takes `command`. The field was read back right in every run. The
+that title, and that of `wait_for` which window it saw last), and one gave `launch` a `path` where it takes `command`. The field was read back right in every run. The
 screenshot needs a model that takes pictures: OpenCode with the free model it started with ran the task by the
 controls alone and said "Cannot read image (this model does not support image input)". In that folder
 `opencode mcp list` said "No MCP servers configured" while the run used the server from its `opencode.jsonc`. One short task each: it says
