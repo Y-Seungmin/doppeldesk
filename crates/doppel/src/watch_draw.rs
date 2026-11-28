@@ -152,7 +152,7 @@ fn matrix((size, (x, y)): (f32, (f32, f32))) -> Matrix3x2 {
 
 /// How many pictures the canvas keeps a bitmap of at a time: each is drawn into a place of its own
 /// (`Canvas::picture`'s `slot`), and stays until another picture is drawn there.
-pub const SLOTS: usize = 14;
+pub const SLOTS: usize = 15;
 
 fn rect(r: RECT) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }

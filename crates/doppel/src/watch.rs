@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON};
 use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO};
 use windows::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_SETTINGCHANGE};
 
@@ -139,6 +140,7 @@ const SLOT_TILE: usize = 4;
 /// (The backdrop before, and its tint, while another comes over them.)
 const SLOT_WALL_WAS: usize = 12;
 const SLOT_TINT_WAS: usize = 13;
+const SLOT_WAITS: usize = 14;
 
 /// The longest side of the backdrop as it is kept, of its small copy that tints the window, and of a tile
 /// of the settings sheet.
@@ -168,7 +170,8 @@ impl Wall {
 fn tile_of(b: &Backdrop) -> usize {
     match b {
         Backdrop::Auto => 0,
-        Backdrop::Builtin(i) => 1 + i,
+        Backdrop::Pel => 1,
+        Backdrop::Builtin(i) => 2 + i,
         Backdrop::File(_) => 5,
         Backdrop::Colour(_) => 6,
         Backdrop::None => 7,
@@ -315,6 +318,13 @@ fn wall_of(wic: &IWICImagingFactory, b: &Backdrop) -> Wall {
     match b {
         Backdrop::None => Wall::default(),
         Backdrop::Colour(c) => Wall { colour: Some(*c), ..Default::default() },
+        Backdrop::Pel => match back::load_kept(wic, back::PEL_WALL, WALL_MAX) {
+            Some((w, h, bgra)) => {
+                let tint = back::load_kept(wic, back::PEL_WALL, TINT_MAX).map(|small| back::tint(&small, look::WIN)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
+                Wall { picture: Some(Frame::new(w, h, bgra)), tint, colour: None }
+            }
+            None => Wall { colour: Some(back::desk_colour()), ..Default::default() },
+        },
         _ => {
             for path in back::files_of(b) {
                 if let Some((w, h, bgra)) = back::load(wic, &path, WALL_MAX) {
@@ -327,7 +337,8 @@ fn wall_of(wic: &IWICImagingFactory, b: &Backdrop) -> Wall {
     }
 }
 
-/// The pictures of the settings sheet's tiles: the wallpaper, Windows' own four, and the file that is chosen.
+/// The pictures of the settings sheet's tiles: the wallpaper, doppeldesk's own, three of Windows', and the file
+/// that is chosen.
 /// None where there is no such picture on this PC.
 type Tiles = [Option<Frame>; 6];
 
@@ -337,7 +348,8 @@ fn tiles_of(wic: &IWICImagingFactory, b: &Backdrop) -> Tiles {
         Backdrop::File(p) => Some(p.clone()),
         _ => None,
     };
-    [small(back::wallpaper()), small(set::builtin_path(0)), small(set::builtin_path(1)), small(set::builtin_path(2)), small(set::builtin_path(3)), small(file)]
+    let own = back::load_kept(wic, back::PEL_WALL, TILE_MAX).map(|(w, h, bgra)| Frame::new(w, h, bgra));
+    [small(back::wallpaper()), own, small(set::builtin_path(0)), small(set::builtin_path(1)), small(set::builtin_path(2)), small(file)]
 }
 
 /// The title bar's colour (Windows 11; an older one keeps its own): the window's dark grey, tinted as the
@@ -358,10 +370,29 @@ fn caption(hwnd: HWND, wall: &Wall) {
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &value as *const _ as _, size_of_val(&value) as u32) };
 }
 
+/// The ground of the screen that waits for a session, where it has room for it (`look::waits_art`): the
+/// window's own colour, and over it Pel in lines, as high as the body and at its right, faint. Whether it was
+/// drawn: then the screen's parts stand beside it.
+fn waits_ground(canvas: &mut Canvas, l: &look::Layout, art: Option<&Frame>) -> bool {
+    let Some(art) = art.filter(|_| look::waits_art(l)) else { return false };
+    let body = l.body;
+    canvas.fill(body, look::WIN, 1.0);
+    let high = (body.bottom - body.top) as f32;
+    let wide = high * art.w as f32 / art.h.max(1) as f32;
+    let over = [body.right as f32 - wide, body.top as f32, body.right as f32, body.bottom as f32];
+    canvas.group(body, 0.55, 1.0, (0.0, 0.0), (0.0, 0.0));
+    // (The picture's own ground, for the part of the body left of it.)
+    canvas.fill(body, (0x0a, 0x0a, 0x0c), 1.0);
+    let drawn = canvas.picture(SLOT_WAITS, art.pixels(), body, over, 0.0, false);
+    canvas.ungroup();
+    drawn
+}
+
 /// What the note under the backdrops says of the one that is chosen.
 fn note_of(b: &Backdrop) -> &'static str {
     match b {
         Backdrop::Auto => "자동 = Windows 바탕화면. 고른 그림이 지워지면 자동으로 돌아감.",
+        Backdrop::Pel => "펠 = doppeldesk 기본 바탕.",
         Backdrop::Builtin(_) => "Windows 기본 배경 (C:\\Windows\\Web\\Wallpaper).",
         Backdrop::File(_) => "고른 파일 경로를 기억함. 파일이 없어지면 자동으로 돌아감.",
         Backdrop::Colour(_) => "색을 한 번 더 누르면 다른 색을 고를 수 있음.",
@@ -447,7 +478,8 @@ fn choose(s: &mut State, hwnd: HWND, b: Backdrop) {
 fn pick(s: &mut State, hwnd: HWND, i: usize) {
     let b = match i {
         0 => Backdrop::Auto,
-        1..=4 if s.sheet.as_ref().is_some_and(|tiles| tiles[i].is_some()) => Backdrop::Builtin(i - 1),
+        1 => Backdrop::Pel,
+        2..=4 if s.sheet.as_ref().is_some_and(|tiles| tiles[i].is_some()) => Backdrop::Builtin(i - 2),
         5 => {
             s.want = Some(Want::File);
             return;
@@ -516,8 +548,10 @@ struct State {
     /// The picture as the last paint drew it (`seen`): a press is placed by it.
     /// Whether the toast of a session that opened stood at the last tick.
     toasted: bool,
+    /// What is drawn behind the screen that waits for a session: Pel, in lines.
+    waits: Option<Frame>,
     /// Whether anything was on its way at the last tick: what has come to its end since is drawn there once.
-    moved: bool,
+    moved: std::cell::Cell<bool>,
     /// The whole seconds the times on screen were old at the last tick (`ages`; and of the log's rows, all
     /// together): drawn anew when one is another.
     aged: ([Option<u64>; 3], u64),
@@ -1080,7 +1114,8 @@ pub fn run() -> Result<(), String> {
                 ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
                 chips: Default::default(),
                 toasted: false,
-                moved: true, // what the first paint drew on its way is drawn at its end too
+                waits: back::load_kept(&wic, back::PEL_WAITS, WALL_MAX).map(|(w, h, bgra)| Frame::new(w, h, bgra)),
+                moved: std::cell::Cell::new(true), // what the first paint drew on its way is drawn at its end too
                 aged: ([None; 3], 0),
                 pictured: Default::default(),
                 corner: Default::default(),
@@ -1136,6 +1171,12 @@ pub fn run() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
+        // Its icon: Pel's face, as large as the taskbar and the title bar show it.
+        for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            if let Some(icon) = crate::tray::face_icon(GetSystemMetrics(metric)) {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
         // A dark title bar, whatever the system's app mode: the window is dark. (An older Windows that does not
         // know the attribute keeps its light one.)
         let dark = windows::core::BOOL::from(true);
@@ -1674,7 +1715,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     // What was on its way at the last tick and is no more has come to its end: drawn there once, whenever
     // this tick came.
     let moving = in_motion(s, now);
-    let ended = std::mem::replace(&mut s.moved, moving) && !moving;
+    let ended = s.moved.replace(moving) && !moving;
     changed || turning || said || moving || ended
 }
 
@@ -2595,7 +2636,8 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         if let Some(gone) = s.mv.emptied.map(|t| mv::OUT.at(mv::share(t, now, EMPTY_GOES))).filter(|gone| *gone < 1.0) {
             let body = whole_window.body;
             canvas.group(body, 1.0 - gone, 1.0 - 0.02 * gone, ((body.left + body.right) as f32 / 2.0, (body.top + body.bottom) as f32 / 2.0), (0.0, 0.0));
-            look::empty(&canvas, &whole_window, &s.known, &last, None);
+            let art = waits_ground(&mut canvas, &whole_window, s.waits.as_ref());
+            look::empty(&canvas, &whole_window, &s.known, &last, None, art);
             canvas.ungroup();
         }
     } else {
@@ -2604,7 +2646,8 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         if there < 1.0 {
             canvas.group(l.body, there, 1.0, (0.0, 0.0), (0.0, 0.0));
         }
-        look::empty(&canvas, &l, &s.known, &last, (!mv::still()).then(|| mv::age(s.mv.empty, now)));
+        let art = waits_ground(&mut canvas, &l, s.waits.as_ref());
+        look::empty(&canvas, &l, &s.known, &last, (!mv::still()).then(|| mv::age(s.mv.empty, now)), art);
         if there < 1.0 {
             canvas.ungroup();
         }
@@ -2634,7 +2677,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         let file = tiles[5].as_ref();
         let shown = [
             tile(tiles[0].as_ref(), back::desk_colour(), None, "", "자동", false),
-            windows(1),
+            tile(tiles[1].as_ref(), look::WIN, None, "", "펠", false),
             windows(2),
             windows(3),
             windows(4),
@@ -2663,6 +2706,11 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     }
     // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the
     // buttons of the paint before are still there, and presses are still judged by them.
+    // What this paint drew on its way (a line that was said just now, by a key) is drawn at its end too,
+    // whenever the next tick comes.
+    if in_motion(s, now) {
+        s.moved.set(true);
+    }
     match canvas.end() {
         Ok(()) => {
             s.pictured.set(pictured);
@@ -3346,8 +3394,8 @@ mod tests {
         assert_eq!(line("", None, Some("안 됨")).text(), "안 됨");
         assert_eq!(line("클릭", Some(Instant::now()), Some("안 됨")).text(), "클릭 · 방금 · (안 됨)");
         // Every backdrop has a tile of its own.
-        let tiles: Vec<usize> = [Backdrop::Auto, Backdrop::Builtin(0), Backdrop::Builtin(3), Backdrop::File(PathBuf::from("a.png")), Backdrop::Colour((1, 2, 3)), Backdrop::None].iter().map(tile_of).collect();
-        assert_eq!(tiles, [0, 1, 4, 5, 6, 7]);
+        let tiles: Vec<usize> = [Backdrop::Auto, Backdrop::Pel, Backdrop::Builtin(0), Backdrop::Builtin(2), Backdrop::File(PathBuf::from("a.png")), Backdrop::Colour((1, 2, 3)), Backdrop::None].iter().map(tile_of).collect();
+        assert_eq!(tiles, [0, 1, 2, 4, 5, 6, 7]);
     }
 
     #[test]

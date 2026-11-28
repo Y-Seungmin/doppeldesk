@@ -547,56 +547,82 @@ fn fill<const N: usize>(field: &mut [u16; N], text: &str) {
     field[n..].fill(0);
 }
 
-/// Two overlapping rounded squares (the desktop and its double): the back one faint, the front one solid while an
-/// agent works, lighter when it is quiet. With no session (`GREY`) both are outlines only, so the state shows in the
-/// shape as well as the colour. Edges are smoothed from 4 x 4 samples per pixel. Premultiplied BGRA rows, top first.
+/// doppeldesk's pictures of Pel, kept in the program at the sizes of `KEPT`, one after the other: square,
+/// premultiplied BGRA rows, top first. The tray's mark (her eye and pin) and the window's icon (her face).
+const MARK: &[u8] = include_bytes!("../assets/pel-mark.bgra");
+const FACE: &[u8] = include_bytes!("../assets/pel-face.bgra");
+const KEPT: [usize; 7] = [16, 20, 24, 32, 40, 48, 64];
+
+/// One of those pictures at `size`: the smallest kept one that is not smaller (the largest, for a size beyond
+/// them), each pixel the one of it that lies there.
+fn kept(set: &[u8], size: usize) -> Vec<u32> {
+    let (mut from, mut side) = (0, KEPT[0]);
+    for s in KEPT {
+        side = s;
+        if s >= size {
+            break;
+        }
+        from += s * s * 4;
+    }
+    let at = |x: usize, y: usize| {
+        let i = from + ((y * side / size) * side + x * side / size) * 4;
+        set.get(i..i + 4).map_or(0, |p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+    };
+    (0..size * size).map(|i| at(i % size, i / size)).collect()
+}
+
+/// The tray's icon: Pel's mark, and at its lower right a dot that says how the sessions are, in a dark ring:
+/// in an agent's colour while it works (lighter when it is quiet), an empty grey ring with no session
+/// (`GREY`), so the state shows in the shape as well as the colour. The dot's edges are smoothed from 4 x 4
+/// samples per pixel. Premultiplied BGRA rows, top first.
 fn icon_pixels(size: usize, (r, g, b): (u8, u8, u8), strong: bool) -> Vec<u32> {
     const SUB: usize = 4;
+    const DARK: (f32, f32, f32) = (20.0, 20.0, 24.0);
     let f = size as f32 / 16.0;
     let hollow = (r, g, b) == GREY;
-    let front_alpha = if strong || hollow { 1.0 } else { 0.75 };
-    // (x0, y0, x1, y1, alpha) in a 16-unit square: back, front.
-    let shapes: [(f32, f32, f32, f32, f32); 2] = [(1.0, 1.0, 10.5, 9.5, 0.45 * front_alpha), (5.0, 5.5, 15.0, 15.0, front_alpha)];
-    let mut px = vec![0u32; size * size];
+    let ink = if strong || hollow { (r as f32, g as f32, b as f32) } else { (r as f32 * 0.6 + 100.0, g as f32 * 0.6 + 100.0, b as f32 * 0.6 + 100.0) };
+    let mut px = kept(MARK, size);
     for y in 0..size {
         for x in 0..size {
-            // Per sample: the front square (outline and inside) hides the back one completely, faint or not.
-            let mut a = 0.0f32;
+            // Of the samples of this pixel: how many are in the dot's colour, how many in the ring's.
+            let (mut dot, mut ring) = (0.0f32, 0.0f32);
             for sy in 0..SUB {
                 for sx in 0..SUB {
-                    let cx = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / f;
-                    let cy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / f;
-                    let paint = |&(x0, y0, x1, y1, alpha): &(f32, f32, f32, f32, f32)| {
-                        let within = inside_rounded(cx, cy, x0, y0, x1, y1, 2.2);
-                        let ink = within && !(hollow && inside_rounded(cx, cy, x0 + 1.4, y0 + 1.4, x1 - 1.4, y1 - 1.4, 0.9));
-                        (within, if ink { alpha } else { 0.0 })
-                    };
-                    let (front_within, front) = paint(&shapes[1]);
-                    a += if front_within { front } else { paint(&shapes[0]).1 };
+                    let cx = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / f - 12.2;
+                    let cy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / f - 12.2;
+                    let d = (cx * cx + cy * cy).sqrt();
+                    // (The empty ring is dark inside, as round it.)
+                    if d <= 2.4 && !(hollow && d <= 1.3) {
+                        dot += 1.0;
+                    } else if d <= 3.4 {
+                        ring += 1.0;
+                    }
                 }
             }
-            a /= (SUB * SUB) as f32;
-            if a > 0.0 {
-                let pm = |c: u8| (c as f32 * a).round() as u32;
-                px[y * size + x] = ((a * 255.0).round() as u32) << 24 | pm(r) << 16 | pm(g) << 8 | pm(b);
+            let (dot, ring) = (dot / (SUB * SUB) as f32, ring / (SUB * SUB) as f32);
+            if dot + ring > 0.0 {
+                let under = px[y * size + x];
+                let left = 1.0 - dot - ring;
+                let part = |shift: u32, of: f32, dark: f32| (((under >> shift) & 0xff) as f32 * left + of * dot + dark * ring).round().min(255.0) as u32;
+                px[y * size + x] = part(24, 255.0, 255.0) << 24 | part(16, ink.0, DARK.0) << 16 | part(8, ink.1, DARK.1) << 8 | part(0, ink.2, DARK.2);
             }
         }
     }
     px
 }
 
-fn inside_rounded(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32) -> bool {
-    if x < x0 || x > x1 || y < y0 || y > y1 {
-        return false;
-    }
-    let qx = (x0 + rad - x).max(x - (x1 - rad)).max(0.0);
-    let qy = (y0 + rad - y).max(y - (y1 - rad)).max(0.0);
-    qx * qx + qy * qy <= rad * rad
-}
-
 fn make_icon(colour: (u8, u8, u8), strong: bool) -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
-    let px = icon_pixels(size, colour, strong);
+    icon_of(&icon_pixels(size, colour, strong), size)
+}
+
+/// Pel's face as an icon `size` pixels a side: the icon of doppeldesk's windows.
+pub fn face_icon(size: i32) -> Option<HICON> {
+    let size = size.clamp(16, 64) as usize;
+    icon_of(&kept(FACE, size), size)
+}
+
+fn icon_of(px: &[u32], size: usize) -> Option<HICON> {
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -767,15 +793,22 @@ mod tests {
 
     #[test]
     fn icon_pixels_have_clear_corners_and_a_solid_front() {
+        let mark = kept(MARK, 16);
         let px = icon_pixels(16, (217, 119, 87), true);
-        assert_eq!(px[0], 0); // top-left corner: transparent
-        assert_eq!(px[15 * 16 + 15] >> 24, 0); // the front square's rounded corner
-        assert_eq!(px[12 * 16 + 12] >> 24, 255); // inside the front square
+        assert_eq!(px[2 * 16 + 2], mark[2 * 16 + 2]); // away from the dot: the mark as it is
+        assert_eq!(px[12 * 16 + 12], 0xff00_0000 | 217 << 16 | 119 << 8 | 87); // the dot, in the agent's colour
+        let dark = 0xff00_0000 | 20 << 16 | 20 << 8 | 24;
+        assert_eq!(icon_pixels(32, (217, 119, 87), true)[24 * 32 + 30], dark); // its dark ring
         let faint = icon_pixels(16, (217, 119, 87), false);
-        assert!(faint[12 * 16 + 12] >> 24 < 255);
-        let hollow = icon_pixels(16, GREY, false);
-        assert_eq!(hollow[10 * 16 + 10] >> 24, 0); // no session: the front square is an outline, empty inside
-        assert!(hollow[10 * 16 + 5] >> 24 > 200); // its left edge
+        assert_ne!(faint[12 * 16 + 12], px[12 * 16 + 12]); // quiet: lighter
+        let hollow = icon_pixels(32, GREY, false);
+        assert_eq!(hollow[24 * 32 + 24], dark); // no session: the dot is a ring, dark inside
+        assert_eq!(hollow[24 * 32 + 28], 0xff00_0000 | 140 << 16 | 140 << 8 | 140);
+        // The pictures are kept at seven sizes; another size is made of the next larger one, or the largest.
+        assert_eq!((MARK.len(), FACE.len()), (41024, 41024));
+        assert_eq!(kept(FACE, 20).len(), 400);
+        assert_eq!(kept(FACE, 22)[0], kept(FACE, 24)[0]);
+        assert_eq!(kept(FACE, 96).len(), 96 * 96);
         assert_eq!(icon_pixels(32, (1, 2, 3), true).len(), 32 * 32);
     }
 

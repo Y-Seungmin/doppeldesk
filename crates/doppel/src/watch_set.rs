@@ -13,7 +13,7 @@ const BACKDROP_VALUE: PCWSTR = w!("WatchBackdrop");
 
 /// The pictures of Windows offered as a backdrop: files under `C:\Windows\Web\Wallpaper`. Only these names are
 /// taken from the registry for a built-in picture: never a path.
-pub const BUILTIN: [&str; 4] = [r"Windows\img19.jpg", r"ThemeA\img20.jpg", r"ThemeB\img24.jpg", r"ThemeC\img28.jpg"];
+pub const BUILTIN: [&str; 3] = [r"ThemeA\img20.jpg", r"ThemeB\img24.jpg", r"ThemeC\img28.jpg"];
 
 /// The colour offered first for a plain backdrop.
 pub const PLAIN: Rgb = (0x2f, 0x3a, 0x4a);
@@ -26,6 +26,8 @@ pub const PATH_MAX: usize = 1000;
 /// own drawing, and no screenshot of the agent has it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backdrop {
+    /// doppeldesk's own picture (Pel, drawn in lines): what shows until the person chooses.
+    Pel,
     /// The wallpaper of this Windows desktop.
     Auto,
     /// One of `BUILTIN`, by its place in the list.
@@ -37,9 +39,10 @@ pub enum Backdrop {
     None,
 }
 
-/// A backdrop as the registry holds it: `auto`, `builtin:<file>`, `file:<path>`, `color:#rrggbb`, `none`.
+/// A backdrop as the registry holds it: `pel`, `auto`, `builtin:<file>`, `file:<path>`, `color:#rrggbb`, `none`.
 pub fn written(b: &Backdrop) -> String {
     match b {
+        Backdrop::Pel => "pel".into(),
         Backdrop::Auto => "auto".into(),
         Backdrop::Builtin(i) => format!("builtin:{}", BUILTIN.get(*i).copied().unwrap_or(BUILTIN[0])),
         Backdrop::File(p) => format!("file:{}", p.display()),
@@ -54,6 +57,9 @@ pub fn parse(s: &str) -> Backdrop {
     let s = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     if s == "none" {
         return Backdrop::None;
+    }
+    if s == "pel" {
+        return Backdrop::Pel;
     }
     if let Some(name) = s.strip_prefix("builtin:") {
         return BUILTIN.iter().position(|b| b.eq_ignore_ascii_case(name)).map_or(Backdrop::Auto, Backdrop::Builtin);
@@ -83,9 +89,9 @@ pub fn set_camera(on: bool) {
     write_value(OWN_KEY, CAMERA_VALUE, REG_DWORD, Some(&(on as u32).to_le_bytes()));
 }
 
-/// The backdrop the person chose; the wallpaper until they did.
+/// The backdrop the person chose; doppeldesk's own until they did.
 pub fn backdrop() -> Backdrop {
-    let Some(raw) = read_value(OWN_KEY, BACKDROP_VALUE) else { return Backdrop::Auto };
+    let Some(raw) = read_value(OWN_KEY, BACKDROP_VALUE) else { return Backdrop::Pel };
     let wide: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|u| *u != 0).collect();
     parse(&String::from_utf16_lossy(&wide))
 }
@@ -101,15 +107,18 @@ mod tests {
 
     #[test]
     fn a_backdrop_is_written_and_read_back() {
-        for b in [Backdrop::Auto, Backdrop::Builtin(0), Backdrop::Builtin(3), Backdrop::File(PathBuf::from(r"D:\사진\바다 1.png")), Backdrop::Colour((0x2f, 0x3a, 0x4a)), Backdrop::None] {
+        for b in [Backdrop::Pel, Backdrop::Auto, Backdrop::Builtin(0), Backdrop::Builtin(2), Backdrop::File(PathBuf::from(r"D:\사진\바다 1.png")), Backdrop::Colour((0x2f, 0x3a, 0x4a)), Backdrop::None] {
             assert_eq!(parse(&written(&b)), b, "{}", written(&b));
         }
-        assert_eq!(written(&Backdrop::Builtin(1)), r"builtin:ThemeA\img20.jpg");
+        assert_eq!(written(&Backdrop::Builtin(0)), r"builtin:ThemeA\img20.jpg");
+        assert_eq!(written(&Backdrop::Pel), "pel");
         assert_eq!(written(&Backdrop::Colour((1, 0xab, 0xff))), "color:#01abff");
         // As RegQueryValueEx gives a string: with its ending zero.
         assert_eq!(parse("none\0"), Backdrop::None);
         assert_eq!(parse(r"BUILTIN:themeb\IMG24.jpg"), Backdrop::Auto, "the word is as written; the name may differ in case");
-        assert_eq!(parse(r"builtin:themeb\IMG24.jpg"), Backdrop::Builtin(2));
+        assert_eq!(parse(r"builtin:themeb\IMG24.jpg"), Backdrop::Builtin(1));
+        // The picture of Windows that was offered before (it is its wallpaper, as a rule) is the wallpaper.
+        assert_eq!(parse(r"builtin:Windows\img19.jpg"), Backdrop::Auto);
     }
 
     #[test]
@@ -132,7 +141,7 @@ mod tests {
         assert_eq!(parse(&format!("file:{}", "a".repeat(PATH_MAX + 1))), Backdrop::Auto, "a path longer than is kept");
         assert_eq!(parse(&format!("file:{}", "가".repeat(PATH_MAX))), Backdrop::File(PathBuf::from("가".repeat(PATH_MAX))));
         // A built-in picture is one of the list, under the Windows folder.
-        assert!(builtin_path(0).is_some_and(|p| p.ends_with(r"Web\Wallpaper\Windows\img19.jpg")));
+        assert!(builtin_path(0).is_some_and(|p| p.ends_with(r"Web\Wallpaper\ThemeA\img20.jpg")));
         assert_eq!(builtin_path(BUILTIN.len()), None);
     }
 }

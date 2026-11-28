@@ -33,12 +33,17 @@ pub fn desk_colour() -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
 
+/// doppeldesk's own pictures, kept in the program: the backdrop, and what is behind the screen that waits
+/// for a session.
+pub const PEL_WALL: &[u8] = include_bytes!("../assets/pel-wall.png");
+pub const PEL_WAITS: &[u8] = include_bytes!("../assets/pel-empty.png");
+
 /// The files a backdrop may be drawn from, the first of them that is a picture: its own, then the wallpaper
 /// (a picked picture that is gone, or is no picture any more, is the wallpaper again). None for a backdrop
 /// that is no picture.
 pub fn files_of(b: &Backdrop) -> Vec<PathBuf> {
     let own = match b {
-        Backdrop::Auto => None,
+        Backdrop::Auto | Backdrop::Pel => None,
         Backdrop::Builtin(i) => builtin_path(*i),
         Backdrop::File(p) => Some(p.clone()),
         Backdrop::Colour(_) | Backdrop::None => return Vec::new(),
@@ -62,8 +67,22 @@ pub fn load(wic: &IWICImagingFactory, path: &Path, most: u32) -> Option<Picture>
     if std::fs::metadata(path).ok()?.len() > FILE_MAX {
         return None;
     }
+    let dec = unsafe { wic.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand) }.ok()?;
+    decoded(wic, &dec, most)
+}
+
+/// A picture kept in the program (`PEL_WALL`...), as pixels, its longer side `most` at most.
+pub fn load_kept(wic: &IWICImagingFactory, bytes: &'static [u8], most: u32) -> Option<Picture> {
     unsafe {
-        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        decoded(wic, &dec, most)
+    }
+}
+
+fn decoded(wic: &IWICImagingFactory, dec: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder, most: u32) -> Option<Picture> {
+    unsafe {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
@@ -217,6 +236,8 @@ mod tests {
         let files = files_of(&Backdrop::File(picked.clone()));
         assert_eq!(files.first(), Some(&picked));
         assert_eq!(files[1..], files_of(&Backdrop::Auto)[..]);
-        assert!(files_of(&Backdrop::Builtin(0)).first().is_some_and(|p| p.ends_with(r"Windows\img19.jpg")));
+        assert!(files_of(&Backdrop::Builtin(0)).first().is_some_and(|p| p.ends_with(r"ThemeA\img20.jpg")));
+        // doppeldesk's own picture is no file: should it not be read, the wallpaper.
+        assert_eq!(files_of(&Backdrop::Pel), files_of(&Backdrop::Auto));
     }
 }

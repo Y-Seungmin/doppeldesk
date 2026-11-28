@@ -739,6 +739,12 @@ pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot:
     c.unclip();
 }
 
+/// Whether the picture behind the screen that waits has room beside what the screen says: in a body 900
+/// wide or more.
+pub fn waits_art(l: &Layout) -> bool {
+    l.body.right - l.body.left >= px(l.k, 900.0)
+}
+
 /// An agent that may open a session, for the screen that shows while there is none: its name, its colour, and
 /// whether doppeldesk is registered with it.
 pub struct Known {
@@ -749,8 +755,9 @@ pub struct Known {
 
 /// The screen while no session shows: what will appear here, which agents are set up to open one, what to say
 /// to them, and `last` (the session that was here before, if any). `age`: for how many seconds it shows (its
-/// parts come up one after the other; then it is still); none: nothing moves.
-pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f32>) {
+/// parts come up one after the other; then it is still); none: nothing moves. `art`: a picture is drawn
+/// behind it already, at the right (`waits_art`): then its parts stand left of the middle, on that picture.
+pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f32>, art: bool) {
     let k = l.k;
     // The parts, from the top: each a twentieth of a second after the one before, from a little lower.
     let part = |n: usize, what: &dyn Fn()| {
@@ -761,11 +768,15 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
     let rows = agents.len() as f32;
     let card_h = rows * 37.5 + (rows - 1.0).max(0.0) + 2.0;
     let all = 52.0 + 52.0 + 39.0 + 24.0 + card_h + 40.0 + 41.0 + if last.is_empty() { 0.0 } else { 30.0 };
-    let (x, top) = ((l.body.left + l.body.right - w) / 2, (l.body.top + l.body.bottom - px(k, all)) / 2);
+    let wide = l.body.right - l.body.left;
+    let x = if art { l.body.left + ((wide as f32 * 0.07) as i32).max(px(k, 24.0)) } else { (l.body.left + l.body.right - w) / 2 };
+    let top = (l.body.top + l.body.bottom - px(k, all)) / 2;
     let at = |y: f32, h: f32| RECT { left: x, top: top + px(k, y), right: x + w, bottom: top + px(k, y + h) };
     c.clip(l.body);
     // On the window's own colour, whatever tints the rest of it.
-    c.fill(l.body, WIN, 1.0);
+    if !art {
+        c.fill(l.body, WIN, 1.0);
+    }
     // A badge: a screen.
     let badge = RECT { right: x + px(k, 52.0), ..at(0.0, 52.0) };
     part(0, &|| {
