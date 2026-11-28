@@ -21,21 +21,28 @@ opens a window that shows the agent's desktop like a remote desktop: the picture
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
 bottom saying what it just did ("clicked "Save"", "typed ..."). The pointer and the agent's name tag take the
 agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
-corner brackets close in on what it is about to click. **Ctrl+]** takes control: your clicks, drags, the wheel and
-your keys in the window go to the agent desktop (a frame round the picture shows it), until Ctrl+] again. A window
+corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
+bottom begins with one word for the state (working, waiting, in control, lost). **Ctrl+]** (or the button at the
+top right) takes control: your clicks, drags, the wheel and your keys in the window go to the agent desktop (the
+line round the picture takes the agent's colour), until Ctrl+] again. A window
 you drag by its title bar or border follows your pointer; a drag inside a window is made when you let go. Use it for
 what the agent leaves to you, such as a sign-in or a "are you a robot" check.
 
 The agent and you take turns. While you are in control the agent is stopped: every tool of its is refused and it
 cannot look at the desktop either, so a password you type stays yours. Ctrl+] again hands the desktop back, and the
 agent is told how long you had it and which windows changed. The agent can ask for you first (its `hand_off` tool):
-the bottom line of the window then turns the agent's colour and shows what it needs, the tray shows a notice, and
+a bar over the picture then shows what it needs, the tray shows a notice, and
 the agent waits until you hand back, with Ctrl+] after taking control or with the "다 했음" (done) button if there
 was nothing to do. If the window is closed while you are in control, the agent gets its turn back after 5 seconds
 (a request of its stays open). One viewer has control at a time: a second window or terminal that tries is told so
 and stays watching. What you type while in control is not kept: not in the files the viewers read, not in the
 status line. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
 for you; closing the agent's own program still ends its desktop.
+
+While no session is open, the window says what will appear there and whether Claude Code and Codex have doppeldesk
+registered (it looks for a doppeldesk entry in `~/.claude.json` and `~/.codex/config.toml`, and keeps nothing else
+of them). When a session's desktop stops answering, its last picture stays, dimmed, until it answers again or
+the session is gone.
 
 To watch inside a terminal instead (with the same Ctrl+] control):
 

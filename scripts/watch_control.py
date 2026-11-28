@@ -13,7 +13,6 @@ u = ctypes.windll.user32
 k32 = ctypes.windll.kernel32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x100, 0x101, 0x102, 0x201, 0x202
-BAR = 34
 results = []
 
 
@@ -54,19 +53,40 @@ def key(h, vk):
     u.PostMessageW(h, WM_KEYDOWN, vk, 1); u.PostMessageW(h, WM_KEYUP, vk, 0xC0000001)
 
 
+def dip(h, v):
+    """A length of a 96 DPI screen in the watch window's pixels, as the window rounds it."""
+    return int(v * u.GetDpiForWindow(h) / 96 + 0.5)
+
+
+def body(h):
+    """The watch window's body (left, top, right, bottom): its client area under the header, over the status line."""
+    r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
+    return 0, dip(h, 44), r.right, r.bottom - dip(h, 34)
+
+
+def done_point(h):
+    """The middle of the "done" button in the bar that shows while the agent asks (`watch_look::ask_rects`)."""
+    left, top, right, _ = body(h)
+    bar = min(dip(h, 560), max(right - left - 2 * dip(h, 12), 0))
+    inset = (dip(h, 38) - dip(h, 26)) // 2
+    return (left + right - bar) // 2 + bar - inset - min(dip(h, 76), bar) // 2, top + dip(h, 24) + inset + dip(h, 26) // 2
+
+
 def window_point(h, mb, ax, ay):
-    """Agent desktop pixel -> watch window client pixel, as the window lays out the picture."""
+    """Agent desktop pixel -> watch window client pixel, as the window lays out the picture: in the middle of
+    its room, the body less the margin round the picture."""
     for _ in range(50):  # the guest replaces the file with each picture: it may be gone or half there for a moment
         try:
             live = json.load(open(os.path.join(mb, "live-jpeg.json")))
             break
         except (OSError, ValueError):
             time.sleep(0.01)
-    r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
-    aw, ah = r.right, r.bottom - BAR
+    left, top, right, bottom = body(h)
+    pad = dip(h, 15)
+    aw, ah = right - left - 2 * pad, bottom - top - 2 * pad
     k = min(aw / live["width"], ah / live["height"])
     pw, ph = int(live["width"] * k), int(live["height"] * k)
-    x0, y0 = (aw - pw) // 2, (ah - ph) // 2
+    x0, y0 = left + pad + (aw - pw) // 2, top + pad + (ah - ph) // 2
     return x0 + int(ax * pw / live["screen_width"]), y0 + int(ay * ph / live["screen_height"])
 
 
@@ -144,6 +164,18 @@ try:
     r = c.call("hand_off")[0]
     note = " ".join(x["text"] for x in r["content"])
     check("ctrl+] again hands back, and the agent is told what changed", "the person had control" in note and "done clicked" in note, note[:160])
+
+    # The header's button does what ctrl+] does. Its right end is 12 from the window's, in the middle of the header.
+    cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
+    hx, hy = cr.right - dip(h, 12) - dip(h, 20), dip(h, 22)
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
+    time.sleep(1.0)
+    r = c.call("list_windows")[0]
+    held = r.get("isError") and "the person has control" in r["content"][0]["text"]
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
+    back = wait(lambda: not c.call("list_windows")[0].get("isError") or None, 5)
+    c.call("hand_off")
+    check("the header's button takes control and hands it back, as ctrl+] does", held and back, "held %s, back %s" % (bool(held), bool(back)))
 
     with_ctrl(h, lambda: key(h, 0xDD))
     ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)
@@ -320,12 +352,11 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     check("... and the agent finds the window where the person left it", now and near((now["x"], now["y"], now["w"], now["h"]), [round(v * k) for v in at3]), str(now))
     c.call("window", action="close", window="dd pull")
 
-    # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
+    # The agent asks: the "done" button in the bar over the picture hands back without taking control.
     c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up
     c.call("hand_off", reason="nothing to do, press done")
     time.sleep(1.2)  # the window reads the turn every 0.4 s
-    cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
-    dx, dy = cr.right - 14 - 46, cr.bottom - BAR // 2
+    dx, dy = done_point(h)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(dx, dy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(dx, dy))
     r = c.call("hand_off", wait_s=8)[0]
     note = " ".join(x["text"] for x in r["content"])

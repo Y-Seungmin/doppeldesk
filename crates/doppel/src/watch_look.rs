@@ -1,0 +1,351 @@
+//! How `doppel watch` looks: its colours and sizes, where its parts are (`layout`), and the parts themselves
+//! drawn on a `Canvas`. Sizes are written as on a 96 DPI screen and turned into pixels with the window's scale
+//! (`px`); every place that is returned or taken is in window pixels.
+
+use windows::Win32::Foundation::RECT;
+
+use crate::watch_draw::{Canvas, Font, Rgb};
+
+pub const WIN: Rgb = (0x1c, 0x1c, 0x1e);
+pub const WIN2: Rgb = (0x23, 0x23, 0x25);
+pub const WIN3: Rgb = (0x2b, 0x2b, 0x2e);
+pub const BAR_BG: Rgb = (0x18, 0x18, 0x1a);
+pub const LINE: Rgb = (0x2c, 0x2c, 0x2e);
+pub const EDGE: Rgb = (0x3a, 0x3a, 0x3e);
+pub const FG: Rgb = (0xec, 0xec, 0xea);
+pub const MUT: Rgb = (0x9b, 0x9b, 0x96);
+pub const DIM: Rgb = (0x6c, 0x6c, 0x68);
+pub const AMBER: Rgb = (0xe0, 0xa4, 0x3a);
+pub const OK: Rgb = (0x5f, 0xb8, 0x7a);
+pub const WHITE: Rgb = (0xff, 0xff, 0xff);
+const FLOAT: Rgb = (0x2a, 0x2a, 0x2d);
+const LINK: Rgb = (0x9e, 0xc5, 0xff);
+
+pub const BODY: Font = Font::text(13.0, 400);
+pub const SMALL: Font = Font::text(12.5, 400);
+const BOLD: Font = Font::text(13.0, 700);
+
+/// A length of a 96 DPI screen in this window's pixels.
+pub fn px(k: f32, v: f32) -> i32 {
+    (v * k).round() as i32
+}
+
+/// How wide a line of `v` is drawn: whole pixels, never none.
+pub fn line(k: f32, v: f32) -> f32 {
+    (v * k).floor().max(1.0)
+}
+
+/// `a` with `t` (0 to 1) of `b` mixed in.
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let of = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8;
+    (of(a.0, b.0), of(a.1, b.1), of(a.2, b.2))
+}
+
+/// Where the parts of the window are: the header, the body under it, the status line at the bottom, and in the
+/// body the room the picture may take (the body less the margin round the picture and the line that frames it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub k: f32,
+    pub head: RECT,
+    pub body: RECT,
+    pub foot: RECT,
+    pub room: RECT,
+}
+
+/// The parts of a window whose client area is `area`, at `k` pixels to one of a 96 DPI screen. A window too
+/// low for all of them gives the header what there is, then the status line; no part ever has a negative size.
+pub fn layout(area: RECT, k: f32) -> Layout {
+    let head = RECT { bottom: (area.top + px(k, 44.0)).min(area.bottom), ..area };
+    let foot = RECT { top: (area.bottom - px(k, 34.0)).max(head.bottom), ..area };
+    let body = RECT { top: head.bottom, bottom: foot.top, ..area };
+    let pad = px(k, 15.0);
+    let (left, top) = (body.left + pad, body.top + pad);
+    let room = RECT { left, top, right: (body.right - pad).max(left), bottom: (body.bottom - pad).max(top) };
+    Layout { k, head, body, foot, room }
+}
+
+fn mid(r: RECT) -> i32 {
+    (r.top + r.bottom) / 2
+}
+
+/// `r` as one line of text beginning at `left` and ending at `right` at the latest.
+fn row(r: RECT, left: i32, right: i32) -> RECT {
+    RECT { left, right: right.max(left), ..r }
+}
+
+/// A box `w` x `h` whose left edge is at `left`, centred up and down on `y`.
+fn boxed(left: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left, top: y - h / 2, right: left + w, bottom: y - h / 2 + h }
+}
+
+/// The header of a session: the agent's name in its colour, where its desktop is, and at the right the button
+/// that takes or hands back control (lit while this window has it). Returns the button's place.
+pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, control: bool) -> RECT {
+    let (k, y) = (l.k, mid(RECT { bottom: l.head.bottom - line(l.k, 1.0) as i32, ..l.head }));
+    // The button, from the right: [keyboard] label [Ctrl+]]
+    let label = if control { "조작 중" } else { "조작" };
+    let (key, key_font) = ("Ctrl+]", Font::text(11.0, 400));
+    let key_w = c.width(key, key_font) + px(k, 10.0) + 2;
+    let w = px(k, 12.0) + px(k, 16.0) + px(k, 7.0) + c.width(label, BODY) + px(k, 7.0) + key_w + px(k, 12.0) + 2;
+    let button = boxed(l.head.right - px(k, 12.0) - w, y, w, px(k, 30.0));
+    let (ground, edge, ink, key_ink, key_edge) = if control { (colour, colour, WHITE, WHITE, (WHITE, 0.67)) } else { (WIN3, EDGE, FG, MUT, ((0x44, 0x44, 0x44), 1.0)) };
+    c.fill_round(button, px(k, 6.0) as f32, ground, 1.0);
+    c.frame_round(button, px(k, 6.0) as f32, line(k, 1.0), edge, 1.0);
+    let mut x = button.left + 1 + px(k, 12.0);
+    c.text(boxed(x, y, px(k, 16.0), px(k, 20.0)), "\u{E765}", Font::icon(16.0), ink, true);
+    x += px(k, 16.0) + px(k, 7.0);
+    c.text(row(button, x, button.right), label, BODY, ink, false);
+    x += c.width(label, BODY) + px(k, 7.0);
+    let key_box = boxed(x, y, key_w, px(k, 17.0));
+    c.frame_round(key_box, px(k, 4.0) as f32, line(k, 1.0), key_edge.0, key_edge.1);
+    c.text(key_box, key, key_font, key_ink, true);
+
+    // The agent: a dot and its name on a tint of its colour.
+    let name_w = c.width(name, BODY);
+    let chip = boxed(l.head.left + px(k, 14.0), y, px(k, 10.0) + px(k, 8.0) + px(k, 7.0) + name_w + px(k, 10.0), px(k, 28.0));
+    let room = button.left - px(k, 10.0);
+    if chip.right <= room {
+        c.fill_round(chip, px(k, 6.0) as f32, colour, 0.12);
+        c.disc(((chip.left + px(k, 14.0)) as f32, y as f32), 4.0 * k, colour, 1.0);
+        c.text(row(chip, chip.left + px(k, 25.0), chip.right), name, BODY, mix(colour, WHITE, 0.45), false);
+        c.text(row(l.head, chip.right + px(k, 10.0), room), place, BODY, MUT, false);
+    }
+    button
+}
+
+/// The line under the header, and the status line: a dot in `colour` and a word for the state in `ink`, what
+/// happened last, and at the right end how control is taken.
+pub fn chrome(c: &Canvas, l: &Layout, colour: Rgb, ink: Rgb, word: &str, act: &str, hint: &str) {
+    let k = l.k;
+    let w = line(k, 1.0) as i32;
+    c.fill(RECT { top: l.head.bottom - w, ..l.head }, LINE, 1.0);
+    c.fill(l.foot, BAR_BG, 1.0);
+    c.fill(RECT { bottom: (l.foot.top + w).min(l.foot.bottom), ..l.foot }, LINE, 1.0);
+    let text = RECT { top: (l.foot.top + w).min(l.foot.bottom), ..l.foot };
+    let (y, mut x) = (mid(text), l.foot.left + px(k, 14.0));
+    let right = l.foot.right - px(k, 14.0) - c.width(hint, SMALL);
+    c.text(row(text, right, l.foot.right), hint, SMALL, DIM, false);
+    c.disc((x as f32 + 4.0 * k, y as f32), 4.0 * k, colour, 1.0);
+    x += px(k, 8.0) + px(k, 12.0);
+    let room = right - px(k, 12.0);
+    c.text(row(text, x, room), word, SMALL, ink, false);
+    x += c.width(word, SMALL) + px(k, 12.0);
+    c.text(row(text, x, room), act, SMALL, MUT, false);
+}
+
+/// The line that frames the picture drawn in `pr`: just outside it, `width` wide, its corners round.
+pub fn card_edge(c: &Canvas, k: f32, pr: RECT, width: f32, colour: Rgb, a: f32) {
+    let w = line(k, width) as i32;
+    let r = RECT { left: pr.left - w, top: pr.top - w, right: pr.right + w, bottom: pr.bottom + w };
+    c.frame_round(r, CARD_RADIUS * k + w as f32, w as f32, colour, a);
+}
+
+/// How round the picture's corners are.
+pub const CARD_RADIUS: f32 = 7.0;
+
+/// What a bar that floats over the top of the picture begins with.
+pub enum Lead {
+    Icon(char),
+    /// A turning quarter ring: how far it has turned (0 to 1).
+    Spinner(f32),
+}
+
+/// A bar that floats over the top of the picture: it begins with `lead`, says `bold` and then `text`, and may
+/// end with a `link` (words that are pressed).
+pub struct Bar<'a> {
+    pub lead: Lead,
+    pub bold: &'a str,
+    pub text: &'a str,
+    pub link: &'a str,
+    /// Its ground and its edge.
+    pub ground: Rgb,
+    pub edge: Rgb,
+}
+
+impl Bar<'_> {
+    pub const PLAIN: (Rgb, Rgb) = (FLOAT, EDGE);
+    pub const WARN: (Rgb, Rgb) = ((0x3a, 0x2f, 0x1a), (0x6b, 0x54, 0x26));
+}
+
+fn bar_top(l: &Layout) -> i32 {
+    l.body.top + px(l.k, 24.0)
+}
+
+/// Draw `bar` as wide as what it says, in the middle of the body's width; when the body is narrower, the text
+/// is cut. Returns the bar's place and its link's (None when there is no link, or no room for it).
+pub fn info_bar(c: &Canvas, l: &Layout, bar: &Bar) -> (RECT, Option<RECT>) {
+    let k = l.k;
+    let (pad, gap, lead_w) = (px(k, 12.0) + 1, px(k, 10.0), px(k, 16.0));
+    let wide = |s: &str, font| if s.is_empty() { 0 } else { c.width(s, font) };
+    let widths = [wide(bar.bold, BOLD), wide(bar.text, BODY), wide(bar.link, BODY)];
+    let parts: i32 = widths.iter().filter(|w| **w > 0).map(|w| w + gap).sum();
+    let most = (l.body.right - l.body.left - 2 * px(k, 12.0)).max(0);
+    let w = (2 * pad + lead_w + parts).min(most);
+    let at = RECT { left: (l.body.left + l.body.right - w) / 2, top: bar_top(l), right: (l.body.left + l.body.right - w) / 2 + w, bottom: bar_top(l) + px(k, 37.0) };
+    c.shadow(at, px(k, 7.0) as f32, 14.0 * k, px(k, 5.0), 0.30);
+    c.fill_round(at, px(k, 7.0) as f32, bar.ground, 1.0);
+    c.frame_round(at, px(k, 7.0) as f32, line(k, 1.0), bar.edge, 1.0);
+    let (y, mut x, end) = (mid(at), at.left + pad, at.right - pad);
+    match bar.lead {
+        Lead::Icon(glyph) => c.text(boxed(x, y, lead_w, px(k, 20.0)), &glyph.to_string(), Font::icon(16.0), FG, true),
+        Lead::Spinner(turn) => {
+            let (centre, radius) = ((x as f32 + 8.0 * k, y as f32), 6.0 * k);
+            c.ring((centre.0 as i32, centre.1 as i32), radius, line(k, 2.0), AMBER, 0.33);
+            c.quarter((centre.0.floor(), centre.1.floor()), radius, turn, line(k, 2.0), AMBER, 1.0);
+        }
+    }
+    x += lead_w + gap;
+    // The link keeps its place at the end; what is said before it is cut when there is not room for all.
+    let link = (widths[2] > 0 && end - widths[2] >= x).then(|| RECT { left: end - widths[2], top: at.top, right: end, bottom: at.bottom });
+    let text_end = link.map_or(end, |r| r.left - gap);
+    if widths[0] > 0 {
+        c.text(row(at, x, text_end), bar.bold, BOLD, FG, false);
+        x += widths[0] + gap;
+    }
+    if widths[1] > 0 && x < text_end {
+        c.text(row(at, x, text_end), bar.text, BODY, FG, false);
+    }
+    if let Some(r) = link {
+        c.text(r, bar.link, BODY, LINK, false);
+    }
+    (at, link)
+}
+
+/// The bar that shows while the agent asks for the person, and in it the button that answers "done" without
+/// taking control. Both have a place that does not depend on what is asked: the bar a set width (less in a
+/// narrow window) in the middle of the body, the button at its right end.
+pub fn ask_rects(body: RECT, k: f32) -> (RECT, RECT) {
+    let w = px(k, 560.0).min((body.right - body.left - 2 * px(k, 12.0)).max(0));
+    let (left, top, h) = ((body.left + body.right - w) / 2, body.top + px(k, 24.0), px(k, 38.0));
+    let bar = RECT { left, top, right: left + w, bottom: top + h };
+    let (bw, bh) = (px(k, 76.0).min(w), px(k, 26.0));
+    let inset = (h - bh) / 2;
+    (bar, RECT { left: bar.right - inset - bw, top: top + inset, right: bar.right - inset, bottom: top + inset + bh })
+}
+
+/// Draw the bar of `ask_rects`: the agent's colour, that it asks, and for what.
+pub fn ask_bar(c: &Canvas, l: &Layout, colour: Rgb, reason: &str) {
+    let k = l.k;
+    let (at, done) = ask_rects(l.body, k);
+    c.shadow(at, px(k, 7.0) as f32, 14.0 * k, px(k, 5.0), 0.30);
+    c.fill_round(at, px(k, 7.0) as f32, mix(FLOAT, colour, 0.16), 1.0);
+    c.frame_round(at, px(k, 7.0) as f32, line(k, 1.0), mix(EDGE, colour, 0.55), 1.0);
+    c.fill_round(done, px(k, 5.0) as f32, colour, 1.0);
+    c.text(done, "다 했음", BODY, WHITE, true);
+    let (y, mut x, end) = (mid(at), at.left + px(k, 13.0), done.left - px(k, 10.0));
+    c.disc((x as f32 + 4.0 * k, y as f32), 4.0 * k, colour, 1.0);
+    x += px(k, 8.0) + px(k, 10.0);
+    let said = "에이전트가 부름";
+    c.text(row(at, x, end), said, BOLD, FG, false);
+    x += c.width(said, BOLD) + px(k, 10.0);
+    if x < end {
+        c.text(row(at, x, end), reason, BODY, FG, false);
+    }
+}
+
+/// An agent that may open a session, for the screen that shows while there is none: its name, its colour, and
+/// whether doppeldesk is registered with it.
+pub struct Known {
+    pub name: &'static str,
+    pub colour: Rgb,
+    pub registered: bool,
+}
+
+/// The screen while no session shows: what will appear here, which agents are set up to open one, what to say
+/// to them, and `last` (the session that was here before, if any).
+pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str) {
+    let k = l.k;
+    let w = px(k, 520.0).min((l.body.right - l.body.left - 2 * px(k, 24.0)).max(0));
+    let rows = agents.len() as f32;
+    let card_h = rows * 37.5 + (rows - 1.0).max(0.0) + 2.0;
+    let all = 52.0 + 52.0 + 39.0 + 24.0 + card_h + 40.0 + 41.0 + if last.is_empty() { 0.0 } else { 30.0 };
+    let (x, top) = ((l.body.left + l.body.right - w) / 2, (l.body.top + l.body.bottom - px(k, all)) / 2);
+    let at = |y: f32, h: f32| RECT { left: x, top: top + px(k, y), right: x + w, bottom: top + px(k, y + h) };
+    c.clip(l.body);
+    // A badge: a screen.
+    let badge = RECT { right: x + px(k, 52.0), ..at(0.0, 52.0) };
+    c.fill_round(badge, 13.0 * k, WIN3, 1.0);
+    c.text(badge, "\u{E7F4}", Font::icon(22.0), FG, true);
+    c.text(at(68.0, 32.0), "에이전트 화면이 여기에 뜸", Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false);
+    c.text(at(104.0, 21.0), "아래 에이전트가 doppeldesk 세션을 열면 바로 보이고, 동작마다 포인터가 따라 움직임.", Font::text(14.0, 400), MUT, false);
+    let label = Font::text(12.0, 400);
+    c.text(at(143.0, 18.0), "연결된 에이전트", label, MUT, false);
+    let card = at(167.0, card_h);
+    c.fill_round(card, 8.0 * k, WIN2, 1.0);
+    c.frame_round(card, 8.0 * k, line(k, 1.0), LINE, 1.0);
+    for (i, agent) in agents.iter().enumerate() {
+        let r = at(168.0 + i as f32 * 38.5, 37.5);
+        if i > 0 {
+            c.fill(RECT { top: r.top - line(k, 1.0) as i32, bottom: r.top, ..r }, LINE, 1.0);
+        }
+        let y = mid(r);
+        c.disc(((x + px(k, 16.0)) as f32, y as f32), 4.0 * k, agent.colour, 1.0);
+        let (said, ink) = if agent.registered { ("doppeldesk 등록됨", MUT) } else { ("doppeldesk 등록 안 됨", DIM) };
+        let said_left = r.right - px(k, 12.0) - c.width(said, BODY);
+        c.text(row(r, said_left, r.right), said, BODY, ink, false);
+        if agent.registered {
+            c.text(boxed(said_left - px(k, 19.0), y, px(k, 16.0), px(k, 20.0)), "\u{E73E}", Font::icon(13.0), OK, true);
+        }
+        c.text(row(r, x + px(k, 30.0), said_left - px(k, 24.0)), agent.name, BODY, FG, false);
+    }
+    let below = 167.0 + card_h;
+    c.text(at(below + 16.0, 18.0), "에이전트한테 이렇게 말하면 시작됨", label, MUT, false);
+    let prompt = at(below + 40.0, 41.0);
+    c.fill_round(prompt, 7.0 * k, (0x15, 0x15, 0x17), 1.0);
+    c.frame_round(prompt, 7.0 * k, line(k, 1.0), LINE, 1.0);
+    c.text(row(prompt, x + px(k, 13.0), prompt.right - px(k, 13.0)), "doppeldesk로 메모장 열어서 회의록 초안 써 줘", Font::text(14.0, 400), FG, false);
+    if !last.is_empty() {
+        c.text(at(below + 93.0, 18.0), last, label, DIM, false);
+    }
+    c.unclip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_is_a_header_a_body_and_a_status_line() {
+        let l = layout(RECT { left: 0, top: 0, right: 1160, bottom: 688 }, 1.0);
+        assert_eq!((l.head.top, l.head.bottom), (0, 44));
+        assert_eq!((l.body.top, l.body.bottom), (44, 654));
+        assert_eq!((l.foot.top, l.foot.bottom), (654, 688));
+        // The picture's room: the body less 14 of margin and the line round the picture.
+        assert_eq!((l.room.left, l.room.top, l.room.right, l.room.bottom), (15, 59, 1145, 639));
+        // On a screen at 125 %: every size a quarter bigger, in whole pixels.
+        let l = layout(RECT { left: 0, top: 0, right: 1450, bottom: 860 }, 1.25);
+        assert_eq!((l.head.bottom, l.foot.top, l.room.left, l.room.top), (55, 817, 19, 74));
+        // A window with no room: no part is turned inside out, and the room is empty.
+        for area in [RECT::default(), RECT { left: 0, top: 0, right: 20, bottom: 30 }, RECT { left: 0, top: 0, right: 400, bottom: 60 }] {
+            let l = layout(area, 1.0);
+            for r in [l.head, l.body, l.foot, l.room] {
+                assert!(r.right >= r.left && r.bottom >= r.top, "{area:?}: {r:?}");
+            }
+            assert!(l.room.right == l.room.left || l.room.bottom == l.room.top, "{area:?}: {:?}", l.room);
+            assert!(l.head.bottom <= area.bottom && l.foot.top >= l.head.bottom);
+        }
+    }
+
+    #[test]
+    fn the_done_button_has_its_place_whatever_is_asked() {
+        let body = RECT { left: 0, top: 44, right: 1160, bottom: 654 };
+        let (bar, done) = ask_rects(body, 1.0);
+        assert_eq!((bar.left, bar.top, bar.right, bar.bottom), (300, 68, 860, 106));
+        assert_eq!((done.left, done.top, done.right, done.bottom), (778, 74, 854, 100));
+        // A narrow window: the bar is as wide as there is room, the button still inside it.
+        let (bar, done) = ask_rects(RECT { left: 0, top: 44, right: 300, bottom: 400 }, 1.0);
+        assert_eq!((bar.left, bar.right), (12, 288));
+        assert!(done.left >= bar.left && done.right <= bar.right);
+        // No room at all: nothing with a width to press outside the body.
+        let (bar, done) = ask_rects(RECT { left: 0, top: 44, right: 10, bottom: 50 }, 1.0);
+        assert!(bar.right == bar.left && done.right == done.left, "{bar:?} {done:?}");
+    }
+
+    #[test]
+    fn lines_are_whole_pixels_and_colours_mix() {
+        assert_eq!((line(1.0, 1.0), line(1.25, 1.0), line(1.25, 2.0), line(2.0, 1.0), line(0.5, 1.0)), (1.0, 1.0, 2.0, 2.0, 1.0));
+        assert_eq!((px(1.25, 44.0), px(1.25, 34.0), px(1.5, 15.0)), (55, 43, 23));
+        assert_eq!(mix((0, 0, 0), (200, 100, 50), 0.5), (100, 50, 25));
+        assert_eq!(mix((10, 20, 30), (200, 100, 50), 0.0), (10, 20, 30));
+    }
+}

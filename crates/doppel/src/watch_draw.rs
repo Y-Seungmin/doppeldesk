@@ -1,44 +1,110 @@
 //! What `doppel watch` draws with: Direct2D shapes and pictures, DirectWrite text, on the window's own render
-//! target. Coordinates are window pixels (the target's DPI is set to 96, so one unit is one pixel); colours are
-//! (r, g, b) with an opacity from 0 to 1.
+//! target. Coordinates are window pixels (the target's DPI is set to 96, so one unit is one pixel); a font's size
+//! is given as on a 96 DPI screen and drawn `Canvas::scale` times as big; colours are (r, g, b) with an opacity
+//! from 0 to 1.
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1PathGeometry,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows_numerics::Vector2;
 use windows::core::HSTRING;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub type Rgb = (u8, u8, u8);
 
-/// A font: its size (the em, in pixels) and weight (400 normal, 600 semibold).
-#[derive(Clone, Copy, PartialEq)]
+/// Which of the window's typefaces: the one for text, the one for headings, the one whose glyphs are icons.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Face {
+    Text,
+    Display,
+    Icons,
+}
+
+/// A font: its face, its size (the em, in pixels of a 96 DPI screen) and weight (400 normal, 600 semibold).
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Font {
+    pub face: Face,
     pub size: f32,
     pub weight: i32,
 }
 
-const FAMILY: &str = "Malgun Gothic";
+impl Font {
+    pub const fn text(size: f32, weight: i32) -> Font {
+        Font { face: Face::Text, size, weight }
+    }
+
+    pub const fn icon(size: f32) -> Font {
+        Font { face: Face::Icons, size, weight: 400 }
+    }
+}
+
+/// The families asked for, per face, first the one of Windows 11 and then the one every Windows 10 has.
+const FAMILIES: [[&str; 2]; 3] = [["Segoe UI Variable Text", "Segoe UI"], ["Segoe UI Variable Display", "Segoe UI"], ["Segoe Fluent Icons", "Segoe MDL2 Assets"]];
+/// Hangul is in none of them: it is set in the Korean font a browser takes for it on this PC, the one that came
+/// with Windows 11 24H2 where it is there, else the one every Windows has.
+const HANGUL: [&str; 2] = ["Noto Sans KR", "Malgun Gothic"];
+
+/// What `filter: grayscale(.7) brightness(.5)` makes of a colour: the picture of a session that is not heard
+/// from any more, and what is drawn on it.
+pub fn dimmed((r, g, b): Rgb) -> Rgb {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let keep = 0.3; // how much of the colour is left
+    let grey = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let of = |v: f32| ((grey + (v - grey) * keep) * 0.5).round().clamp(0.0, 255.0) as u8;
+    (of(r), of(g), of(b))
+}
+
+/// A picture to draw: `bgra` is `w` x `h` pixels, top-down. `n` names the picture (another picture, another
+/// number).
+pub struct Pixels<'a> {
+    pub n: u64,
+    pub w: i32,
+    pub h: i32,
+    pub bgra: &'a [u8],
+}
+
+/// The runs of Hangul in UTF-16 text: where each begins and how long it is.
+fn hangul_runs(wide: &[u16]) -> Vec<(u32, u32)> {
+    let hangul = |u: &u16| matches!(*u, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for (i, _) in wide.iter().enumerate().filter(|(_, u)| hangul(u)) {
+        match runs.last_mut() {
+            Some((start, length)) if *start + *length == i as u32 => *length += 1,
+            _ => runs.push((i as u32, 1)),
+        }
+    }
+    runs
+}
 
 pub struct Canvas {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
-    /// The picture last shown, as a bitmap of the target, and which one it is (`Frame::n`).
+    /// The picture last shown, as a bitmap of the target, and which one it is (`Frame::n`); and the same
+    /// picture dimmed, when that was shown.
     picture: Option<(u64, ID2D1Bitmap)>,
+    dim: Option<(u64, ID2D1Bitmap)>,
+    /// The family of each face that this PC has (`FAMILIES`), and the one for Hangul (`HANGUL`).
+    families: [HSTRING; 3],
+    hangul: HSTRING,
+    /// Lines that are joined and ended round.
+    round: Option<ID2D1StrokeStyle>,
+    /// Pixels to one pixel of a 96 DPI screen (the window's DPI / 96): text is drawn that much bigger.
+    pub scale: f32,
 }
 
 fn rect(r: RECT) -> D2D_RECT_F {
@@ -52,21 +118,36 @@ fn inner(r: RECT, width: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32 + h, top: r.top as f32 + h, right: r.right as f32 - h, bottom: r.bottom as f32 - h }
 }
 
+fn colour(c: Rgb, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: a.clamp(0.0, 1.0) }
+}
+
 impl Canvas {
     pub fn new() -> windows::core::Result<Canvas> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Canvas { d2d, dw, target: None, picture: None })
+            let mut fonts = None;
+            let _ = dw.GetSystemFontCollection(&mut fonts, false);
+            let has = |name: &str| {
+                let (mut at, mut there) = (0u32, windows::core::BOOL::from(false));
+                fonts.as_ref().is_some_and(|f| f.FindFamilyName(&HSTRING::from(name), &mut at, &mut there).is_ok() && there.as_bool())
+            };
+            let families = FAMILIES.map(|[first, second]| HSTRING::from(if has(first) { first } else { second }));
+            let hangul = HSTRING::from(if has(HANGUL[0]) { HANGUL[0] } else { HANGUL[1] });
+            let joins = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() };
+            let round = d2d.CreateStrokeStyle(&joins, None).ok();
+            Ok(Canvas { d2d, dw, target: None, picture: None, dim: None, families, hangul, round, scale: 1.0 })
         }
     }
 
-    /// Start a paint of the window's `w` x `h` client area. False when there is nothing to draw on; then
-    /// nothing else may be called until the next `begin`.
-    pub fn begin(&mut self, hwnd: HWND, w: i32, h: i32) -> bool {
+    /// Start a paint of the window's `w` x `h` client area, on a screen of `scale` pixels to one of a 96 DPI
+    /// screen. False when there is nothing to draw on; then nothing else may be called until the next `begin`.
+    pub fn begin(&mut self, hwnd: HWND, w: i32, h: i32, scale: f32) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
+        self.scale = scale;
         let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
         unsafe {
             if self.target.is_none() {
@@ -74,13 +155,13 @@ impl Canvas {
                 let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
                 let of = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
                 self.target = self.d2d.CreateHwndRenderTarget(&props, &of).ok();
-                self.picture = None; // a bitmap belongs to the target it was made for
+                (self.picture, self.dim) = (None, None); // a bitmap belongs to the target it was made for
             }
             let Some(t) = &self.target else { return false };
             let now = t.GetPixelSize();
             if (now.width, now.height) != (size.width, size.height) && t.Resize(&size).is_err() {
                 self.target = None;
-                self.picture = None;
+                (self.picture, self.dim) = (None, None);
                 return false;
             }
             t.BeginDraw();
@@ -95,20 +176,19 @@ impl Canvas {
         let Some(t) = &self.target else { return Err(false) };
         unsafe { t.EndDraw(None, None) }.map_err(|e| {
             self.target = None;
-            self.picture = None;
+            (self.picture, self.dim) = (None, None);
             e.code() == D2DERR_RECREATE_TARGET
         })
     }
 
     fn brush(&self, c: Rgb, a: f32) -> Option<(&ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
         let t = self.target.as_ref()?;
-        let colour = D2D1_COLOR_F { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: a.clamp(0.0, 1.0) };
-        Some((t, unsafe { t.CreateSolidColorBrush(&colour, None) }.ok()?))
+        Some((t, unsafe { t.CreateSolidColorBrush(&colour(c, a), None) }.ok()?))
     }
 
     pub fn clear(&self, c: Rgb) {
         if let Some(t) = &self.target {
-            unsafe { t.Clear(Some(&D2D1_COLOR_F { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: 1.0 })) };
+            unsafe { t.Clear(Some(&colour(c, 1.0))) };
         }
     }
 
@@ -131,10 +211,61 @@ impl Canvas {
         }
     }
 
+    /// A line `width` wide along the inside of the edges of `r` with its corners rounded by `radius`.
+    pub fn frame_round(&self, r: RECT, radius: f32, width: f32, c: Rgb, a: f32) {
+        if let Some((t, b)) = self.brush(c, a) {
+            let along = (radius - width / 2.0).max(0.0);
+            unsafe { t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inner(r, width), radiusX: along, radiusY: along }, &b, width, None) };
+        }
+    }
+
+    /// A soft shadow under the box `r` (corners `radius`), `spread` pixels wide and `down` pixels lower, at
+    /// most `a` dark: a few boxes one over the other, each a little bigger and fainter.
+    pub fn shadow(&self, r: RECT, radius: f32, spread: f32, down: i32, a: f32) {
+        const STEPS: i32 = 6;
+        for i in 1..=STEPS {
+            let grow = (spread * i as f32 / STEPS as f32) as i32;
+            let box_ = RECT { left: r.left - grow, top: r.top - grow + down, right: r.right + grow, bottom: r.bottom + grow + down };
+            self.fill_round(box_, radius + grow as f32, (0, 0, 0), a / STEPS as f32);
+        }
+    }
+
     pub fn ring(&self, centre: (i32, i32), radius: f32, width: f32, c: Rgb, a: f32) {
         if let Some((t, b)) = self.brush(c, a) {
             let e = D2D1_ELLIPSE { point: Vector2 { X: centre.0 as f32, Y: centre.1 as f32 }, radiusX: radius, radiusY: radius };
             unsafe { t.DrawEllipse(&e, &b, width, None) };
+        }
+    }
+
+    /// A filled circle.
+    pub fn disc(&self, centre: (f32, f32), radius: f32, c: Rgb, a: f32) {
+        if let Some((t, b)) = self.brush(c, a) {
+            unsafe { t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: centre.0, Y: centre.1 }, radiusX: radius, radiusY: radius }, &b) };
+        }
+    }
+
+    /// A quarter of a circle's line, beginning `turn` of a whole turn (0 to 1) clockwise from its top.
+    pub fn quarter(&self, centre: (f32, f32), radius: f32, turn: f32, width: f32, c: Rgb, a: f32) {
+        let at = |turn: f32| {
+            let angle = turn * std::f32::consts::TAU;
+            Vector2 { X: centre.0 + radius * angle.sin(), Y: centre.1 - radius * angle.cos() }
+        };
+        let Some((t, b)) = self.brush(c, a) else { return };
+        unsafe {
+            let Ok(shape) = self.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = shape.Open() else { return };
+            sink.BeginFigure(at(turn), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(turn + 0.25),
+                size: D2D_SIZE_F { width: radius, height: radius },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                t.DrawGeometry(&shape, &b, width, self.round.as_ref());
+            }
         }
     }
 
@@ -159,12 +290,12 @@ impl Canvas {
         }
     }
 
-    /// A closed shape, filled, with an outline `width` wide.
+    /// A closed shape, filled, with an outline `width` wide whose corners are round.
     pub fn polygon(&self, points: &[(f32, f32)], fill: Rgb, outline: Rgb, width: f32, a: f32) {
         if let (Some((t, inside)), Some((_, edge)), Some(shape)) = (self.brush(fill, a), self.brush(outline, a), self.path(points, true)) {
             unsafe {
                 t.FillGeometry(&shape, &inside, None);
-                t.DrawGeometry(&shape, &edge, width, None);
+                t.DrawGeometry(&shape, &edge, width, self.round.as_ref());
             }
         }
     }
@@ -186,9 +317,10 @@ impl Canvas {
     /// down, and across too when `centre`.
     fn layout(&self, s: &str, font: Font, w: f32, h: f32, centre: bool) -> Option<IDWriteTextLayout> {
         unsafe {
+            let family = &self.families[font.face as usize];
             let format = self
                 .dw
-                .CreateTextFormat(&HSTRING::from(FAMILY), None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font.size, &HSTRING::from("ko-kr"))
+                .CreateTextFormat(family, None, DWRITE_FONT_WEIGHT(font.weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font.size * self.scale, &HSTRING::from("ko-kr"))
                 .ok()?;
             let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -198,7 +330,11 @@ impl Canvas {
             let dots = self.dw.CreateEllipsisTrimmingSign(&format).ok();
             let _ = format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
             let wide: Vec<u16> = s.encode_utf16().collect();
-            self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()
+            let layout = self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()?;
+            for (start, length) in hangul_runs(&wide) {
+                let _ = layout.SetFontFamilyName(&self.hangul, DWRITE_TEXT_RANGE { startPosition: start, length });
+            }
+            Some(layout)
         }
     }
 
@@ -219,14 +355,17 @@ impl Canvas {
         m.widthIncludingTrailingWhitespace.ceil() as i32
     }
 
-    /// The picture `bgra` (`w` x `h`, top-down) in `at`. `n` names the picture: its bitmap is made once and
-    /// kept until another picture is shown. False when it could not be drawn.
-    pub fn picture(&mut self, n: u64, w: i32, h: i32, bgra: &[u8], at: RECT) -> bool {
+    /// The picture `of` in `at`, its corners rounded by `radius`; `dim`: as a session that is not heard from
+    /// shows (`dimmed`). Its bitmap is made once and kept until another picture is shown. False when it could
+    /// not be drawn.
+    pub fn picture(&mut self, of: Pixels, at: RECT, radius: f32, dim: bool) -> bool {
+        let Pixels { n, w, h, bgra } = of;
         let Some(t) = &self.target else { return false };
-        if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 {
+        if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 || at.right <= at.left || at.bottom <= at.top {
             return false;
         }
-        if self.picture.as_ref().is_none_or(|(kept, _)| *kept != n) {
+        let kept = if dim { &mut self.dim } else { &mut self.picture };
+        if kept.as_ref().is_none_or(|(of, _)| *of != n) {
             let props = D2D1_BITMAP_PROPERTIES {
                 // The alpha byte of a decoded JPEG says nothing: the picture is opaque.
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
@@ -234,10 +373,31 @@ impl Canvas {
                 dpiY: 96.0,
             };
             let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
-            self.picture = unsafe { t.CreateBitmap(size, Some(bgra.as_ptr().cast()), w as u32 * 4, &props) }.ok().map(|b| (n, b));
+            let grey: Vec<u8>;
+            let pixels = if dim {
+                grey = bgra[..w as usize * h as usize * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| {
+                        let (r, g, b) = dimmed((p[2], p[1], p[0]));
+                        [b, g, r, 0xff]
+                    })
+                    .collect();
+                &grey[..]
+            } else {
+                bgra
+            };
+            *kept = unsafe { t.CreateBitmap(size, Some(pixels.as_ptr().cast()), w as u32 * 4, &props) }.ok().map(|b| (n, b));
         }
-        let Some((_, bitmap)) = &self.picture else { return false };
-        unsafe { t.DrawBitmap(bitmap, Some(&rect(at)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        let Some((_, bitmap)) = kept.as_ref() else { return false };
+        // Painted with the picture as the paint, so that its corners can be round: stretched from its own size
+        // to the place it has.
+        let (sx, sy) = ((at.right - at.left) as f32 / w as f32, (at.bottom - at.top) as f32 / h as f32);
+        let stretch = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: at.left as f32, M32: at.top as f32 };
+        let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+        let Ok(paint) = (unsafe { t.CreateBitmapBrush(bitmap, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: stretch })) }) else { return false };
+        unsafe { t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at), radiusX: radius, radiusY: radius }, &paint) };
         true
     }
 }
@@ -254,5 +414,28 @@ mod tests {
         assert_eq!((p.left, p.top, p.right, p.bottom), (12.0, 22.0, 108.0, 68.0));
         let p = inner(r, 1.0);
         assert_eq!((p.left, p.top, p.right, p.bottom), (10.5, 20.5, 109.5, 69.5));
+    }
+
+    #[test]
+    fn hangul_is_found_in_runs() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(hangul_runs(&wide("조작 Ctrl+] 중")), [(0, 2), (10, 1)]);
+        assert_eq!(hangul_runs(&wide("doppeldesk로 메모장")), [(10, 1), (12, 3)]);
+        // Jamo by themselves count; Latin, digits, signs and an emoji (two units) do not.
+        let smile = char::from_u32(0x1F600).unwrap();
+        assert_eq!(hangul_runs(&wide(&format!("a{smile}ㅋㅋ1"))), [(3, 2)]);
+        assert!(hangul_runs(&wide("1280×800 · Save…")).is_empty() && hangul_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_dimmed_colour_is_greyer_and_half_as_bright() {
+        // Grey stays grey, at half its brightness.
+        assert_eq!(dimmed((200, 200, 200)), (100, 100, 100));
+        assert_eq!(dimmed((0, 0, 0)), (0, 0, 0));
+        // Red keeps three tenths of what makes it red: (0.2126 + 0.7874 * 0.3) * 255 / 2, and 0.2126 * 0.7 * 255 / 2.
+        assert_eq!(dimmed((255, 0, 0)), (57, 19, 19));
+        // Never brighter than half of white.
+        let white = dimmed((255, 255, 255));
+        assert!(white.0 == white.1 && white.1 == white.2 && (127..=128).contains(&white.0), "{white:?}");
     }
 }
