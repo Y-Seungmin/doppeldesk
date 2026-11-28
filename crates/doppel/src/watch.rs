@@ -518,8 +518,9 @@ struct State {
     toasted: bool,
     /// Whether anything was on its way at the last tick: what has come to its end since is drawn there once.
     moved: bool,
-    /// The whole seconds the times on screen were old at the last tick (`ages`): drawn anew when one is another.
-    aged: [Option<u64>; 4],
+    /// The whole seconds the times on screen were old at the last tick (`ages`; and of the log's rows, all
+    /// together): drawn anew when one is another.
+    aged: ([Option<u64>; 3], u64),
     pictured: std::cell::Cell<Option<Pictured>>,
     /// How round that picture's corners were drawn: beyond the rounding the window's ground shows.
     corner: std::cell::Cell<f32>,
@@ -1079,8 +1080,8 @@ pub fn run() -> Result<(), String> {
                 ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
                 chips: Default::default(),
                 toasted: false,
-                moved: false,
-                aged: [None; 4],
+                moved: true, // what the first paint drew on its way is drawn at its end too
+                aged: ([None; 3], 0),
                 pictured: Default::default(),
                 corner: Default::default(),
                 buttons: Default::default(),
@@ -1657,14 +1658,17 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     // Once a second, what says how long ago something was: the last action, the session that is heard from
     // again, the one that ended.
     // (Told by the whole seconds each is old, not by where in a second a tick falls: a late tick skips none.)
-    let aged = ages(
-        [
-            s.action.as_ref().and_then(|(_, t)| *t),
-            s.log.front().map(|(_, t)| *t),
-            s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)),
-            s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t),
-        ],
-        now,
+    // (Each row of the log says its own: the seconds of all of them together change when those of one do.)
+    let aged = (
+        ages(
+            [
+                s.action.as_ref().and_then(|(_, t)| *t),
+                s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)),
+                s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t),
+            ],
+            now,
+        ),
+        s.log.iter().map(|(_, t)| now.saturating_duration_since(*t).as_secs()).sum(),
     );
     let said = std::mem::replace(&mut s.aged, aged) != aged;
     // What was on its way at the last tick and is no more has come to its end: drawn there once, whenever
@@ -1675,7 +1679,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
 }
 
 /// How many whole seconds ago each of `times` was at `now`.
-fn ages(times: [Option<Instant>; 4], now: Instant) -> [Option<u64>; 4] {
+fn ages(times: [Option<Instant>; 3], now: Instant) -> [Option<u64>; 3] {
     times.map(|t| t.map(|t| now.saturating_duration_since(t).as_secs()))
 }
 
@@ -3182,7 +3186,7 @@ mod tests {
     #[test]
     fn what_says_how_long_ago_is_drawn_anew_with_each_whole_second() {
         let t = Instant::now();
-        let at = |ms| ages([Some(t), None, None, None], t + Duration::from_millis(ms));
+        let at = |ms| ages([Some(t), None, None], t + Duration::from_millis(ms));
         // Two ticks in one second say the same; a tick that comes late, a second on, says another.
         assert_eq!(at(1001), at(1034));
         assert_ne!(at(2998), at(3051));
