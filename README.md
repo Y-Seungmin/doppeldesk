@@ -153,8 +153,8 @@ hidden desktop: `codex exec` started a session, opened Character Map, took a scr
 character and the Select button, read the field back and stopped the session; 9 tool calls, none failed, 36 s.
 
 For Cursor (the editor and its CLI, `agent`, read the same file) and for GitHub Copilot CLI, the server is written
-as JSON: in `.cursor/mcp.json` of a project or `~/.cursor/mcp.json` for Cursor, and for Copilot with
-`copilot mcp add doppeldesk -- "C:\path\to\doppel.exe" mcp` or in `~/.copilot/mcp-config.json`:
+as JSON: in `.cursor/mcp.json` of a project or `~/.cursor/mcp.json` for Cursor, in `~/.copilot/mcp-config.json` for
+Copilot:
 
 ```json
 { "mcpServers": { "doppeldesk": { "command": "C:/path/to/doppel.exe", "args": ["mcp"] } } }
@@ -162,16 +162,18 @@ as JSON: in `.cursor/mcp.json` of a project or `~/.cursor/mcp.json` for Cursor, 
 
 Both ask before a server or a tool is used, and a run with nobody to ask has to be told beforehand:
 
-- Cursor CLI: `agent -p "..." --approve-mcps --force`. Without `--approve-mcps` the server is "not loaded (needs
-  approval)"; without `--force` the first call ends with "Tool rejected: User rejected MCP: doppeldesk-session_start".
-  Both reach further than doppeldesk: `--approve-mcps` approves every MCP server the workspace has, and `--force`
-  also lets the agent run shell commands and write files without asking. Use them where that is acceptable, or
-  narrow what is allowed with Cursor's CLI permissions.
+- Cursor CLI: approve the server once with `agent mcp enable doppeldesk` (until then it is "not loaded (needs
+  approval)"), and allow its tools in `.cursor/cli.json` of the project or `~/.cursor/cli-config.json`:
+  `{ "permissions": { "allow": ["Mcp(doppeldesk:*)"], "deny": [] } }` (without it the first call ends with "Tool
+  rejected: User rejected MCP: doppeldesk-session_start"). Then `agent -p "..." --trust` runs; `--trust` is for a
+  folder Cursor has not been told to trust. `--approve-mcps --force` does it without either file, but reaches
+  further: every MCP server of the workspace is approved, and shell commands and file writes are not asked about.
 - Copilot CLI: `copilot -p "..." --allow-tool doppeldesk` allows every tool of the server.
 
 The same task as for Codex, run on 28 November 2026 on the hidden desktop: Cursor CLI 2026.11.22 (model "Auto"),
-9 tool calls, none failed, 43 s; GitHub Copilot CLI 1.0.117, 11 tool calls, none failed, 51 s. One short task each:
-it says the tools are reached and their pictures read, not how well each agent does longer work.
+9 tool calls, none failed, 43 s with the two flags and 50 s with the server enabled and its tools allowed; GitHub
+Copilot CLI 1.0.117 (the server given with `--additional-mcp-config`), 11 tool calls, none failed, 51 s. One short
+task each: it says the tools are reached and their pictures read, not how well each agent does longer work.
 The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
