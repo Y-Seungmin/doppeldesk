@@ -516,6 +516,10 @@ struct State {
     /// The picture as the last paint drew it (`seen`): a press is placed by it.
     /// Whether the toast of a session that opened stood at the last tick.
     toasted: bool,
+    /// Whether anything was on its way at the last tick: what has come to its end since is drawn there once.
+    moved: bool,
+    /// The whole seconds the times on screen were old at the last tick (`ages`): drawn anew when one is another.
+    aged: [Option<u64>; 4],
     pictured: std::cell::Cell<Option<Pictured>>,
     /// How round that picture's corners were drawn: beyond the rounding the window's ground shows.
     corner: std::cell::Cell<f32>,
@@ -1075,6 +1079,8 @@ pub fn run() -> Result<(), String> {
                 ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
                 chips: Default::default(),
                 toasted: false,
+                moved: false,
+                aged: [None; 4],
                 pictured: Default::default(),
                 corner: Default::default(),
                 buttons: Default::default(),
@@ -1650,12 +1656,27 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let turning = s.lost.is_some() || (!mv::still() && s.shown.is_some() && s.mv.status.get().word == WORKING);
     // Once a second, what says how long ago something was: the last action, the session that is heard from
     // again, the one that ended.
-    let second = |t: Option<Instant>| t.is_some_and(|t| t.elapsed().as_millis() % 1000 < 40);
-    let said = second(s.action.as_ref().and_then(|(_, t)| *t))
-        || second(s.log.front().map(|(_, t)| *t))
-        || second(s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)))
-        || second(s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t));
-    changed || turning || said || in_motion(s, now)
+    // (Told by the whole seconds each is old, not by where in a second a tick falls: a late tick skips none.)
+    let aged = ages(
+        [
+            s.action.as_ref().and_then(|(_, t)| *t),
+            s.log.front().map(|(_, t)| *t),
+            s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)),
+            s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t),
+        ],
+        now,
+    );
+    let said = std::mem::replace(&mut s.aged, aged) != aged;
+    // What was on its way at the last tick and is no more has come to its end: drawn there once, whenever
+    // this tick came.
+    let moving = in_motion(s, now);
+    let ended = std::mem::replace(&mut s.moved, moving) && !moving;
+    changed || turning || said || moving || ended
+}
+
+/// How many whole seconds ago each of `times` was at `now`.
+fn ages(times: [Option<Instant>; 4], now: Instant) -> [Option<u64>; 4] {
+    times.map(|t| t.map(|t| now.saturating_duration_since(t).as_secs()))
 }
 
 /// Tell the guest of every session what this window wants to be sent: pictures as large as the picture's
@@ -3156,6 +3177,16 @@ mod tests {
             let sheet = look::sheet_rects(l.head, more, k, usize::MAX).at;
             assert!(sheet.left >= 0 && sheet.right <= area.right && sheet.bottom <= area.bottom, "at {k}: {sheet:?} in {area:?}");
         }
+    }
+
+    #[test]
+    fn what_says_how_long_ago_is_drawn_anew_with_each_whole_second() {
+        let t = Instant::now();
+        let at = |ms| ages([Some(t), None, None, None], t + Duration::from_millis(ms));
+        // Two ticks in one second say the same; a tick that comes late, a second on, says another.
+        assert_eq!(at(1001), at(1034));
+        assert_ne!(at(2998), at(3051));
+        assert_eq!(at(3051)[0], Some(3));
     }
 
     #[test]
