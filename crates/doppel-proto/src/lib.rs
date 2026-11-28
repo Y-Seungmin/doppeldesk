@@ -292,10 +292,22 @@ pub struct LastAction {
     /// What was typed, the key chord, the program, or the control's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
-    /// The desktop could not do it (the agent's call ended in an error). An action is told before it is made,
-    /// so that a viewer's pointer goes there with it; this is told after it, with the same `n`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub failed: bool,
+    /// The numbers (`n`) of the last actions the desktop could not do (the agent's call ended in an error),
+    /// the newest first, at most `FAILED_KEPT`. An action is told before it is made, so that a viewer's
+    /// pointer goes there with it; that it failed is told after it, with the same action and still with
+    /// those after it: a viewer that looks only when the next action has begun learns of it all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<u64>,
+}
+
+/// How many of the actions that failed are told on (`LastAction::failed`), and looked at by a viewer.
+pub const FAILED_KEPT: usize = 8;
+
+impl LastAction {
+    /// Whether this action itself is one of those that failed.
+    pub fn is_failed(&self) -> bool {
+        self.failed.iter().take(FAILED_KEPT).any(|n| *n == self.n)
+    }
 }
 
 /// What the guest writes into `live.json` after each new frame, and when the last action changes.

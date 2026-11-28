@@ -60,7 +60,7 @@ const JPEG_QUALITY: u8 = 82;
 const KEEP_FRAMES: u64 = 3;
 
 /// Written by the request thread, read by the viewer thread (`run`).
-static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new(), failed: false });
+static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new(), failed: Vec::new() });
 
 fn last() -> std::sync::MutexGuard<'static, LastAction> {
     LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -122,7 +122,9 @@ pub fn note_rect(kind: &str, rect: [i32; 4], text: &str) {
 /// One whole action under one lock, so the viewer thread never reads half of it.
 fn set(kind: &str, at: Option<(i32, i32)>, rect: Option<[i32; 4]>, text: &str) {
     let mut a = last();
-    *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), rect, text: text.chars().take(120).collect(), failed: false };
+    // Which of the actions before it failed goes on with it: a viewer may not have looked since that was known.
+    let failed = std::mem::take(&mut a.failed);
+    *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), rect, text: text.chars().take(120).collect(), failed };
 }
 
 /// How many actions were noted so far: asked before an action is run, for `failed_since`.
@@ -137,8 +139,9 @@ pub fn failed_since(before: u64) {
 }
 
 fn mark_failed(a: &mut LastAction, before: u64) {
-    if a.n > before {
-        a.failed = true;
+    if a.n > before && !a.is_failed() {
+        a.failed.insert(0, a.n);
+        a.failed.truncate(doppel_proto::FAILED_KEPT);
     }
 }
 
@@ -403,13 +406,26 @@ mod told_tests {
     fn only_an_action_that_was_noted_is_marked_as_failed() {
         let mut a = LastAction { n: 4, kind: "launch".into(), ..Default::default() };
         mark_failed(&mut a, 4); // nothing was noted since (a screenshot, an action of the person's)
-        assert!(!a.failed);
+        assert!(!a.is_failed());
         mark_failed(&mut a, 3);
-        assert!(a.failed);
+        mark_failed(&mut a, 3);
+        assert!(a.is_failed() && a.failed == [4], "once");
+        // The next action is not one that failed, and still tells of the one before; the newest first, and
+        // no more than are kept.
+        let mut next = LastAction { n: 5, failed: a.failed.clone(), ..Default::default() };
+        assert!(!next.is_failed() && next.failed == [4]);
+        for n in 5..20 {
+            next.n = n;
+            mark_failed(&mut next, n - 1);
+        }
+        assert_eq!(next.failed, [19, 18, 17, 16, 15, 14, 13, 12]);
         // Told only when it is so: older viewers and files are as they were.
         assert!(!serde_json::to_string(&LastAction { n: 1, ..Default::default() }).unwrap().contains("failed"));
-        assert!(serde_json::from_str::<LastAction>(r#"{"n":1,"kind":"key"}"#).is_ok_and(|a| !a.failed));
+        assert!(serde_json::from_str::<LastAction>(r#"{"n":1,"kind":"key"}"#).is_ok_and(|a| !a.is_failed()));
         assert!(serde_json::from_str::<LastAction>(&serde_json::to_string(&a).unwrap()).is_ok_and(|b| b == a));
+        // A number far down a list that is longer than any guest of ours writes is not looked for.
+        let long = LastAction { n: 1, failed: (2..40).chain([1]).collect(), ..Default::default() };
+        assert!(!long.is_failed());
     }
 
     #[test]

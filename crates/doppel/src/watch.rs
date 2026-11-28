@@ -753,8 +753,9 @@ struct Buttons {
     /// The header's button of the settings, and their sheet while it is open.
     more: Option<RECT>,
     sheet: Option<look::SheetAt>,
-    /// Whether this window had control (or was taking it) when they were drawn: then the header's button
-    /// hands back, otherwise it takes control.
+    /// Whether this window's control was confirmed when they were drawn (the header's button said so): then
+    /// the button hands back, otherwise it takes control. While control is asked for and not yet confirmed
+    /// it still says "take", and a press on it is nothing more to do (Ctrl+] gives the asking up).
     held: bool,
     /// The bar over the top of the picture that says where input goes, and "back to watching" in it.
     bar: Option<RECT>,
@@ -844,8 +845,9 @@ fn failed(log: &mut std::collections::VecDeque<(Event, Instant)>, n: u64) {
     for (event, _) in log.iter_mut() {
         if let Event::Did(a) = event
             && a.n == n
+            && !a.is_failed()
         {
-            a.failed = true;
+            a.failed.insert(0, n);
         }
     }
 }
@@ -885,7 +887,7 @@ fn row_of(event: &Event) -> (char, String, String) {
         "window" => (WINDOW, "창", format!("{target} {}", window_op(value))),
         other => (MOUSE, other, target),
     };
-    (sign, if a.failed { format!("{what} 실패") } else { what.to_string() }, detail)
+    (sign, if a.is_failed() { format!("{what} 실패") } else { what.to_string() }, detail)
 }
 
 /// What becomes of "not heard from since" (`lost`) as the guest of the session on screen beats or not: since
@@ -913,12 +915,21 @@ fn codex_registered(toml: &str) -> bool {
     let mut server = false;
     toml.lines().map(|line| uncommented(line).trim()).any(|line| {
         if let Some(table) = line.strip_prefix('[') {
-            // `[mcp_servers.name]`, its keys bare or in quotes, with or without spaces.
-            let name: String = table.chars().filter(|c| !matches!(c, '"' | '\u{27}' | ' ' | '\t')).collect();
-            server = name.starts_with("mcp_servers.");
+            server = names_server(table);
         }
         server && is_doppel(line)
     })
+}
+
+/// Whether a TOML table's name (what follows its `[`) is a key under `mcp_servers`: that key first, bare or
+/// in quotes, then a dot. (`["mcp_servers.x"]` is one key with a dot in it, not a server's table.)
+fn names_server(table: &str) -> bool {
+    let name = table.trim_start();
+    let rest = match name.chars().next() {
+        Some(quote @ ('"' | '\u{27}')) => name[1..].strip_prefix("mcp_servers").and_then(|rest| rest.strip_prefix(quote)),
+        _ => name.strip_prefix("mcp_servers"),
+    };
+    rest.is_some_and(|rest| rest.trim_start().starts_with('.'))
 }
 
 /// A line of TOML without its comment: what follows a `#` that is not in a string ("basic", where a
@@ -1002,11 +1013,12 @@ fn pass(s: &mut State, a: Action) {
     }
 }
 
-/// The mouse was taken from this window (another one came to the front) while a drag was passed on: its release
-/// will not come here, so the drag ends where it was last. True when one did.
+/// The mouse was taken from this window (another one came to the front) while a button was held on the
+/// picture: that press is over. One that had not moved is no click any more (a release that comes here later,
+/// after the other window let go of the mouse, clicks nothing); a drag that was passed on will not get its
+/// release here, so it ends where it was last. True when one did.
 fn capture_lost(s: &mut State) -> bool {
-    let Some((_, at, _, _, Some(last))) = s.ctl.press else { return false };
-    s.ctl.press = None;
+    let Some((_, at, _, _, Some(last))) = s.ctl.press.take() else { return false };
     s.ctl.left = outline(s.ctl.say.held, at, last).map(|r| (r, Instant::now()));
     pass(s, Action::DragLive { from_x: at.0, from_y: at.1, to_x: last.0, to_y: last.1, part: DragPart::End });
     true
@@ -1532,12 +1544,15 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             if !late {
                 logged(&mut s.log, Event::Did(a.clone()), now);
             }
-        } else if let Some(a) = l.action.as_ref().filter(|a| a.failed) {
-            // The same action, and the desktop says now that it could not be done.
-            if let Some((mine, _)) = s.action.as_mut().filter(|(mine, _)| mine.n == a.n) {
-                mine.failed = true;
+        }
+        // What the desktop could not do: said after the action, and still with those after it.
+        if let Some(a) = &l.action {
+            for n in a.failed.iter().take(doppel_proto::FAILED_KEPT) {
+                failed(&mut s.log, *n);
+                if let Some((mine, _)) = s.action.as_mut().filter(|(mine, _)| mine.n == *n && !mine.is_failed()) {
+                    mine.failed.insert(0, *n);
+                }
             }
-            failed(&mut s.log, a.n);
         }
         // The camera: what the agent did just now, and the window that came to the front. Not what it had
         // done before this window showed its session: that was some time ago.
@@ -1687,6 +1702,18 @@ type Pictured = (RECT, [i32; 4], u64);
 /// window into a pixel of the desktop.
 type Mapping = (RECT, [i32; 4]);
 
+/// The session on screen as one number, for "is that still the one this was drawn for": its folder and its
+/// id together. Two desktops may tell the same id (what a mailbox's files say is not trusted), and a button
+/// drawn for the one must not act on the other. 0: none shows.
+fn shown_id(shown: &Option<(String, PathBuf, Live)>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    shown.as_ref().map_or(0, |(_, dir, l)| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (dir, l.session).hash(&mut h);
+        h.finish() | 1
+    })
+}
+
 /// Where the picture on screen is and what it shows, for a point the person presses: what the last paint drew
 /// (`drawn`), when that was of the session that is shown now (`session`). Never the frame that came since and
 /// is not painted yet: it may show another part of the desktop, and the person pressed what they saw.
@@ -1696,7 +1723,7 @@ fn seen(drawn: Option<Pictured>, session: Option<u64>) -> Option<Mapping> {
 
 /// The picture on screen, for a new press or a turn of the wheel.
 fn seen_now(s: &State) -> Option<Mapping> {
-    seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))
+    seen(s.pictured.get(), s.shown.is_some().then(|| shown_id(&s.shown)))
 }
 
 /// Window pixels -> agent desktop pixels, on the picture on screen only.
@@ -1765,7 +1792,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     let point = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
     if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK) {
         let (x, y) = point();
-        let session = s.shown.as_ref().map_or(0, |(_, _, l)| l.session);
+        let session = shown_id(&s.shown);
         let pressed = button_pressed(&s.buttons.borrow(), session, x, y);
         let on_button = pressed.is_some();
         let on_sheet = matches!(pressed, Some(Pressed::More | Pressed::Camera | Pressed::Tile(_) | Pressed::Sheet));
@@ -1818,7 +1845,8 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         // Watching: the wheel over the picture zooms, a double click goes between all of the desktop and
         // following the agent. (In control both are the agent desktop's.)
         let Some((pr, _)) = seen_now(s) else { return false };
-        let on = |x: i32, y: i32| x >= pr.left && x < pr.right && y >= pr.top && y < pr.bottom;
+        let corner = s.corner.get();
+        let on = |x: i32, y: i32| x >= pr.left && x < pr.right && y >= pr.top && y < pr.bottom && on_card(pr, corner, x, y);
         match msg {
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x: point().0, y: point().1 };
@@ -1868,7 +1896,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             };
             // A minimized window's button: bring it back (there is no taskbar on the agent desktop). The button
             // as it was drawn, while the guest has confirmed this window's control (the same as its input).
-            let session = s.shown.as_ref().map_or(0, |(_, _, l)| l.session);
+            let session = shown_id(&s.shown);
             let pressed = chip_pressed(&s.chips.borrow(), session, s.ctl.on && s.ctl.say.acked, x, y).map(|c| c.cloned());
             if let Some(chip) = pressed {
                 // Only a first press: the second of a double click would be on the button that moved there
@@ -2173,7 +2201,7 @@ fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
         (None, ..) => (said, None),
         (_, _, Some(t)) if s.lost.is_none() && t.elapsed() < BACK_SAID => ("다시 붙음".to_string(), Some(t)),
         _ if !said.is_empty() => (said, None),
-        (_, Some((a, t)), _) => (if a.failed { format!("{} 실패", describe(a)) } else { describe(a) }, *t),
+        (_, Some((a, t)), _) => (if a.is_failed() { format!("실패 · {}", describe(a)) } else { describe(a) }, *t),
         _ => ("아직 한 일 없음".to_string(), None),
     };
     Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_ko), held: s.ctl.on }
@@ -2248,7 +2276,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // much, as it goes dim and comes back).
         let dim = s.mv.dim.level(now);
         let colour = look::mix(s.agent.1, dimmed(s.agent.1), dim);
-        buttons.session = live.session;
+        buttons.session = shown_id(&s.shown);
         // The camera is of this desktop (a session from before the guest told its desktop's size has none).
         let desk_px = desk_size(live, f);
         let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
@@ -2258,7 +2286,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         let head = look::Head { name: &s.agent.0, colour: s.agent.1, place: &place, control: in_control, camera: switch, open: s.sheet.is_some(), age: mv::age(s.mv.opened, now) };
         let head = look::header(&canvas, &l, &head);
         (buttons.control, buttons.follow, buttons.all, buttons.more) = (Some(head.control), head.follow, head.all, Some(head.more));
-        buttons.held = s.ctl.on;
+        buttons.held = in_control;
         more = Some(head.more);
         // The log: as many of its rows as show, each with how long ago it was.
         let rows: Vec<look::Row> = s
@@ -2410,7 +2438,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         }
         // A picture that could not be drawn is not there: no point of the window is a point of it. Nor is
         // one that still opens: only a band of it shows, and a press beside the band would be on nothing seen.
-        pictured = (copied && opened >= 1.0).then_some((pr, view.map(|v| v.round() as i32), live.session));
+        pictured = (copied && opened >= 1.0).then_some((pr, view.map(|v| v.round() as i32), shown_id(&s.shown)));
         corner = radius;
         // The line round the picture says whose turn it is: the agent's colour while what the person clicks and
         // types goes to the agent desktop, amber while the session is not heard from.
@@ -2496,7 +2524,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
         // control (a click brings one back), dim otherwise, also while control is only asked for. What is drawn
         // is kept: a press is judged by it (`chip_pressed`).
-        drawn = Chips { session: live.session, live: in_control, list: chips(l.room, k, &live.minimized) };
+        drawn = Chips { session: shown_id(&s.shown), live: in_control, list: chips(l.room, k, &live.minimized) };
         for Chip { at, title, .. } in &drawn.list {
             let (ground, ink) = if drawn.live { (look::WIN3, look::FG) } else { (look::WIN2, look::DIM) };
             canvas.fill_round(*at, px(k, 6.0) as f32, ground, 1.0);
@@ -2597,7 +2625,9 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // Pressed only while it is open (one that goes is pressed no more), and its row and tiles only once
         // it has come: on the way they are drawn smaller and higher than where a press would be judged. Until
         // then a press on it is on the sheet, and does nothing.
-        let parts = if sheet >= 1.0 { at } else { look::SheetAt { camera: RECT::default(), tiles: [RECT::default(); 8], ..at } };
+        // (And a little higher than where it will be: that strip is the sheet's too, so that a press on
+        // what shows of it does not close it.)
+        let parts = if sheet >= 1.0 { at } else { look::SheetAt { at: look::grown(at.at, px(k, 4.0)), camera: RECT::default(), tiles: [RECT::default(); 8] } };
         buttons.sheet = s.sheet.is_some().then_some(parts);
     }
     // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the
@@ -3004,7 +3034,7 @@ mod tests {
     }
 
     fn act(kind: &str, x: Option<i32>, text: &str) -> LastAction {
-        LastAction { n: 1, kind: kind.into(), x, y: x, rect: None, text: text.into(), failed: false }
+        LastAction { n: 1, kind: kind.into(), x, y: x, rect: None, text: text.into(), failed: Vec::new() }
     }
 
     #[test]
@@ -3066,8 +3096,12 @@ mod tests {
             logged(&mut log, Event::Did(LastAction { n, ..act("launch", None, "a.exe") }), now);
         }
         failed(&mut log, 2);
+        failed(&mut log, 2);
         failed(&mut log, 9); // no row of it: nothing
         assert_eq!(log.iter().map(|(e, _)| row_of(e).1).collect::<Vec<_>>(), ["실행", "실행 실패", "실행"]);
+        // An action that tells of one before it that failed is not one that failed.
+        logged(&mut log, Event::Did(LastAction { n: 4, failed: vec![2], ..act("key", None, "a") }), now);
+        assert_eq!(row_of(&log[0].0).1, "키");
         // A scroll says where.
         let scroll = LastAction { y: Some(200), ..act("scroll", Some(100), "down") };
         assert_eq!(row_of(&Event::Did(scroll)).2, "(100, 200) 아래로");
@@ -3078,6 +3112,22 @@ mod tests {
         assert_eq!(look_order(&[&a, &b, &c], None), [0, 1, 2]);
         assert_eq!(look_order(&[&a, &b], Some(&c)), [0, 1]);
         assert!(look_order(&[], Some(&c)).is_empty());
+    }
+
+    #[test]
+    fn what_was_drawn_for_one_desktop_is_not_of_another_with_the_same_session_number() {
+        let live = Live { session: 7, ..Default::default() };
+        let (a, b) = (Some(("a".to_string(), PathBuf::from("a"), live.clone())), Some(("b".to_string(), PathBuf::from("b"), live.clone())));
+        assert_ne!(shown_id(&a), shown_id(&b));
+        assert_eq!(shown_id(&a), shown_id(&Some(("another name".to_string(), PathBuf::from("a"), live.clone()))));
+        assert_ne!(shown_id(&a), shown_id(&Some(("a".to_string(), PathBuf::from("a"), Live { session: 8, ..live }))));
+        assert!(shown_id(&a) != 0 && shown_id(&None) == 0);
+        // A button and a picture drawn for the one are nothing of the other.
+        let drawn = Buttons { session: shown_id(&a), control: Some(RECT { left: 0, top: 0, right: 10, bottom: 10 }), ..Default::default() };
+        assert_eq!(button_pressed(&drawn, shown_id(&a), 5, 5), Some(Pressed::Control(true)));
+        assert_eq!(button_pressed(&drawn, shown_id(&b), 5, 5), Some(Pressed::Nothing));
+        let pictured = Some((RECT { left: 0, top: 0, right: 10, bottom: 10 }, [0, 0, 10, 10], shown_id(&a)));
+        assert!(seen(pictured, Some(shown_id(&a))).is_some() && seen(pictured, Some(shown_id(&b))).is_none());
     }
 
     #[test]
@@ -3267,6 +3317,10 @@ mod tests {
         assert!(codex_registered("[\"mcp_servers\".doppeldesk]\ncommand = \"d.exe\"\n"));
         assert!(codex_registered("[ mcp_servers . 'desk' ] # one\ncommand = \"C:\\\\p\\\\doppel.exe\" # two\n"));
         assert!(!codex_registered("[\"not mcp_servers\".doppeldesk]\ncommand = \"doppel.exe\"\n"));
+        // One key with a dot in it is not a table under mcp_servers; nor is a longer name, or an array of tables.
+        assert!(!codex_registered("[\"mcp_servers.doppeldesk\"]\ncommand = \"other.exe\"\n"));
+        assert!(!codex_registered("[mcp_servers_old.doppeldesk]\nx = 1\n") && !codex_registered("[[mcp_servers.doppeldesk]]\nx = 1\n"));
+        assert!(names_server("'mcp_servers' . desk]") && names_server("mcp_servers.a.env]") && !names_server("mcp_servers]"));
         assert_eq!(uncommented("a = 'x # y' # z"), "a = 'x # y' ");
         assert_eq!(uncommented("a = \"q\\\" # r\" # s"), "a = \"q\\\" # r\" ");
         assert_eq!((uncommented("# all"), uncommented("no = 1")), ("", "no = 1"));
