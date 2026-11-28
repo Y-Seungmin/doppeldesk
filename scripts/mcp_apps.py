@@ -88,8 +88,9 @@ def frames(c):
         if img:
             open(os.path.join(OUT, "apps-frames-hung.jpg"), "wb").write(img[0])
         t1 = time.time()
-        c.call("screenshot", window="dd owner")
-        check("frames: a screenshot does not wait for the window that hangs", not r.get("isError") and img and took < 1.5 and time.time() - t1 < 1.5 and find_window(c, "dd hung"),
+        r2, img2 = c.call("screenshot", window="dd owner")
+        check("frames: a screenshot does not wait for the window that hangs",
+              not r.get("isError") and img and took < 1.5 and not r2.get("isError") and img2 and time.time() - t1 < 1.5 and find_window(c, "dd hung"),
               "%.2f s, then another window alone %.2f s" % (took, time.time() - t1))
         # wait_for a control in it does not give up on "does not answer": it finds it when the window is back.
         t0 = time.time()

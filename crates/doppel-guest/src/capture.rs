@@ -115,6 +115,8 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
         let mut behind = hidden_behind(&plan.iter().zip(&frames).map(|((_, _, _, solid), frame)| (*frame, *solid)).collect::<Vec<_>>());
         // Windows that came out black in this picture, or could not be printed: not asked a second time in it.
         let mut black_now = vec![false; plan.len()];
+        // The threads found not answering in this picture: a program with several windows is waited for once.
+        let mut deaf: Vec<u32> = Vec::new();
         // Twice at most: when a window counted on to hide others did not get onto the canvas, once more with
         // every window drawn.
         loop {
@@ -144,14 +146,16 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                 // PrintWindow waits for the window to draw itself, as long as it takes: one that hangs held up the
                 // whole picture (measured 2026-11-28: 14.9 s for a window that hung 15 s). So its program is asked
                 // first whether it takes messages, and a window that does not is drawn as a grey box with its
-                // title, where it is: it still covers what is behind it, and the agent sees which window it is.
-                let heard = if still_silent(silent.iter().find(|s| s.0 == id).map(|s| s.1.elapsed())) {
+                // title (after the words, which a long title must not push out of the box), where it is: it still covers what is behind it, and the agent sees which window it is.
+                let thread = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(*hwnd, None);
+                let heard = if deaf.contains(&thread) || still_silent(silent.iter().find(|s| s.0 == id).map(|s| s.1.elapsed())) {
                     false
                 } else {
                     let heard = crate::ui_tree::answers_all_within(*hwnd, SILENT_MS);
                     silent.retain(|s| s.0 != id);
                     if !heard {
                         silent.push((id, Instant::now()));
+                        deaf.push(thread);
                     }
                     heard
                 };
@@ -160,7 +164,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                     let grey = CreateSolidBrush(COLORREF(0x0080_8080));
                     FillRect(canvas.dc, &place, grey);
                     let _ = DeleteObject(grey.into());
-                    let mut words: Vec<u16> = format!("{} (not responding)", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
+                    let mut words: Vec<u16> = format!("(not responding) {}", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
                     SetBkMode(canvas.dc, TRANSPARENT);
                     SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
                     let mut at = place;

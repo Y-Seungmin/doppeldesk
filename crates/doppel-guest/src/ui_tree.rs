@@ -726,10 +726,11 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
     unsafe {
         let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
         if !answers_all(hwnd) {
+            // Only the hidden desktop's picture is made of each window's own drawing; the Sandbox's is the screen.
+            let shot = if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed) { "; a screenshot shows it as a grey box until it answers" } else { "" };
             return Err(format!(
                 "\"{}\" does not answer (its program is busy or hangs); nothing was read. Wait and try again \
-                 (wait_for with control= waits for it), or close it with the window tool; a screenshot shows it \
-                 as a grey box until it answers",
+                 (wait_for with control= waits for it), or close it with the window tool{shot}",
                 crate::windows_list::title_of(hwnd)
             ));
         }
