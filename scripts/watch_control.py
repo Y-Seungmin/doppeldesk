@@ -179,6 +179,10 @@ c = Client("watch-control")
 watch = None
 SETTINGS = {name: setting(name) for name in ("WatchCamera", "WatchBackdrop")}
 try:
+    # The camera's switch stands in the header only while the camera is turned on: on for this test, whatever
+    # the person has (their own value is put back at the end).
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\doppeldesk") as reg:
+        winreg.SetValueEx(reg, "WatchCamera", 0, winreg.REG_DWORD, 1)
     c.call("session_start", backend="hidden")
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     fw = wait(lambda: form(c), 30)[0]
@@ -214,11 +218,14 @@ try:
     ex, ey, ew, eh = map(int, re.search(r'Edit .*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree).groups())
     press(h, *switch(h, True)[0])
     time.sleep(0.3)
+    clicked = time.time()
     c.call("click", x=ex + ew // 2, y=ey + eh // 2)
-    part = wait(lambda: slot(3).get("crop"), 4)
+    part = wait(lambda: slot(3).get("crop"), 3)
     press(h, *switch(h, False)[0])
-    whole = wait(lambda: "crop" not in slot(3) or None, 4)
-    check("following, the window asks for the part the agent works in; showing all, for the whole desktop", part and whole, "part %s, whole %s" % (part, bool(whole)))
+    # By the press: soon after it, and before the camera would have gone back out by itself (4 s after the click).
+    whole = wait(lambda: "crop" not in slot(3) or None, 1.5)
+    took = time.time() - clicked
+    check("following, the window asks for the part the agent works in; showing all, for the whole desktop", part and whole and took < 3.5, "part %s, whole %s, %.1f s after the click" % (part, bool(whole), took))
     time.sleep(0.8)
 
     # The settings sheet under the header's "..." button (`watch_look::sheet_rects`): the backdrop that is pressed
@@ -285,10 +292,18 @@ try:
     time.sleep(1.0)
     r = c.call("list_windows")[0]
     held = r.get("isError") and "the person has control" in r["content"][0]["text"]
+    # With the settings sheet open, a press on the header's button only closes the sheet: control stays.
+    press(h, *more)
+    time.sleep(0.5)
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
+    time.sleep(1.0)
+    r = c.call("list_windows")[0]
+    stays = r.get("isError") and "the person has control" in r["content"][0]["text"]
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
     back = wait(lambda: not c.call("list_windows")[0].get("isError") or None, 5)
     c.call("hand_off")
     check("the header's button takes control and hands it back, as ctrl+] does", held and back, "held %s, back %s" % (bool(held), bool(back)))
+    check("a press beside the open settings sheet only closes it: the button under it is not pressed", stays)
 
     with_ctrl(h, lambda: key(h, 0xDD))
     ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)

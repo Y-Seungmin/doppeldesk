@@ -292,6 +292,10 @@ pub struct LastAction {
     /// What was typed, the key chord, the program, or the control's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The desktop could not do it (the agent's call ended in an error). An action is told before it is made,
+    /// so that a viewer's pointer goes there with it; this is told after it, with the same `n`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// What the guest writes into `live.json` after each new frame, and when the last action changes.

@@ -77,6 +77,31 @@ pub struct Pixels<'a> {
     pub bgra: &'a [u8],
 }
 
+/// Text as one line whatever is in it: DirectWrite begins a new line at a line break also when it does not
+/// wrap (a client's name, a window's title or what was typed may have one). Every character that ends a line or
+/// is a control character is a space, one for one.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
+}
+
+/// By how much a picture `w` x `h` is made smaller to be a bitmap of a target that takes at most `max` pixels
+/// a side (`shrunk`); 1: as it is.
+fn shrink_by(w: i32, h: i32, max: u32) -> usize {
+    (w.max(h).max(1) as usize).div_ceil(max.max(1) as usize)
+}
+
+/// Every `by`-th pixel of every `by`-th row of a picture `w` x `h`, and how wide and high that is.
+fn shrunk(bgra: &[u8], w: usize, h: usize, by: usize) -> (Vec<u8>, usize, usize) {
+    let (sw, sh) = (w.div_ceil(by), h.div_ceil(by));
+    let mut out = Vec::with_capacity(sw * sh * 4);
+    for y in (0..h).step_by(by) {
+        for x in (0..w).step_by(by) {
+            out.extend_from_slice(&bgra[(y * w + x) * 4..][..4]);
+        }
+    }
+    (out, sw, sh)
+}
+
 /// The runs of Hangul in UTF-16 text: where each begins and how long it is.
 fn hangul_runs(wide: &[u16]) -> Vec<(u32, u32)> {
     let hangul = |u: &u16| matches!(*u, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF);
@@ -178,6 +203,14 @@ impl Canvas {
         self.scale = scale;
         let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
         unsafe {
+            // A target that could not be made the window's size is made anew in this same paint: nothing asks
+            // for another one while the window stays as it is.
+            if let Some(t) = &self.target {
+                let now = t.GetPixelSize();
+                if (now.width, now.height) != (size.width, size.height) && t.Resize(&size).is_err() {
+                    self.target = None;
+                }
+            }
             if self.target.is_none() {
                 // 96 DPI: this window lays itself out in pixels.
                 let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
@@ -186,12 +219,6 @@ impl Canvas {
                 (self.picture, self.dim) = Default::default(); // a bitmap belongs to the target it was made for
             }
             let Some(t) = &self.target else { return false };
-            let now = t.GetPixelSize();
-            if (now.width, now.height) != (size.width, size.height) && t.Resize(&size).is_err() {
-                self.target = None;
-                (self.picture, self.dim) = Default::default();
-                return false;
-            }
             t.BeginDraw();
             // No group is open: a paint that ended in the middle of one left nothing behind.
             self.moves.borrow_mut().clear();
@@ -439,7 +466,7 @@ impl Canvas {
             }
             let dots = self.dw.CreateEllipsisTrimmingSign(&format).ok();
             let _ = format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
-            let wide: Vec<u16> = s.encode_utf16().collect();
+            let wide: Vec<u16> = one_line(s).encode_utf16().collect();
             let layout = self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()?;
             for (start, length) in hangul_runs(&wide) {
                 let _ = layout.SetFontFamilyName(&self.hangul, DWRITE_TEXT_RANGE { startPosition: start, length });
@@ -476,6 +503,10 @@ impl Canvas {
         if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 || at.right <= at.left || at.bottom <= at.top || !sized {
             return false;
         }
+        // A target takes bitmaps up to a size of its own (8192 or 16384 pixels a side, by the graphics card): a
+        // picture larger than that (big screens side by side) is kept at a whole part of its size, and
+        // stretched that much more.
+        let by = shrink_by(w, h, unsafe { t.GetMaximumBitmapSize() });
         let Some(kept) = (if dim { &mut self.dim } else { &mut self.picture }).get_mut(slot) else { return false };
         if kept.as_ref().is_none_or(|(of, _)| *of != n) {
             let props = D2D1_BITMAP_PROPERTIES {
@@ -484,10 +515,18 @@ impl Canvas {
                 dpiX: 96.0,
                 dpiY: 96.0,
             };
-            let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+            let small: Vec<u8>;
+            let (bgra, bw, bh) = if by > 1 {
+                let (less, bw, bh) = shrunk(bgra, w as usize, h as usize, by);
+                small = less;
+                (&small[..], bw, bh)
+            } else {
+                (bgra, w as usize, h as usize)
+            };
+            let size = D2D_SIZE_U { width: bw as u32, height: bh as u32 };
             let grey: Vec<u8>;
             let pixels = if dim {
-                grey = bgra[..w as usize * h as usize * 4]
+                grey = bgra[..bw * bh * 4]
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -500,12 +539,12 @@ impl Canvas {
             } else {
                 bgra
             };
-            *kept = unsafe { t.CreateBitmap(size, Some(pixels.as_ptr().cast()), w as u32 * 4, &props) }.ok().map(|b| (n, b));
+            *kept = unsafe { t.CreateBitmap(size, Some(pixels.as_ptr().cast()), bw as u32 * 4, &props) }.ok().map(|b| (n, b));
         }
         let Some((_, bitmap)) = kept.as_ref() else { return false };
         // Painted with the picture as the paint, so that its corners can be round: stretched from its own size
         // to the place it has.
-        let (sx, sy) = ((over[2] - over[0]) / w as f32, (over[3] - over[1]) / h as f32);
+        let (sx, sy) = ((over[2] - over[0]) / w as f32 * by as f32, (over[3] - over[1]) / h as f32 * by as f32);
         let stretch = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: over[0], M32: over[1] };
         let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
         let Ok(paint) = (unsafe { t.CreateBitmapBrush(bitmap, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: stretch })) }) else { return false };
@@ -522,6 +561,29 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_one_line_whatever_is_in_it() {
+        assert_eq!(one_line("Demo\nAgent"), "Demo Agent");
+        assert_eq!(one_line("a\r\nb\tc\u{2028}d\u{2029}e\u{85}f\u{1b}g"), "a  b c d e f g");
+        assert_eq!(one_line("한글 abc · 방금"), "한글 abc · 방금");
+    }
+
+    #[test]
+    fn a_picture_larger_than_the_targets_bitmaps_is_kept_smaller() {
+        assert_eq!((shrink_by(1920, 1080, 8192), shrink_by(8192, 8192, 8192), shrink_by(9000, 1000, 8192), shrink_by(1000, 16385, 8192)), (1, 1, 2, 3));
+        assert_eq!((shrink_by(0, 0, 8192), shrink_by(100, 100, 0)), (1, 100), "never by nothing");
+        // 5 x 3 pixels, each its own number, by 2: columns 0, 2, 4 of rows 0 and 2.
+        let px: Vec<u8> = (0..15u8).flat_map(|i| [i, i, i, 0xff]).collect();
+        let (less, w, h) = shrunk(&px, 5, 3, 2);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(less.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>(), [0, 2, 4, 10, 12, 14]);
+        // What is kept fits: no side over the most.
+        for (w, h, max) in [(9000, 1000, 8192), (16385, 16385, 8192), (8193, 1, 8192), (30000, 20000, 16384)] {
+            let by = shrink_by(w, h, max);
+            assert!((w as usize).div_ceil(by) <= max as usize && (h as usize).div_ceil(by) <= max as usize, "{w} x {h}");
+        }
+    }
 
     #[test]
     fn a_frame_line_lies_inside_its_rectangle() {

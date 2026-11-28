@@ -154,11 +154,15 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
                     let grey = CreateSolidBrush(COLORREF(0x0080_8080));
                     let filled = FillRect(canvas.dc, &place, grey) != 0;
                     let _ = DeleteObject(grey.into());
-                    let mut words: Vec<u16> = format!("(not responding) {}", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
-                    SetBkMode(canvas.dc, TRANSPARENT);
-                    SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
-                    let mut at = place;
-                    DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    // The title only on its box: without the box the window is not on the canvas (`drawn`), and
+                    // its words alone would show a window that the viewers are not told of.
+                    if filled {
+                        let mut words: Vec<u16> = format!("(not responding) {}", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
+                        SetBkMode(canvas.dc, TRANSPARENT);
+                        SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
+                        let mut at = place;
+                        DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
                     drawn[i] = filled; // the box is what covers the windows behind
                     let_down |= hides && !filled;
                     continue;

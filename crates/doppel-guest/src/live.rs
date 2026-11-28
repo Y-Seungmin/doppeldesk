@@ -60,7 +60,7 @@ const JPEG_QUALITY: u8 = 82;
 const KEEP_FRAMES: u64 = 3;
 
 /// Written by the request thread, read by the viewer thread (`run`).
-static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new() });
+static LAST: Mutex<LastAction> = Mutex::new(LastAction { n: 0, kind: String::new(), x: None, y: None, rect: None, text: String::new(), failed: false });
 
 fn last() -> std::sync::MutexGuard<'static, LastAction> {
     LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -122,7 +122,24 @@ pub fn note_rect(kind: &str, rect: [i32; 4], text: &str) {
 /// One whole action under one lock, so the viewer thread never reads half of it.
 fn set(kind: &str, at: Option<(i32, i32)>, rect: Option<[i32; 4]>, text: &str) {
     let mut a = last();
-    *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), rect, text: text.chars().take(120).collect() };
+    *a = LastAction { n: a.n + 1, kind: kind.into(), x: at.map(|p| p.0), y: at.map(|p| p.1), rect, text: text.chars().take(120).collect(), failed: false };
+}
+
+/// How many actions were noted so far: asked before an action is run, for `failed_since`.
+pub fn noted() -> u64 {
+    last().n
+}
+
+/// What was run after `before` actions had been noted could not be done: when it was noted, the viewers are
+/// told so, with the same action.
+pub fn failed_since(before: u64) {
+    mark_failed(&mut last(), before);
+}
+
+fn mark_failed(a: &mut LastAction, before: u64) {
+    if a.n > before {
+        a.failed = true;
+    }
 }
 
 #[derive(Default)]
@@ -159,6 +176,16 @@ fn part_asked(active: &[View], unread: bool, jpeg: bool) -> Option<[i32; 4]> {
         [only] if jpeg && !unread => only.crop,
         _ => None,
     }
+}
+
+/// One request of every viewer. A viewer that moved (from its own file to a slot) beats in two files for a
+/// moment: its higher beat is its later one, whenever each file was looked at (the file it left may be found
+/// only after the one it went to was read: heard from "later", and older). The same beat in both: the one heard
+/// from later. Viewers without an id (0) are each their own.
+fn latest_of_each(mut active: Vec<(Instant, View)>) -> Vec<View> {
+    active.sort_by(|a, b| a.1.viewer.cmp(&b.1.viewer).then(b.1.beat.cmp(&a.1.beat)).then(b.0.cmp(&a.0)));
+    active.dedup_by(|later, kept| later.1.viewer != 0 && later.1.viewer == kept.1.viewer);
+    active.into_iter().map(|(_, v)| v).collect()
 }
 
 impl Viewer {
@@ -276,11 +303,7 @@ impl Viewer {
                 let _ = std::fs::remove_file(dir.join(name)); // a closed viewer's own file
             }
         }
-        // A viewer that moved (from its own file to a slot) beats in two files for a moment: count its latest only.
-        // Heard from at the same moment (both files changed between two looks): the higher beat is the later.
-        active.sort_by(|a, b| a.1.viewer.cmp(&b.1.viewer).then(b.0.cmp(&a.0)).then(b.1.beat.cmp(&a.1.beat)));
-        active.dedup_by(|later, kept| later.1.viewer != 0 && later.1.viewer == kept.1.viewer);
-        let active: Vec<View> = active.into_iter().map(|(_, v)| v).collect();
+        let active = latest_of_each(active);
         let mut ids: Vec<u64> = active.iter().map(|v| v.viewer).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -340,8 +363,9 @@ mod tests {
 
 #[cfg(test)]
 mod told_tests {
-    use super::{part_asked, told_alone};
-    use doppel_proto::View;
+    use super::{latest_of_each, mark_failed, part_asked, told_alone};
+    use doppel_proto::{LastAction, View};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_part_is_sent_only_to_a_window_viewer_that_watches_alone() {
@@ -358,6 +382,34 @@ mod told_tests {
         // The terminal viewer has no parts.
         assert_eq!(part_asked(&[v(1, part)], false, false), None);
         assert_eq!(part_asked(&[], false, true), None);
+    }
+
+    #[test]
+    fn a_viewer_in_two_files_counts_by_its_higher_beat() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let v = |viewer: u64, beat: u64, left: i32| View { beat, viewer, width: 960, height: 600, jpeg: true, crop: Some([left, 0, 100, 100]) };
+        // The file it left is found after the one it went to was read: the later beat still counts.
+        assert_eq!(latest_of_each(vec![(t, v(7, 12, 2)), (t + ms(500), v(7, 11, 1))]), [v(7, 12, 2)]);
+        assert_eq!(latest_of_each(vec![(t + ms(500), v(7, 12, 2)), (t, v(7, 11, 1))]), [v(7, 12, 2)]);
+        // The same beat in both: the one heard from later.
+        assert_eq!(latest_of_each(vec![(t, v(7, 12, 1)), (t + ms(30), v(7, 12, 2))]), [v(7, 12, 2)]);
+        // Others are others, and viewers without an id are each their own.
+        assert_eq!(latest_of_each(vec![(t, v(8, 3, 1)), (t, v(7, 12, 2)), (t, v(0, 5, 3)), (t, v(0, 4, 4))]).len(), 4);
+        assert!(latest_of_each(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn only_an_action_that_was_noted_is_marked_as_failed() {
+        let mut a = LastAction { n: 4, kind: "launch".into(), ..Default::default() };
+        mark_failed(&mut a, 4); // nothing was noted since (a screenshot, an action of the person's)
+        assert!(!a.failed);
+        mark_failed(&mut a, 3);
+        assert!(a.failed);
+        // Told only when it is so: older viewers and files are as they were.
+        assert!(!serde_json::to_string(&LastAction { n: 1, ..Default::default() }).unwrap().contains("failed"));
+        assert!(serde_json::from_str::<LastAction>(r#"{"n":1,"kind":"key"}"#).is_ok_and(|a| !a.failed));
+        assert!(serde_json::from_str::<LastAction>(&serde_json::to_string(&a).unwrap()).is_ok_and(|b| b == a));
     }
 
     #[test]

@@ -419,6 +419,9 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
     }
     // What the agent does is shown to whoever watches. What the person does at a viewer (seq 0) is not noted at all:
     // the note goes into live.json and the viewers' status lines, and it may be a password.
+    // It is noted before it is made (a viewer's pointer goes there with it); one that then cannot be done is
+    // told as failed (`failed_since`, below).
+    let noted = live::noted();
     match &action {
         _ if seq == 0 => {}
         Action::Click { x, y, button, double, .. } => {
@@ -556,6 +559,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
     };
     match outcome {
         Err(e) => {
+            live::failed_since(noted);
             res.ok = false;
             res.error = Some(e);
         }

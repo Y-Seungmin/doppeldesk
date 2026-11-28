@@ -120,6 +120,8 @@ pub struct Camera {
     next: Option<(Part, Duration)>,
     /// When to go back to the whole desktop, if nothing is done until then.
     idle: Option<Instant>,
+    /// When the agent acted last under this camera.
+    acted: Option<Instant>,
     /// The window it went in on (`WinRect::id`; 0: none).
     window: u64,
     /// Nothing on this PC moves (Windows shows no animations): it is where it goes at once.
@@ -128,7 +130,7 @@ pub struct Camera {
 
 impl Camera {
     pub fn new(now: Instant) -> Self {
-        Camera { mode: Mode::Follow, frozen: false, desk: (0.0, 0.0), from: [0.0; 4], to: [0.0; 4], began: now, takes: Duration::ZERO, next: None, idle: None, window: 0, still: false }
+        Camera { mode: Mode::Follow, frozen: false, desk: (0.0, 0.0), from: [0.0; 4], to: [0.0; 4], began: now, takes: Duration::ZERO, next: None, idle: None, acted: None, window: 0, still: false }
     }
 
     fn whole(&self) -> Part {
@@ -148,7 +150,7 @@ impl Camera {
     /// Back to all of the desktop at once, with nothing planned: for another session.
     pub fn clear(&mut self, now: Instant) {
         (self.from, self.to, self.began, self.takes) = (self.whole(), self.whole(), now, Duration::ZERO);
-        (self.next, self.idle, self.window) = (None, None, 0);
+        (self.next, self.idle, self.acted, self.window) = (None, None, None, 0);
     }
 
     fn on(&self) -> bool {
@@ -242,7 +244,8 @@ impl Camera {
     /// Go in on `r`: straight from the whole desktop, else out to it first.
     fn switch_to(&mut self, r: Part, pad: f64, now: Instant) {
         let (to, whole) = (self.fit(r, pad), self.whole());
-        if self.to == whole && self.next.is_none() {
+        // Where nothing moves there is no way by the whole desktop either: it is there at once.
+        if self.still || (self.to == whole && self.next.is_none()) {
             self.go(to, FOCUS, now);
         } else if to != self.to || self.next.is_some() {
             self.go(whole, OUT, now);
@@ -255,7 +258,7 @@ impl Camera {
         if !self.follows() || !measured(unit) {
             return;
         }
-        self.idle = Some(now + IDLE);
+        (self.idle, self.acted) = (Some(now + IDLE), Some(now));
         let pad = PAD * unit;
         if a.writing {
             // Closer on where it is written: the beginning of the box, or round the place pointed at last.
@@ -270,20 +273,28 @@ impl Camera {
                 self.window = id;
                 self.switch_to(r, pad, now);
             }
-            // The same window: the zoom stays, and the camera moves only when the action leaves the middle.
+            // The same window: the zoom stays, and the camera moves only when the action leaves the middle
+            // of where it is, or of where it is going by way of the whole desktop (then that way goes on, to
+            // the other place: the action is in the window it goes in on, not in the whole desktop).
             _ => {
-                let v = self.to;
+                let v = self.next.map_or(self.to, |(to, _)| to);
                 if (x - (v[0] + v[2] / 2.0)).abs() > v[2] * DEAD || (y - (v[1] + v[3] / 2.0)).abs() > v[3] * DEAD {
-                    self.go(self.around((x, y), self.desk.0 / v[2].max(1.0)), PAN, now);
+                    let to = self.around((x, y), self.desk.0 / v[2].max(1.0));
+                    match &mut self.next {
+                        Some(next) => next.0 = to,
+                        None => self.go(to, PAN, now),
+                    }
                 }
             }
         }
     }
 
     /// Another window came to the front of the agent desktop. The camera goes in on it while the agent is
-    /// at work (it acted within IDLE): a window that opens by itself later moves nothing.
+    /// at work (it acted within IDLE), and stays IDLE from then: a window that opens by itself later moves
+    /// nothing, so windows that keep coming do not keep the camera in for longer than that.
     pub fn front_changed(&mut self, id: u64, r: Part, unit: f64, now: Instant) {
-        if !self.follows() || self.idle.is_none() || id == self.window || !measured(unit) {
+        let at_work = self.acted.is_some_and(|t| now < t + IDLE);
+        if !self.follows() || !at_work || id == self.window || !measured(unit) {
             return;
         }
         self.window = id;
@@ -330,8 +341,10 @@ impl Camera {
         if self.frozen || !self.on() || notches == 0 {
             return;
         }
+        // What the person sees is what they zoom: where the camera is on a way of its own, not where that
+        // way ends. Their own notches add up (a notch while the one before still moves goes on from its end).
+        let v = if self.mode == Mode::Hand { self.to } else { self.view(now) };
         (self.mode, self.idle, self.next, self.window) = (Mode::Hand, None, None, 0);
-        let v = self.to;
         let z = (self.desk.0 / v[2].max(1.0) * NOTCH.powi(notches.clamp(-64, 64))).clamp(1.0, ZOOM_MAX);
         let (x, y) = (v[0] + at.0.clamp(0.0, 1.0) * v[2], v[1] + at.1.clamp(0.0, 1.0) * v[3]);
         self.go(self.placed(x - at.0.clamp(0.0, 1.0) * self.desk.0 / z, y - at.1.clamp(0.0, 1.0) * self.desk.1 / z, z), WHEEL, now);
@@ -339,13 +352,16 @@ impl Camera {
 
     /// The header's switch: follow the agent, or show all of the desktop.
     pub fn set_follow(&mut self, on: bool, now: Instant) {
-        self.mode = if on { Mode::Follow } else { Mode::All };
-        self.idle = None;
-        if !on {
-            self.window = 0;
-            self.next = None;
-            self.go(self.whole(), ALL, now);
+        if on {
+            // Following already: nothing changes (not when it goes back out either). From the person's own
+            // zoom or from "all": it goes back out as after an action, when nothing is done.
+            if self.mode != Mode::Follow {
+                (self.mode, self.idle) = (Mode::Follow, Some(now + IDLE));
+            }
+            return;
         }
+        (self.mode, self.idle, self.window, self.next) = (Mode::All, None, 0, None);
+        self.go(self.whole(), ALL, now);
     }
 
     /// A double click on the picture: out to all of the desktop when zoomed in; else follow again, going in
@@ -354,7 +370,8 @@ impl Camera {
         if self.frozen || !self.on() {
             return;
         }
-        if self.desk.0 / self.to[2].max(1.0) > ZOOMED {
+        // Zoomed in as the person sees it now, wherever the camera is going.
+        if self.zoom(now) > ZOOMED {
             self.set_follow(false, now);
             return;
         }
@@ -386,6 +403,82 @@ mod tests {
 
     fn click(x: f64, y: f64, window: Option<(u64, Part)>) -> Act {
         Act { at: Some((x, y)), window, ..Default::default() }
+    }
+
+    #[test]
+    fn a_second_click_in_the_window_it_is_going_to_does_not_stop_it() {
+        let (mut c, now) = camera();
+        let (a, b) = ([100.0, 100.0, 600.0, 500.0], [1300.0, 200.0, 560.0, 700.0]);
+        c.acted(click(300.0, 300.0, Some((1, a))), UNIT, now);
+        c.tick(now + ms(700));
+        // To the other window, by way of the whole desktop; on the way out a second click in that window,
+        // far from the middle of the whole desktop.
+        c.acted(click(1500.0, 500.0, Some((2, b))), UNIT, now + ms(1000));
+        c.acted(click(1750.0, 500.0, Some((2, b))), UNIT, now + ms(1200));
+        assert_eq!(c.view(now + ms(1000) + OUT), c.whole(), "the way out is not begun anew");
+        c.tick(now + ms(1000) + OUT + BETWEEN);
+        let v = c.view(now + ms(3000));
+        assert!(v[2] < 1920.0 && v[0] <= 1750.0 && v[0] + v[2] > 1750.0, "{v:?}");
+    }
+
+    #[test]
+    fn where_nothing_moves_it_is_in_the_other_window_at_once() {
+        let (mut c, now) = camera();
+        c.still = true;
+        let (a, b) = ([100.0, 100.0, 600.0, 500.0], [1300.0, 200.0, 560.0, 700.0]);
+        c.acted(click(300.0, 300.0, Some((1, a))), UNIT, now);
+        assert_eq!(c.view(now), c.fit(a, PAD * UNIT));
+        c.acted(click(1500.0, 500.0, Some((2, b))), UNIT, now + ms(1000));
+        assert_eq!(c.view(now + ms(1000)), c.fit(b, PAD * UNIT));
+    }
+
+    #[test]
+    fn windows_that_keep_coming_do_not_keep_it_in() {
+        let (mut c, now) = camera();
+        let (a, b, d) = ([100.0, 100.0, 600.0, 500.0], [1300.0, 200.0, 560.0, 700.0], [700.0, 600.0, 500.0, 400.0]);
+        c.acted(click(300.0, 300.0, Some((1, a))), UNIT, now);
+        // Within 4 s of the action: gone in on, for 4 s from then.
+        c.front_changed(2, b, UNIT, now + ms(3000));
+        c.tick(now + ms(3000) + OUT + BETWEEN);
+        // Later than 4 s after the action: nothing.
+        c.front_changed(3, d, UNIT, now + ms(5000));
+        c.tick(now + ms(5000));
+        assert_eq!(c.view(now + ms(6900)), c.fit(b, PAD * UNIT));
+        c.tick(now + ms(7000));
+        assert_eq!(c.view(now + ms(7000) + OVERVIEW), c.whole());
+    }
+
+    #[test]
+    fn the_person_zooms_and_turns_what_they_see() {
+        let (mut c, now) = camera();
+        let b = [1300.0, 200.0, 560.0, 700.0];
+        // It has just begun to go in: what shows is still all of the desktop, and a notch out leaves it so.
+        c.acted(click(1500.0, 500.0, Some((2, b))), UNIT, now);
+        c.wheel((0.5, 0.5), -1, now + ms(20));
+        assert_eq!((c.mode, c.view(now + ms(20) + WHEEL)), (Mode::Hand, c.whole()));
+        // Their own notches add up, also while the one before still moves.
+        c.wheel((0.5, 0.5), 1, now + ms(100));
+        c.wheel((0.5, 0.5), 1, now + ms(120));
+        assert!((c.zoom(now + ms(1000)) - NOTCH * NOTCH).abs() < 0.01, "{}", c.zoom(now + ms(1000)));
+
+        // On its way back out it still shows the window large: a double click there is "all", not "follow".
+        let (mut c, now) = camera();
+        c.acted(click(1500.0, 500.0, Some((2, b))), UNIT, now);
+        c.tick(now + IDLE);
+        c.toggle(None, UNIT, now + IDLE + ms(100));
+        assert_eq!(c.mode, Mode::All);
+
+        // "Follow" pressed while it follows changes nothing: it still goes back out.
+        let (mut c, now) = camera();
+        c.acted(click(1500.0, 500.0, Some((2, b))), UNIT, now);
+        c.set_follow(true, now + ms(500));
+        c.tick(now + IDLE);
+        assert_eq!(c.view(now + IDLE + OVERVIEW), c.whole());
+        // From the person's own zoom: following again, it goes back out when nothing is done.
+        c.wheel((0.5, 0.5), 3, now + ms(6000));
+        c.set_follow(true, now + ms(7000));
+        c.tick(now + ms(7000) + IDLE);
+        assert_eq!((c.mode, c.view(now + ms(7000) + IDLE + OVERVIEW)), (Mode::Follow, c.whole()));
     }
 
     #[test]
