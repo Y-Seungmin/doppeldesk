@@ -291,7 +291,7 @@ fn main() {
             }
             ran_batch(&mut ctl_done, c.viewer, c.seq);
             let (holder, token) = turns.holder();
-            let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token };
+            let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held() };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
         }
         std::thread::sleep(Duration::from_millis(10));

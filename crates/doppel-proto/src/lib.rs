@@ -172,7 +172,68 @@ pub struct ControlAck {
     pub holder: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub token: u64,
+    /// The batch began a drag on a window's frame (`DragLive`): the window it holds. The viewer draws where the
+    /// window is going at once; the picture shows it there a moment later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
 }
+
+/// A window held by its frame for a drag: where it was when the drag began (x, y, w, h), by which part it is held
+/// (what WM_NCHITTEST calls it), how far its borders may size it (`dragged`'s limits), and how far inside its
+/// rectangle the frame that shows is (left, top, right, bottom).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Held {
+    pub start: [i32; 4],
+    pub part: isize,
+    pub limits: [i32; 4],
+    #[serde(default)]
+    pub inset: [i32; 4],
+}
+
+impl Held {
+    /// The frame that shows (left, top, right, bottom) once the pointer is (dx, dy) from where the drag began.
+    pub fn shows(&self, dx: i32, dy: i32) -> Option<[i32; 4]> {
+        let [x, y, w, h] = dragged(self.start, self.part, dx, dy, self.limits)?.map(i64::from);
+        let [l, t, r, b] = self.inset.map(i64::from);
+        let fit = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        Some([fit(x + l), fit(y + t), fit(x + w - r), fit(y + h - b)])
+    }
+}
+
+/// Where a window at `at` (x, y, w, h) is after its frame's `part` was dragged by (dx, dy): the title bar moves
+/// it, a border or corner sizes it, never past `limits` (the least width and height, the most width and height).
+/// None for a part that is not dragged this way.
+pub fn dragged(at: [i32; 4], part: isize, dx: i32, dy: i32, limits: [i32; 4]) -> Option<[i32; 4]> {
+    // Which of its edges go with the pointer: left, top, right, bottom.
+    let (l, t, r, b) = match part {
+        2 => (1, 1, 1, 1),  // HTCAPTION
+        10 => (1, 0, 0, 0), // HTLEFT
+        11 => (0, 0, 1, 0), // HTRIGHT
+        12 => (0, 1, 0, 0), // HTTOP
+        13 => (1, 1, 0, 0), // HTTOPLEFT
+        14 => (0, 1, 1, 0), // HTTOPRIGHT
+        15 => (0, 0, 0, 1), // HTBOTTOM
+        16 => (1, 0, 0, 1), // HTBOTTOMLEFT
+        17 => (0, 0, 1, 1), // HTBOTTOMRIGHT
+        _ => return None,
+    };
+    let [x, y, w, h] = at.map(i64::from);
+    let [min_w, min_h, max_w, max_h] = limits.map(i64::from);
+    let (dx, dy) = (dx as i64, dy as i64);
+    let (mut left, mut top, mut right, mut bottom) = (x + l * dx, y + t * dy, x + w + r * dx, y + h + b * dy);
+    // The edge that was dragged stops where the window would get too small or too big; the other one stays.
+    if l != r {
+        let w = (right - left).clamp(min_w, max_w.max(min_w));
+        if l == 1 { left = right - w } else { right = left + w }
+    }
+    if t != b {
+        let h = (bottom - top).clamp(min_h, max_h.max(min_h));
+        if t == 1 { top = bottom - h } else { bottom = top + h }
+    }
+    let fit = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    Some([fit(left), fit(top), fit(right - left), fit(bottom - top)])
+}
+
 
 /// Bytes for `ctl.json` (always [`INBOX_LEN`] long); an error if the batch does not fit.
 pub fn encode_control(c: &Control) -> Result<Vec<u8>, String> {
@@ -801,7 +862,7 @@ mod tests {
         let old: ControlAck = serde_json::from_str(r#"{"seq":7}"#).unwrap();
         assert_eq!(old, ControlAck { seq: 7, ..Default::default() });
         assert_eq!((old.viewer, old.holder, old.token), (0, 0, 0), "an older guest names no viewer and no holder");
-        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()), viewer: 3, holder: 3, token: 99 };
+        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()), viewer: 3, holder: 3, token: 99, held: None };
         assert_eq!(serde_json::from_str::<ControlAck>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
     }
 
@@ -829,6 +890,22 @@ mod tests {
         let json = serde_json::to_string(&second).unwrap();
         assert!(json.contains(r#""second":true"#) && serde_json::from_str::<Action>(&json).unwrap() == second);
         assert!(!serde_json::to_string(&r.action).unwrap().contains("second"));
+    }
+
+    #[test]
+    fn a_held_window_is_told_with_the_answer_and_drawn_where_it_goes() {
+        let held = Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7] };
+        let a = ControlAck { seq: 9, held: Some(held), ..Default::default() };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<ControlAck>(&json).unwrap(), a);
+        // An answer without one is written as before.
+        assert!(!serde_json::to_string(&ControlAck { seq: 9, ..Default::default() }).unwrap().contains("held"));
+        // The frame that shows, moved with the pointer; by a border, only that edge.
+        assert_eq!(held.shows(30, -40), Some([137, 60, 923, 653]));
+        let by_left = Held { part: 10, limits: [300, 40, 1000, 700], ..held };
+        assert_eq!(by_left.shows(50, 99), Some([157, 100, 893, 693]));
+        assert_eq!(by_left.shows(5000, 0), Some([607, 100, 893, 693]), "it stops at the window's least width");
+        assert_eq!(Held { part: 1, ..held }.shows(5, 5), None);
     }
 
     #[test]

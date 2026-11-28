@@ -191,40 +191,6 @@ pub fn frame_click(h: HWND, part: isize, double: bool) -> Option<Result<(), Stri
     Some(command.map_or(Ok(()), |sc| syscommand(h, sc)))
 }
 
-/// Where a window at `at` (x, y, w, h) is after its frame's `part` was dragged by (dx, dy): the title bar moves
-/// it, a border or corner sizes it, never past `limits` (the least width and height, the most width and height).
-/// None for a part that is not dragged this way.
-fn dragged(at: [i32; 4], part: isize, dx: i32, dy: i32, limits: [i32; 4]) -> Option<[i32; 4]> {
-    // Which of its edges go with the pointer: left, top, right, bottom.
-    let (l, t, r, b) = match part {
-        2 => (1, 1, 1, 1),  // HTCAPTION
-        10 => (1, 0, 0, 0), // HTLEFT
-        11 => (0, 0, 1, 0), // HTRIGHT
-        12 => (0, 1, 0, 0), // HTTOP
-        13 => (1, 1, 0, 0), // HTTOPLEFT
-        14 => (0, 1, 1, 0), // HTTOPRIGHT
-        15 => (0, 0, 0, 1), // HTBOTTOM
-        16 => (1, 0, 0, 1), // HTBOTTOMLEFT
-        17 => (0, 0, 1, 1), // HTBOTTOMRIGHT
-        _ => return None,
-    };
-    let [x, y, w, h] = at.map(i64::from);
-    let [min_w, min_h, max_w, max_h] = limits.map(i64::from);
-    let (dx, dy) = (dx as i64, dy as i64);
-    let (mut left, mut top, mut right, mut bottom) = (x + l * dx, y + t * dy, x + w + r * dx, y + h + b * dy);
-    // The edge that was dragged stops where the window would get too small or too big; the other one stays.
-    if l != r {
-        let w = (right - left).clamp(min_w, max_w.max(min_w));
-        if l == 1 { left = right - w } else { right = left + w }
-    }
-    if t != b {
-        let h = (bottom - top).clamp(min_h, max_h.max(min_h));
-        if t == 1 { top = bottom - h } else { bottom = top + h }
-    }
-    let fit = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    Some([fit(left), fit(top), fit(right - left), fit(bottom - top)])
-}
-
 /// The least and the most the borders of `h` may size it to (width, height, width, height), in screen pixels: what
 /// the window itself says (WM_GETMINMAXINFO, as Windows asks it while a person sizes it). A window asked to be
 /// smaller than its least keeps its size and takes only the new place: dragged by its left border past that, it
@@ -276,9 +242,25 @@ impl Pull {
     /// A drag begins on `part` of the frame of the top-level window `h`, which comes to the front, once. None:
     /// not a part a window is dragged by (`dragged`); drag in the client area as usual.
     pub fn begin(h: HWND, part: isize) -> Option<Pull> {
-        dragged([0; 4], part, 0, 0, ANY_SIZE)?;
+        doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
         raise(h);
         Some(Pull { h: h.0 as usize, part, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) } })
+    }
+
+    /// What a viewer needs to draw where the window is going before the picture shows it there: none for a
+    /// window that stays as it is (maximized).
+    pub fn held(&self) -> Option<doppel_proto::Held> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        let h = HWND(self.h as *mut _);
+        if state(h) != "normal" {
+            return None;
+        }
+        // The frame that shows is inside the window's rectangle: its sizing borders are not drawn.
+        let mut shows = RECT::default();
+        let got = unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut shows as *mut _ as _, size_of::<RECT>() as u32) }.is_ok();
+        let [x, y, w, hgt] = self.start;
+        let inset = if got { [shows.left - x, shows.top - y, x + w - shows.right, y + hgt - shows.bottom].map(|v| v.clamp(0, 64)) } else { [0; 4] };
+        Some(doppel_proto::Held { start: self.start, part: self.part, limits: self.limits, inset })
     }
 
     /// The pointer is (dx, dy) from where the drag began: the window is moved or sized to there (Windows' own
@@ -288,7 +270,7 @@ impl Pull {
         if !unsafe { IsWindow(Some(h)) }.as_bool() {
             return Err(format!("{}the window that was dragged is gone", crate::windows_list::NOTHING_DONE));
         }
-        let (was, Some(want)) = (rect(h), dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
+        let (was, Some(want)) = (rect(h), doppel_proto::dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
         if state(h) != "normal" || want == was {
             return Ok(());
         }
@@ -525,7 +507,7 @@ mod tests {
     #[test]
     fn a_drag_on_the_frame_moves_or_sizes_the_window() {
         let at = [100, 100, 800, 600];
-        let dragged = |at, part, dx, dy| super::dragged(at, part, dx, dy, [120, 40, 1000, 700]);
+        let dragged = |at, part, dx, dy| doppel_proto::dragged(at, part, dx, dy, [120, 40, 1000, 700]);
         assert_eq!(dragged(at, 2, 30, -40), Some([130, 60, 800, 600])); // the title bar: moved, same size
         assert_eq!(dragged(at, 11, 50, 99), Some([100, 100, 850, 600])); // right border: only wider
         assert_eq!(dragged(at, 10, 50, 99), Some([150, 100, 750, 600])); // left border: its right edge stays
@@ -540,8 +522,8 @@ mod tests {
         assert_eq!(dragged(at, 10, -5000, 0), Some([-100, 100, 1000, 600]));
         assert_eq!(dragged(at, 17, 5000, 5000), Some([100, 100, 1000, 700]));
         // Moving does not size: a window that is outside its own limits keeps its size.
-        assert_eq!(super::dragged([0, 0, 50, 20], 2, 7, 7, [120, 40, 1000, 700]), Some([7, 7, 50, 20]));
-        assert_eq!(super::dragged([0, 0, 50, 20], 15, 0, 100, [120, 40, 1000, 700]), Some([0, 0, 50, 120]), "only the side that is sized");
+        assert_eq!(doppel_proto::dragged([0, 0, 50, 20], 2, 7, 7, [120, 40, 1000, 700]), Some([7, 7, 50, 20]));
+        assert_eq!(doppel_proto::dragged([0, 0, 50, 20], 15, 0, 100, [120, 40, 1000, 700]), Some([0, 0, 50, 120]), "only the side that is sized");
         assert!(dragged(at, 2, i32::MAX, i32::MIN).is_some());
         // The client area and the buttons are not dragged this way.
         for part in [1, 8, 9, 20, 0, -1] {

@@ -338,6 +338,13 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
 type Pulled = ((i32, i32), Option<crate::window_ctl::Pull>);
 static PULL: Mutex<Option<Pulled>> = Mutex::new(None);
 
+/// The window a drag just began to hold, for the answer to the viewer that sent it (`ControlAck::held`).
+static HELD: Mutex<Option<doppel_proto::Held>> = Mutex::new(None);
+
+pub fn take_held() -> Option<doppel_proto::Held> {
+    HELD.lock().unwrap().take()
+}
+
 /// No drag is being made any more: other input came.
 pub fn forget_pull() {
     *PULL.lock().unwrap() = None;
@@ -359,7 +366,9 @@ pub fn drag_live(from: (i32, i32), to: (i32, i32), part: doppel_proto::DragPart)
             return Err(why.replacen("nothing was clicked", "nothing was dragged", 1));
         }
         *LAST_CLICK.lock().unwrap() = target.0 as usize;
-        *pull = Some((from, crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1))));
+        let held = crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1));
+        *HELD.lock().unwrap() = held.as_ref().and_then(|held| held.held());
+        *pull = Some((from, held));
     }
     let Some((_, window)) = pull.as_ref().filter(|(began, _)| *began == from) else {
         *pull = None;

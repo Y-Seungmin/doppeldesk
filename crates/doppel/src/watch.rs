@@ -150,6 +150,19 @@ struct Ctl {
     /// The button of the click that was passed on last, until another press: only then is a double-click
     /// message the second press of a double click the agent desktop has the first click of.
     clicked: Option<Button>,
+    /// Where the window of a drag that just ended was left (the frame that shows), and when: drawn a moment
+    /// longer, until the picture shows the window there.
+    left: Option<([i32; 4], Instant)>,
+}
+
+/// How long the outline of a dragged window stays after the release: about as long as the picture is behind.
+const OUTLINE_STAYS: Duration = Duration::from_millis(250);
+
+/// Where the frame of the window a drag holds is now (left, top, right, bottom on the agent desktop), by what
+/// the guest told of it: drawn at once, since the picture shows the window there only a moment later (said in
+/// the third test together, 2026-11-28: "like sound that is late for the video").
+fn outline(held: Option<doppel_proto::Held>, at: (i32, i32), to: (i32, i32)) -> Option<[i32; 4]> {
+    held?.shows(to.0.saturating_sub(at.0), to.1.saturating_sub(at.1))
 }
 
 /// Whether a double-click message of `button` is sent as the second press of a double click: only when the
@@ -334,6 +347,7 @@ fn pass(s: &mut State, a: Action) {
 fn capture_lost(s: &mut State) -> bool {
     let Some((_, at, _, _, Some(last))) = s.ctl.press else { return false };
     s.ctl.press = None;
+    s.ctl.left = outline(s.ctl.say.held, at, last).map(|r| (r, Instant::now()));
     pass(s, Action::DragLive { from_x: at.0, from_y: at.1, to_x: last.0, to_y: last.1, part: DragPart::End });
     true
 }
@@ -456,9 +470,12 @@ fn hand_back_on_close(s: &mut State) {
     let until = Instant::now() + Duration::from_millis(500);
     // Not ended by an error: the batch before may be answered with one (a click on a blocked window), and the
     // hand-back goes out with the next tick all the same; one that could not be written is tried again.
-    while s.ctl.say.release && Instant::now() < until {
+    // Until the guest has answered it, not only until it is written: the window was gone 40 ms after the close
+    // and the agent, let in "at once", was refused once in eight times (measured 2026-11-28: the guest had not
+    // read the hand-back yet).
+    while (s.ctl.say.release || s.ctl.outstanding.is_some()) && Instant::now() < until {
         control_tick(s);
-        if s.ctl.say.release {
+        if s.ctl.say.release || s.ctl.outstanding.is_some() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -711,6 +728,8 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.agent = style;
         s.agent_dir = dir;
     }
+    let outlined = s.ctl.left.take_if(|(_, t)| t.elapsed() > OUTLINE_STAYS).is_some() || s.ctl.left.is_some();
+    let changed = changed || outlined;
     let gliding = now - s.glide_start < GLIDE + Duration::from_millis(GHOSTS[0].0 + 40);
     let ringing = s.ring.is_some_and(|(_, t)| now < t + RING + Duration::from_millis(40));
     let locked = s.lock.is_some_and(|(_, _, t)| now < t + LOCK_HOLD + LOCK_FADE + Duration::from_millis(40));
@@ -841,6 +860,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     // A drag that was passed on while it was made ends where the pointer is.
                     (Some(last), _) => {
                         let to = to_agent_near(s, hwnd, x, y).unwrap_or(last);
+                        s.ctl.left = outline(s.ctl.say.held, at, to).map(|r| (r, Instant::now()));
                         Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part: DragPart::End }
                     }
                     // A click is sent on release; a press that moved more than a few pixels is a drag.
@@ -867,6 +887,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let Some(part) = drag_part(passed, (x - x0).abs() + (y - y0).abs() > 4, to) else { return false };
             if let Some(press) = s.ctl.press.as_mut() {
                 press.4 = Some(to);
+            }
+            if part == DragPart::Begin {
+                // The window of the drag before is not this one's: none until the guest tells.
+                (s.ctl.say.held, s.ctl.left) = (None, None);
             }
             ctl(s, Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part });
             true
@@ -1041,6 +1065,24 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
                 let op = SelectObject(dc, pen.into());
                 let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 let _ = windows::Win32::Graphics::Gdi::Rectangle(dc, pr.left - 3, pr.top - 3, pr.right + 3, pr.bottom + 3);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                let _ = DeleteObject(pen.into());
+            }
+            // The window a drag holds, where it is going: the picture follows a moment later.
+            let going = match s.ctl.press {
+                Some((_, at, _, _, Some(to))) => outline(s.ctl.say.held, at, to),
+                _ => s.ctl.left.map(|(r, _)| r),
+            };
+            if let Some([l, tp, r, b]) = going {
+                let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
+                let pen = CreatePen(PS_SOLID, 2, rgb(colour));
+                let op = SelectObject(dc, pen.into());
+                let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                let clip = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                windows::Win32::Graphics::Gdi::IntersectClipRect(dc, pr.left, pr.top, pr.right, pr.bottom);
+                let _ = windows::Win32::Graphics::Gdi::Rectangle(dc, a.0, a.1, z.0, z.1);
+                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, clip);
                 SelectObject(dc, ob);
                 SelectObject(dc, op);
                 let _ = DeleteObject(pen.into());
@@ -1436,6 +1478,16 @@ mod tests {
         for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
             assert_eq!(frame_len(w, h), None, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn the_outline_of_a_dragged_window_goes_with_the_pointer() {
+        let held = doppel_proto::Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7] };
+        assert_eq!(outline(Some(held), (300, 110), (300, 110)), Some([107, 100, 893, 693]));
+        assert_eq!(outline(Some(held), (300, 110), (350, 90)), Some([157, 80, 943, 673]));
+        // Not told yet which window the drag holds (or it holds none): nothing is drawn.
+        assert_eq!(outline(None, (300, 110), (350, 90)), None);
+        assert!(outline(Some(held), (i32::MIN, 0), (i32::MAX, 0)).is_some());
     }
 
     #[test]
