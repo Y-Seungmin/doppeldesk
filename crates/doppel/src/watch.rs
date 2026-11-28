@@ -1636,10 +1636,13 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let outlined = s.ctl.left.take_if(|(_, t)| t.elapsed() > OUTLINE_STAYS).is_some() || s.ctl.left.is_some();
     // The bar of a control that just began goes away by itself.
     let bar = control_bar(&s.ctl, now);
-    let changed = changed || outlined || std::mem::replace(&mut s.ctl.bar, bar) != bar;
+    // (What is as it was drawn is kept in every tick, also in one that draws anyway: what goes away in a
+    // later tick is seen to go.)
+    let bar_changed = std::mem::replace(&mut s.ctl.bar, bar) != bar;
     // The toast is there or gone at once where nothing moves: drawn anew when its time is over.
     let toast = s.mv.toast.filter(|t| now.saturating_duration_since(*t) < TOAST_STAYS).is_some();
-    let changed = changed || std::mem::replace(&mut s.toasted, toast) != toast;
+    let toast_changed = std::mem::replace(&mut s.toasted, toast) != toast;
+    let changed = changed || outlined || bar_changed || toast_changed;
     settle(s, now);
     // What goes on and on, drawn with this timer: the ring that turns and the light that comes and goes
     // while the session is not heard from, the rings of the screen that waits for a session, the ring from
@@ -2305,9 +2308,9 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         let rows: Vec<look::Row> = s
             .log
             .iter()
-            // One more than fit: while a new row makes room for itself the last one is still there, going
+            // More than fit: while new rows make room for themselves the last ones are still there, going
             // under the line below (the rows are cut there).
-            .take(look::rows_shown(&l) + 1)
+            .take(look::rows_drawn(&l, s.log.iter().map(|(_, t)| mv::age(Some(*t), now))))
             .map(|(event, t)| {
                 let (sign, what, detail) = row_of(event);
                 look::Row { sign, what, detail, when: ago(t.elapsed()), age: mv::age(Some(*t), now) }

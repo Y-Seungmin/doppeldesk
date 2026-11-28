@@ -662,6 +662,16 @@ const ROW: f32 = 50.0;
 const ROWS_FROM: f32 = 41.5;
 const LOG_FOOT: f32 = 43.0;
 
+/// How long a new row of the log takes to make room for itself, in seconds.
+const ROW_GROWS: f32 = 0.26;
+
+/// How many rows of the log are drawn, of rows as old as `ages` says (the newest first, in seconds): those
+/// that show, and one more for each that still makes room for itself (at least one). Meanwhile the last
+/// ones are still there, going under the line below, where the rows are cut.
+pub fn rows_drawn(l: &Layout, ages: impl Iterator<Item = f32>) -> usize {
+    rows_shown(l) + ages.take_while(|age| *age < ROW_GROWS).count().max(1)
+}
+
 /// How many rows of the log show (the last of them may be cut by the line under them).
 pub fn rows_shown(l: &Layout) -> usize {
     let room = (l.side.bottom - l.side.top) as f32 - (ROWS_FROM + LOG_FOOT) * l.k;
@@ -692,7 +702,7 @@ pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot:
     // How much the rows above are not yet as high as they will be.
     let mut short = 0.0f32;
     for (i, r) in rows.iter().enumerate() {
-        let grown = came(r.age, 0.0, 0.26);
+        let grown = came(r.age, 0.0, ROW_GROWS);
         let top = at.top + px(k, ROWS_FROM + ROW * i as f32) - short.round() as i32;
         short += ROW * k * (1.0 - grown);
         let whole = RECT { left: at.left + edge, top, right: at.right, bottom: top + px(k, ROW) };
@@ -823,6 +833,11 @@ mod tests {
         assert_eq!((l.side.left, l.side.right, l.scr.left, l.scr.right), (870, 1160, 0, 870));
         assert_eq!((l.room.left, l.room.top, l.room.right, l.room.bottom), (15, 59, 855, 639));
         assert_eq!(rows_shown(&l), 11, "610 high, less 41.5 above the rows and 43 under them, in rows of 50: ten and a part");
+        // One more is drawn, and one for each row that still makes room for itself: two that came one after
+        // the other push two of the old ones down at once.
+        assert_eq!(rows_drawn(&l, [5.0, 9.0].into_iter()), 12);
+        assert_eq!(rows_drawn(&l, [0.1, 5.0].into_iter()), 12);
+        assert_eq!(rows_drawn(&l, [0.05, 0.1, 5.0, 0.0].into_iter()), 13);
         // A window narrower than 760 has no log: the picture's part is all of the body.
         let narrow = layout(RECT { left: 0, top: 0, right: 759, bottom: 688 }, 1.0);
         assert_eq!((narrow.side.left, narrow.side.right, narrow.scr.right, narrow.room.right), (759, 759, 759, 744));
