@@ -185,7 +185,7 @@ What was run, on 28 November 2026 on the hidden desktop: one task each, in an em
 session, open Character Map, list the windows, take a screenshot and say what is on it, read the controls, click a
 character and the Select button, read the field back, stop the session.
 
-| Client | Version | Model | Tool calls | Failed | Time | Run with |
+| Client | Version | Model | Tool calls | Failed | Time | Run with (the task's text, which each takes as well, left out) |
 |---|---|---|---|---|---|---|
 | Codex | 0.172.0 | its default | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
 | Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`, `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, `agent -p --trust` |
