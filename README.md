@@ -189,7 +189,7 @@ character and the Select button, read the field back, stop the session.
 |---|---|---|---|---|---|---|
 | Codex | 0.172.0 | its default | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
 | Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`, `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, `agent -p --trust` |
-| GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --additional-mcp-config @file --allow-tool doppeldesk` |
+| GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --additional-mcp-config '@file' --allow-tool doppeldesk` |
 | Antigravity CLI | 1.5.18 | its default | 9 | 0 | 124 s | `agy -p --settings file`, the file allowing `mcp(doppeldesk/*)` |
 | Pi | 1.5.2 | claude-opus-4-8 | 11 | 1 | 65 s | `pi -p --approve` |
 | OpenCode | 2.3.0 | claude-opus-4-8 | 11 | 2 | 50 s | `opencode run --standalone -m anthropic/claude-opus-4-8` |
@@ -197,10 +197,11 @@ character and the Select button, read the field back, stop the session.
 | Kiro CLI | 3.7.0 | its default | 9 | 0 | 56 s | `kiro-cli chat --no-interactive --trust-tools=` the 18 tools as `@doppeldesk/<tool>` |
 
 The five failed calls were the agents' own and each was put right at the next call: four asked for the window by
-its English name, "Character Map", on a Korean Windows where it is "문자표" (the answer names the window that is
-there), and one gave `launch` a `path` where it takes `command`. The field was read back right in every run. The
+its English name, "Character Map", on a Korean Windows where it is "문자표" (the answer says no window has
+that title), and one gave `launch` a `path` where it takes `command`. The field was read back right in every run. The
 screenshot needs a model that takes pictures: OpenCode with the free model it started with ran the task by the
-controls alone and said "Cannot read image (this model does not support image input)". One short task each: it says
+controls alone and said "Cannot read image (this model does not support image input)". In that folder
+`opencode mcp list` said "No MCP servers configured" while the run used the server from its `opencode.jsonc`. One short task each: it says
 the tools are reached and their pictures read, not how well each agent does longer work.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
