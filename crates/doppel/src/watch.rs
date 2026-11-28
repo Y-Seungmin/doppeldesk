@@ -628,7 +628,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.sources.sort_by_key(|x| asking(&x.dir));
         }
         let r = client(hwnd);
-        let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true };
+        let v = View { beat: s.beat, viewer: s.viewer, width: (r.right - r.left).max(64) as u32, height: (r.bottom - r.top - BAR).max(64) as u32, jpeg: true, crop: None };
         for src in &s.sources {
             crate::view::beat_into(&src.dir, true, s.viewer, &encode_view(&v));
         }

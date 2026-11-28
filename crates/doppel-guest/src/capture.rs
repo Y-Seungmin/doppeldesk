@@ -5,7 +5,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use doppel_proto::{WINDOWS_MAX, WinKind, WinRect, clamp_rect};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACKNESS, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -65,7 +66,11 @@ fn grab() -> windows::core::Result<(u32, u32, Vec<u8>)> {
 /// `for_viewers`: the pictures the viewer loop takes one after another. Only there a window that came out black
 /// is not drawn again for a while (`still_blank`). A picture the agent asked for, or one `wait_for` compares,
 /// draws every window every time: a window that was black a moment ago may be moving now.
-fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+///
+/// With the picture: the windows that were drawn into it, front to back, each where it was drawn (`Live::windows`).
+/// Taken here and not from a listing of its own, which could differ from the picture: a window left out as
+/// black, a class that is not pictured, a window nothing can be seen of.
+fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
     // Nothing here is shared with another thread: a window that hangs in PrintWindow holds up this picture only.
     KEPT.with_borrow_mut(|Kept { canvas, scratch, blank, silent }| unsafe {
@@ -80,35 +85,17 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
         // rect includes the invisible resize border; only the frame is copied), and whether it hides what is
         // behind it (a layered window may be see-through).
         let mut plan = Vec::new();
+        let mut kinds = Vec::new();
         for hwnd in windows {
-            if IsIconic(hwnd).as_bool() {
-                continue;
-            }
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
-                continue;
-            }
-            let mut class = [0u16; 64];
-            let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            if not_pictured(&String::from_utf16_lossy(&class[..n])) {
-                continue;
-            }
+            let Some((r, f, solid, kind)) = framed(hwnd) else { continue };
             let rect = [r.left, r.top, r.right, r.bottom];
             forget_moved(blank, hwnd.0 as usize, rect);
             let seen = blank.iter().find(|b| b.0 == hwnd.0 as usize);
             if for_viewers && still_blank(seen.map(|b| (b.1, b.2.elapsed())), rect) {
                 continue;
             }
-            let mut f = r;
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, size_of::<RECT>() as u32);
-            // Only what lies inside the window's rectangle can be copied from its picture: a frame reported
-            // outside it would be counted as covered where nothing is drawn.
-            let f = RECT { left: f.left.max(r.left), top: f.top.max(r.top), right: f.right.min(r.right), bottom: f.bottom.min(r.bottom) };
-            if f.right <= f.left || f.bottom <= f.top {
-                continue;
-            }
-            let solid = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
             plan.push((hwnd, r, f, solid));
+            kinds.push(kind);
         }
         let on_screen = |f: &RECT| [f.left.max(0), f.top.max(0), f.right.min(w), f.bottom.min(h)];
         let frames: Vec<[i32; 4]> = plan.iter().map(|(_, _, f, _)| on_screen(f)).collect();
@@ -117,6 +104,8 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
         let mut black_now = vec![false; plan.len()];
         // The threads found not answering in this picture: a program with several windows is waited for once.
         let mut deaf: Vec<u32> = Vec::new();
+        // The windows that got onto the canvas (the last time it was composed).
+        let mut drawn = vec![false; plan.len()];
         // Twice at most: when a window counted on to hide others did not get onto the canvas, once more with
         // every window drawn.
         loop {
@@ -124,6 +113,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
             FillRect(canvas.dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
             let _ = DeleteObject(brush.into());
             let mut let_down = false;
+            drawn.fill(false);
             for (i, (hwnd, r, f, solid)) in plan.iter().enumerate().rev() {
                 if behind[i] || black_now[i] {
                     continue;
@@ -169,6 +159,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                     SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
                     let mut at = place;
                     DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    drawn[i] = true;
                     continue;
                 }
                 let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
@@ -188,6 +179,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                     Some([x, y, cw, ch]) if (cw, ch) == (fw, fh) => BitBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), x, y, SRCCOPY).is_ok(),
                     Some([x, y, cw, ch]) => StretchBlt(canvas.dc, f.left, f.top, fw, fh, Some(win.dc), x, y, cw, ch, SRCCOPY).as_bool(),
                 };
+                drawn[i] = copied;
                 let_down |= hides && !copied;
             }
             if !let_down {
@@ -195,8 +187,68 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
             }
             behind.fill(false);
         }
-        Ok((w as u32, h as u32, canvas.pixels().to_vec()))
+        let told = plan.iter().zip(&kinds).zip(&drawn).filter(|(_, drawn)| **drawn).filter_map(|(((hwnd, _, f, _), kind), _)| told(*hwnd, f, *kind, (w, h)));
+        Ok((w as u32, h as u32, canvas.pixels().to_vec(), told.take(WINDOWS_MAX).collect()))
     })
+}
+
+/// A picture of the agent desktop (width, height, top-down BGRA) and the windows in it (`Live::windows`).
+pub type Pictured = (u32, u32, Vec<u8>, Vec<WinRect>);
+
+/// A window as it goes into a picture: its rectangle, the frame that shows inside it (the rectangle includes
+/// the invisible resize border), whether it hides what is behind it (a layered window may be see-through), and
+/// its kind. None for one that is not in pictures: minimized, without a size, or a class left out (`not_pictured`).
+unsafe fn framed(hwnd: HWND) -> Option<(RECT, RECT, bool, WinKind)> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if not_pictured(&class) {
+            return None;
+        }
+        let mut f = r;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, size_of::<RECT>() as u32);
+        // Only what lies inside the window's rectangle can be copied from its picture: a frame reported
+        // outside it would be counted as covered where nothing is drawn.
+        let f = RECT { left: f.left.max(r.left), top: f.top.max(r.top), right: f.right.min(r.right), bottom: f.bottom.min(r.bottom) };
+        if f.right <= f.left || f.bottom <= f.top {
+            return None;
+        }
+        let solid = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
+        Some((r, f, solid, WinKind::of_class(&class)))
+    }
+}
+
+/// A window as the viewers are told of it: the part of its frame `f` that is on the screen (`screen`: its width
+/// and height). None when none of it is.
+fn told(hwnd: HWND, f: &RECT, kind: WinKind, screen: (i32, i32)) -> Option<WinRect> {
+    let [x, y, w, h] = clamp_rect([f.left, f.top, f.right.saturating_sub(f.left), f.bottom.saturating_sub(f.top)], [0, 0, screen.0, screen.1])?;
+    Some(WinRect { rect: [x, y, x + w, y + h], id: hwnd.0 as usize as u64, kind })
+}
+
+/// The windows on a screen that is copied as it is (Windows Sandbox), front to back: every shown window with a
+/// frame on the screen, the shell's own among them (its desktop and taskbar).
+fn shown_windows() -> Vec<WinRect> {
+    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let all = crate::windows_list::visible(false).into_iter();
+    all.filter_map(|hwnd| unsafe { framed(hwnd) }.and_then(|(_, f, _, kind)| told(hwnd, &f, kind, screen))).take(WINDOWS_MAX).collect()
+}
+
+/// The part (x, y, w, h) of a top-down BGRA picture `w` pixels wide. The part must lie inside the picture.
+pub fn cut(buf: &[u8], w: u32, [x, y, cw, ch]: [i32; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+    for row in y..y + ch {
+        let start = ((row as u32 * w + x as u32) * 4) as usize;
+        out.extend_from_slice(&buf[start..start + (cw * 4) as usize]);
+    }
+    out
 }
 
 /// Whether the rectangle `r` (left, top, right, bottom) lies wholly inside the union of `covers`. An empty `r` does.
@@ -423,12 +475,12 @@ unsafe fn read_bitmap(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> windows::core::R
 /// Capture, optionally downscale, and write a JPEG to `path`. COM must be initialised on this thread.
 /// The whole agent desktop as top-down BGRA. `hidden`: composed from PrintWindow instead of copied from the screen.
 pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
-    if hidden { grab_windows(false) } else { grab() }
+    if hidden { grab_windows(false).map(|(w, h, px, _)| (w, h, px)) } else { grab() }
 }
 
 /// `grab_screen` for the viewer loop's stream of pictures (see `grab_windows`).
-pub fn grab_screen_for_viewers(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
-    if hidden { grab_windows(true) } else { grab() }
+pub fn grab_screen_for_viewers(hidden: bool) -> windows::core::Result<Pictured> {
+    if hidden { grab_windows(true) } else { grab().map(|(w, h, px)| (w, h, px, shown_windows())) }
 }
 
 /// A part of the screen to return: the rectangle (x, y, w, h, screen pixels) and, when clamping changed it, the one
@@ -495,14 +547,6 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
     Ok(Some(Crop { rect, asked: (rect != asked && region.is_some()).then_some(asked) }))
 }
 
-/// `asked` (x, y, w, h) cut to `bound` (x0, y0, x1, y1); None when nothing of it is inside.
-fn clamp_rect(asked: [i32; 4], bound: [i32; 4]) -> Option<[i32; 4]> {
-    let [x, y, w, h] = asked;
-    let (x0, y0) = (x.max(bound[0]), y.max(bound[1]));
-    let (x1, y1) = (x.saturating_add(w).min(bound[2]), y.saturating_add(h).min(bound[3]));
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
-}
-
 
 /// `hidden`: compose from PrintWindow (hidden desktop) instead of copying the screen (Windows Sandbox). `crop`: only
 /// that rectangle of it (already clamped, see `crop_for`).
@@ -511,12 +555,7 @@ pub fn screenshot_jpeg(path: &Path, scale: f64, quality: u8, hidden: bool, crop:
     let (w, h, buf) = grab_screen(hidden)?;
     let (w, h, buf) = match crop {
         Some([x, y, cw, ch]) if x >= 0 && y >= 0 && cw > 0 && ch > 0 && (x + cw) as u32 <= w && (y + ch) as u32 <= h => {
-            let mut out = Vec::with_capacity((cw * ch * 4) as usize);
-            for row in y..y + ch {
-                let start = ((row as u32 * w + x as u32) * 4) as usize;
-                out.extend_from_slice(&buf[start..start + (cw * 4) as usize]);
-            }
-            (cw as u32, ch as u32, out)
+            (cw as u32, ch as u32, cut(&buf, w, [x, y, cw, ch]))
         }
         // The screen changed size between checking the region and capturing it: no picture rather than the wrong one.
         Some([x, y, cw, ch]) => {
@@ -579,7 +618,7 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
 
 #[cfg(test)]
 mod crop_tests {
-    use super::{BLANK_FOR, Surface, clamp_rect, copy_from, covered, forget_moved, hidden_behind, hides_some, not_pictured, still_blank};
+    use super::{BLANK_FOR, Surface, copy_from, covered, forget_moved, hidden_behind, hides_some, not_pictured, still_blank};
 
     #[test]
     fn only_the_windows_own_picture_is_copied_from() {
@@ -737,12 +776,24 @@ mod crop_tests {
     }
 
     #[test]
-    fn regions_are_cut_to_the_screen() {
-        let screen = [0, 0, 1920, 1200];
-        assert_eq!(clamp_rect([100, 100, 400, 300], screen), Some([100, 100, 400, 300]));
-        assert_eq!(clamp_rect([1800, 1100, 300, 300], screen), Some([1800, 1100, 120, 100]));
-        assert_eq!(clamp_rect([-50, -50, 100, 100], screen), Some([0, 0, 50, 50]));
-        assert_eq!(clamp_rect([2500, 1500, 10, 10], screen), None);
-        assert_eq!(clamp_rect([i32::MAX, 0, i32::MAX, 10], screen), None);
+    fn a_window_is_told_by_the_part_of_its_frame_on_the_screen() {
+        use doppel_proto::{WinKind, WinRect};
+        use windows::Win32::Foundation::{HWND, RECT};
+        let hwnd = HWND(0x1234 as _);
+        let frame = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let told = |f| super::told(hwnd, &f, WinKind::Menu, (1920, 1200));
+        assert_eq!(told(frame(100, 50, 900, 650)), Some(WinRect { rect: [100, 50, 900, 650], id: 0x1234, kind: WinKind::Menu }));
+        assert_eq!(told(frame(-8, -8, 1928, 1208)).map(|w| w.rect), Some([0, 0, 1920, 1200]), "a maximized window's frame is cut to the screen");
+        assert_eq!(told(frame(1900, 1100, 2400, 1500)).map(|w| w.rect), Some([1900, 1100, 1920, 1200]));
+        assert_eq!(told(frame(2000, 0, 2400, 500)), None, "wholly off the screen: not in the picture");
+    }
+
+    #[test]
+    fn a_part_of_a_picture_is_its_own_rows() {
+        // 4 x 3, each pixel numbered by its place.
+        let px: Vec<u8> = (0..12u8).flat_map(|i| [i, i, i, 255]).collect();
+        let part = super::cut(&px, 4, [1, 1, 2, 2]);
+        assert_eq!(part.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>(), [5, 6, 9, 10]);
+        assert_eq!(super::cut(&px, 4, [0, 0, 4, 3]), px);
     }
 }

@@ -384,7 +384,7 @@ pub fn run() -> Result<(), String> {
             last_beat = Instant::now();
             beat += 1;
             refresh(&mut sources, &local, false);
-            let v = View { beat, viewer: viewer_id, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false };
+            let v = View { beat, viewer: viewer_id, width: cols * cell.0, height: (rows - 1) * cell.1, jpeg: false, crop: None };
             for s in &sources {
                 beat_into(&s.dir, false, viewer_id, &encode_view(&v));
             }
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn heartbeat_slots() {
-        let held = |viewer, secs| Some((Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false }), Duration::from_secs(secs)));
+        let held = |viewer, secs| Some((Some(View { beat: 5, viewer, width: 1, height: 1, jpeg: false, crop: None }), Duration::from_secs(secs)));
         let idle = Some((None, Duration::ZERO));
         // Rotate a 4-slot layout so that it begins at the viewer's starting slot.
         let v = 0x1234_5678_9abc_def1_u64;
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(choose_slot(&place(&[(1, idle)]), v, None), Some(at(1))); // unusable slots are skipped
         assert_eq!(choose_slot(&[None, None], v, None), None); // a mailbox from before slots: own file
         assert_eq!(choose_slot(&[held(3, 1), held(4, 1)], v, None), None); // all taken: own file
-        let mine = |s| Some((Some(View { beat: 5, viewer: v, width: 1, height: 1, jpeg: false }), Duration::from_secs(s)));
+        let mine = |s| Some((Some(View { beat: 5, viewer: v, width: 1, height: 1, jpeg: false, crop: None }), Duration::from_secs(s)));
         assert_eq!(choose_slot(&[mine(9), idle], v, Some(0)), Some(0)); // keeps its own (a still beat is ours)
         assert_eq!(choose_slot(&[held(9, 0), idle], v, Some(0)), Some(1)); // another viewer wrote there: it moves on
         assert_eq!(choose_slot(&[held(3, 0), idle], v, Some(0)), Some(1)); // whatever that viewer's id

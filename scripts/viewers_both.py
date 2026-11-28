@@ -6,6 +6,7 @@ import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import Client  # noqa: E402
 from mcp_tools import FORM, form, wait  # noqa: E402
+from PIL import Image  # noqa: E402
 
 results = []
 
@@ -51,6 +52,43 @@ try:
           and os.path.exists(os.path.join(mb, "live-%06d.jpg" % jpg.get("frame", 0))), str({k: jpg.get(k) for k in ("frame", "width", "height", "jpeg")}))
     check("both saw the typing as a new frame", six.get("frame", 0) > (six_first or 0) and jpg.get("frame", 0) > (jpg_first or 0),
           "sixel %s -> %s, jpeg %s -> %s" % (six_first, six.get("frame"), jpg_first, jpg.get("frame")))
+
+    # The window viewer is told the windows in its picture (where each was drawn), the terminal viewer is not.
+    fw = form(c)[0]
+    inside = [w for w in jpg.get("windows", []) if w["rect"][0] >= fw["x"] and w["rect"][1] >= fw["y"] and w["rect"][2] <= fw["x"] + fw["w"]
+              and w["rect"][3] <= fw["y"] + fw["h"] and (w["rect"][2] - w["rect"][0]) * (w["rect"][3] - w["rect"][1]) > 0.9 * fw["w"] * fw["h"]]
+    check("the window viewer is told the form's frame", len(inside) == 1 and inside[0].get("id", 0) > 0 and "kind" not in inside[0], str(jpg.get("windows")))
+    check("the terminal viewer is told no windows", "windows" not in six, str(six.get("windows")))
+
+    # A part of the desktop for the one window viewer that asks: cut to the screen, never made larger, and named.
+    def part(crop, n, also=None):
+        raw = json.dumps({"beat": n, "viewer": 22, "width": 1280, "height": 800, "jpeg": True, "crop": crop}).encode().ljust(256, b" ")
+        with open(os.path.join(mb, "view-jpeg.json"), "r+b") as f:
+            f.write(raw)
+        if also:
+            beat(mb, "view-jpeg-slot0.json", n, also, 640, 400, True)
+
+    def shown(n0, crop, want, also=None):
+        for i in range(8):
+            part(crop, n0 + i, also)
+            time.sleep(0.4)
+            j = live(mb, "live-jpeg.json")
+            if j.get("crop") == want:
+                break
+        size = Image.open(os.path.join(mb, "live-%06d.jpg" % j.get("frame", 0))).size
+        return j, size
+
+    j, size = shown(600, [100, 100, 400, 300], [100, 100, 400, 300])
+    check("a part asked for is sent at its own size", j.get("crop") == [100, 100, 400, 300] and (j.get("width"), j.get("height")) == (400, 300) == size
+          and j.get("screen_width", 0) > 400, str({k: j.get(k) for k in ("crop", "width", "height", "screen_width")}) + " " + str(size))
+    j, size = shown(620, [-50, -50, 200, 200], [0, 0, 150, 150])
+    check("a part is cut to the screen", j.get("crop") == [0, 0, 150, 150] and size == (150, 150), str(j.get("crop")) + " " + str(size))
+    j, size = shown(640, [100000, 0, 10, 10], None)
+    check("a part wholly off the screen is the whole screen", "crop" not in j and size == (j.get("width"), j.get("height")) and size[0] > 400, str(j.get("crop")) + " " + str(size))
+    j, size = shown(660, [100, 100, 400, 300], [100, 100, 400, 300])
+    j, size = shown(680, [100, 100, 400, 300], None, also=23)
+    check("with a second window viewer everyone gets the whole screen", "crop" not in j and size[0] > 400, str(j.get("crop")) + " " + str(size))
+    time.sleep(3.2)  # these two viewers are gone before the next part counts frames
 
     # Two viewers of each kind, each in its own file (as doppel watch / doppel view write them): window viewers get the
     # largest size asked for (they scale down), terminal viewers the smallest (they cannot), and a still screen makes

@@ -268,6 +268,11 @@ pub struct View {
     /// JPEG frames (a window viewer) instead of Sixel (the terminal viewer); see `live_file`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jpeg: bool,
+    /// A window viewer that has zoomed in: only this part of the agent desktop (x, y, w, h in its pixels), fit
+    /// inside `width` x `height` without growing it, so the part stays sharp. The guest cuts it to the screen
+    /// and says what it sent (`Live::crop`); it sends the whole desktop when several window viewers watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[i32; 4]>,
 }
 
 /// The last thing done on the agent desktop, so a viewer can show it: a pointer moving to (x, y), a line of text.
@@ -311,6 +316,61 @@ pub struct Live {
     /// to the person in control, to bring back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub minimized: Vec<Minimized>,
+    /// The windows in the picture, front to back (at most WINDOWS_MAX): on the hidden desktop the ones that
+    /// were drawn into it, each where it was drawn. A window viewer follows the front one and draws its own
+    /// backdrop where none of them is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WinRect>,
+    /// The part of the agent desktop the picture shows (x, y, w, h), when not all of it (`View::crop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[i32; 4]>,
+}
+
+/// A window in the picture: the part of its frame that is on the screen (left, top, right, bottom), a number
+/// that stays the same while it is the same window (its handle; told apart by it, never used to act), and what
+/// kind of window it is.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct WinRect {
+    pub rect: [i32; 4],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "WinKind::is_normal")]
+    pub kind: WinKind,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WinKind {
+    #[default]
+    Normal,
+    Menu,
+    Tooltip,
+}
+
+impl WinKind {
+    fn is_normal(&self) -> bool {
+        *self == WinKind::Normal
+    }
+
+    /// By the window's class: a menu (`#32768`) and a tooltip are Windows' own classes; anything else is a
+    /// window like any other.
+    pub fn of_class(class: &str) -> WinKind {
+        match class {
+            "#32768" => WinKind::Menu,
+            "tooltips_class32" => WinKind::Tooltip,
+            _ => WinKind::Normal,
+        }
+    }
+}
+
+pub const WINDOWS_MAX: usize = 64;
+
+/// `asked` (x, y, w, h) cut to `bound` (x0, y0, x1, y1); None when nothing of it is inside.
+pub fn clamp_rect(asked: [i32; 4], bound: [i32; 4]) -> Option<[i32; 4]> {
+    let [x, y, w, h] = asked;
+    let (x0, y0) = (x.max(bound[0]), y.max(bound[1]));
+    let (x1, y1) = (x.saturating_add(w).min(bound[2]), y.saturating_add(h).min(bound[3]));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// A minimized window as the viewers are told of it: its handle on the agent desktop, its title, cut to
@@ -935,8 +995,42 @@ mod tests {
     }
 
     #[test]
+    fn windows_and_a_crop_are_left_out_when_there_are_none_and_older_files_still_read() {
+        // What a guest and a viewer from before write: read as no windows, no crop.
+        let old: Live = serde_json::from_str(r#"{"frame":3,"width":960,"height":600,"jpeg":true,"session":5}"#).unwrap();
+        assert!(old.windows.is_empty() && old.crop.is_none());
+        assert_eq!(decode_view(br#"{"beat":4,"viewer":7,"width":960,"height":600,"jpeg":true}"#).unwrap().crop, None);
+        // And what is written without them is what was written before.
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("windows") && !json.contains("crop"), "{json}");
+        assert!(!serde_json::to_string(&View { beat: 1, ..Default::default() }).unwrap().contains("crop"));
+        let menu = WinRect { rect: [10, 20, 110, 220], id: 0x1234, kind: WinKind::Menu };
+        let live = Live { windows: vec![WinRect { rect: [0, 0, 800, 600], id: 9, kind: WinKind::Normal }, menu], crop: Some([100, 50, 640, 400]), ..old };
+        let json = serde_json::to_string(&live).unwrap();
+        assert!(json.contains(r#"{"rect":[0,0,800,600],"id":9}"#) && json.contains(r#""kind":"menu""#), "{json}");
+        assert_eq!(serde_json::from_str::<Live>(&json).unwrap(), live);
+        assert_eq!((WinKind::of_class("#32768"), WinKind::of_class("tooltips_class32")), (WinKind::Menu, WinKind::Tooltip));
+        assert_eq!((WinKind::of_class("Chrome_WidgetWin_1"), WinKind::of_class("")), (WinKind::Normal, WinKind::Normal));
+        // A heartbeat with the largest numbers and a crop still fits its file whole.
+        let big = View { beat: u64::MAX, viewer: u64::MAX, width: u32::MAX, height: u32::MAX, jpeg: true, crop: Some([i32::MIN; 4]) };
+        assert!(serde_json::to_vec(&big).unwrap().len() <= VIEW_LEN);
+        assert_eq!(decode_view(&encode_view(&big)), Some(big));
+    }
+
+    #[test]
+    fn regions_are_cut_to_the_screen() {
+        let screen = [0, 0, 1920, 1200];
+        assert_eq!(clamp_rect([100, 100, 400, 300], screen), Some([100, 100, 400, 300]));
+        assert_eq!(clamp_rect([1800, 1100, 300, 300], screen), Some([1800, 1100, 120, 100]));
+        assert_eq!(clamp_rect([-50, -50, 100, 100], screen), Some([0, 0, 50, 50]));
+        assert_eq!(clamp_rect([2500, 1500, 10, 10], screen), None);
+        assert_eq!(clamp_rect([i32::MAX, 0, i32::MAX, 10], screen), None);
+        assert_eq!(clamp_rect([10, 10, 0, 5], screen), None);
+    }
+
+    #[test]
     fn view_round_trip_and_idle() {
-        let v = View { beat: 3, viewer: 77, width: 960, height: 600, jpeg: true };
+        let v = View { beat: 3, viewer: 77, width: 960, height: 600, jpeg: true, crop: None };
         let raw = encode_view(&v);
         assert_eq!(raw.len(), VIEW_LEN);
         assert_eq!(decode_view(&raw), Some(v));

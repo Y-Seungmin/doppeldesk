@@ -149,6 +149,15 @@ fn told_alone(moved: bool, differs: bool, frame: u64) -> bool {
     !moved && differs && frame > 0
 }
 
+/// The part of the screen the window viewers get instead of all of it: what the one viewer asks for when it
+/// watches alone. Several get the whole screen: they share one stream of pictures, and each scales its own.
+fn part_asked(active: &[View], jpeg: bool) -> Option<[i32; 4]> {
+    match active {
+        [only] if jpeg => only.crop,
+        _ => None,
+    }
+}
+
 impl Viewer {
     /// One look for this kind of viewer. True when a picture of the screen was taken (or tried).
     fn tick(&mut self, dir: &Path, hidden: bool) -> bool {
@@ -169,23 +178,30 @@ impl Viewer {
         // Looked at as often as the screen: a window that was minimized or brought back is told with the frame
         // that shows it (below).
         let minimized = if v.jpeg { crate::windows_list::minimized() } else { Vec::new() };
-        let Ok((sw, sh, px)) = capture::grab_screen_for_viewers(hidden) else { return true };
-        let (w, h) = sixel::fit(sw, sh, v.width.max(64), v.height.max(64));
+        let Ok((sw, sh, px, windows)) = capture::grab_screen_for_viewers(hidden) else { return true };
+        let windows = if v.jpeg { windows } else { Vec::new() };
+        // The part asked for, as far as it is on the screen; none of it is: the whole screen.
+        let crop = v.crop.and_then(|c| doppel_proto::clamp_rect(c, [0, 0, sw as i32, sh as i32]));
+        let (pw, ph, px) = match crop {
+            Some(c) => (c[2] as u32, c[3] as u32, capture::cut(&px, sw, c)),
+            None => (sw, sh, px),
+        };
+        let (w, h) = sixel::fit(pw, ph, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
-        (w, h, v.jpeg).hash(&mut hasher);
+        (w, h, v.jpeg, crop).hash(&mut hasher);
         if v.jpeg {
             px.hash(&mut hasher);
         }
-        let small = (!v.jpeg).then(|| sixel::resize(&px, sw, sh, w, h));
+        let small = (!v.jpeg).then(|| sixel::resize(&px, pw, ph, w, h));
         if let Some(s) = &small {
             s.hash(&mut hasher);
         }
         let hash = hasher.finish();
         let moved = hash != self.last_hash;
-        if told_alone(moved, minimized != self.meta.minimized, self.frame) {
-            let before = std::mem::replace(&mut self.meta.minimized, minimized.clone());
+        if told_alone(moved, minimized != self.meta.minimized || windows != self.meta.windows, self.frame) {
+            let before = (std::mem::replace(&mut self.meta.minimized, minimized.clone()), std::mem::replace(&mut self.meta.windows, windows.clone()));
             if !self.write_meta(dir) {
-                self.meta.minimized = before; // try again next time
+                (self.meta.minimized, self.meta.windows) = before; // try again next time
             }
         }
         if !moved {
@@ -195,7 +211,7 @@ impl Viewer {
         let tmp = dir.join(format!(".tmp-{name}"));
         let written = match &small {
             Some(s) => std::fs::write(&tmp, sixel::encode(s, w, h)).is_ok(),
-            None => capture::encode_jpeg(&tmp, sw, sh, &px, (w, h), JPEG_QUALITY).is_ok(),
+            None => capture::encode_jpeg(&tmp, pw, ph, &px, (w, h), JPEG_QUALITY).is_ok(),
         } && std::fs::rename(&tmp, dir.join(&name)).is_ok();
         if !written {
             return true; // try again on the next tick
@@ -206,7 +222,7 @@ impl Viewer {
             let _ = std::fs::remove_file(dir.join(live_file(old, self.jpeg)));
         }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
-        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized };
+        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized, windows, crop };
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };
@@ -271,7 +287,7 @@ impl Viewer {
         let pick = |a: u32, b: u32| if self.jpeg { a.max(b) } else { a.min(b) };
         let first = active.first()?;
         let (width, height) = active.iter().fold((first.width, first.height), |(w, h), v| (pick(w, v.width), pick(h, v.height)));
-        Some(View { beat: 0, viewer: 0, width, height, jpeg: self.jpeg })
+        Some(View { beat: 0, viewer: 0, width, height, jpeg: self.jpeg, crop: part_asked(&active, self.jpeg) })
     }
 
     fn write_meta(&self, dir: &Path) -> bool {
@@ -318,7 +334,22 @@ mod tests {
 
 #[cfg(test)]
 mod told_tests {
-    use super::told_alone;
+    use super::{part_asked, told_alone};
+    use doppel_proto::View;
+
+    #[test]
+    fn a_part_is_sent_only_to_a_window_viewer_that_watches_alone() {
+        let v = |viewer, crop| View { beat: 1, viewer, width: 800, height: 600, jpeg: true, crop };
+        let part = Some([10, 20, 300, 200]);
+        assert_eq!(part_asked(&[v(1, part)], true), part);
+        assert_eq!(part_asked(&[v(1, None)], true), None);
+        // Two window viewers share one stream: the whole screen, whoever asks for a part.
+        assert_eq!(part_asked(&[v(1, part), v(2, None)], true), None);
+        assert_eq!(part_asked(&[v(1, part), v(2, part)], true), None);
+        // The terminal viewer has no parts.
+        assert_eq!(part_asked(&[v(1, part)], false), None);
+        assert_eq!(part_asked(&[], true), None);
+    }
 
     #[test]
     fn minimized_windows_are_told_by_themselves_only_when_the_picture_stays() {
