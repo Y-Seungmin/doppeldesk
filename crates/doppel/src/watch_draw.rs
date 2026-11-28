@@ -105,11 +105,29 @@ pub struct Canvas {
     round: Option<ID2D1StrokeStyle>,
     /// Pixels to one pixel of a 96 DPI screen (the window's DPI / 96): text is drawn that much bigger.
     pub scale: f32,
+    /// How what is drawn is moved, per `group` that is open: its size and its shift (`placed`), those of the
+    /// groups it is in included.
+    moves: std::cell::RefCell<Vec<(f32, (f32, f32))>>,
+}
+
+/// A point as a group draws it: `size` times as far from the origin, then shifted. One group in another:
+/// the inner's move first, then the outer's.
+fn placed(outer: (f32, (f32, f32)), inner: (f32, (f32, f32))) -> (f32, (f32, f32)) {
+    (inner.0 * outer.0, (inner.1.0 * outer.0 + outer.1.0, inner.1.1 * outer.0 + outer.1.1))
+}
+
+/// The move that makes what is drawn `size` times as large about the point `about`, and then shifts it.
+fn about(size: f32, about: (f32, f32), shift: (f32, f32)) -> (f32, (f32, f32)) {
+    (size, (about.0 * (1.0 - size) + shift.0, about.1 * (1.0 - size) + shift.1))
+}
+
+fn matrix((size, (x, y)): (f32, (f32, f32))) -> Matrix3x2 {
+    Matrix3x2 { M11: size, M12: 0.0, M21: 0.0, M22: size, M31: x, M32: y }
 }
 
 /// How many pictures the canvas keeps a bitmap of at a time: each is drawn into a place of its own
 /// (`Canvas::picture`'s `slot`), and stays until another picture is drawn there.
-pub const SLOTS: usize = 12;
+pub const SLOTS: usize = 14;
 
 fn rect(r: RECT) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }
@@ -147,7 +165,7 @@ impl Canvas {
             let hangul = HSTRING::from(if has(HANGUL[0]) { HANGUL[0] } else { HANGUL[1] });
             let joins = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() };
             let round = d2d.CreateStrokeStyle(&joins, None).ok();
-            Ok(Canvas { d2d, dw, target: None, picture: Default::default(), dim: Default::default(), families, hangul, round, scale: 1.0 })
+            Ok(Canvas { d2d, dw, target: None, picture: Default::default(), dim: Default::default(), families, hangul, round, scale: 1.0, moves: Default::default() })
         }
     }
 
@@ -175,6 +193,9 @@ impl Canvas {
                 return false;
             }
             t.BeginDraw();
+            // No group is open: a paint that ended in the middle of one left nothing behind.
+            self.moves.borrow_mut().clear();
+            t.SetTransform(&Matrix3x2::identity());
         }
         true
     }
@@ -233,14 +254,27 @@ impl Canvas {
     /// most `a` dark: boxes one over the other, each a little bigger and fainter, a pixel or two apart so that
     /// no step shows.
     pub fn shadow(&self, r: RECT, radius: f32, spread: f32, down: i32, a: f32) {
+        self.soft(r, radius, spread, down, (0, 0, 0), a);
+    }
+
+    /// Light of the colour `c` round the box `r`, `spread` pixels wide, at most `a` strong: drawn before
+    /// what the box holds, it shows round it only.
+    pub fn glow(&self, r: RECT, radius: f32, spread: f32, c: Rgb, a: f32) {
+        self.soft(r, radius, spread, 0, c, a);
+    }
+
+    fn soft(&self, r: RECT, radius: f32, spread: f32, down: i32, c: Rgb, a: f32) {
         let Some(t) = &self.target else { return };
+        if !(spread > 0.0 && a > 0.0) {
+            return;
+        }
         let steps = shadow_steps(spread);
         for i in 1..=steps {
             let grow = spread * i as f32 / steps as f32;
             let box_ = D2D_RECT_F { left: r.left as f32 - grow, top: r.top as f32 - grow + down as f32, right: r.right as f32 + grow, bottom: r.bottom as f32 + grow + down as f32 };
             // Fainter the farther out: it ends without an edge.
             let part = 2.0 * (1.0 - (i as f32 - 0.5) / steps as f32) / steps as f32;
-            if let Ok(b) = unsafe { t.CreateSolidColorBrush(&colour((0, 0, 0), a * part), None) } {
+            if let Ok(b) = unsafe { t.CreateSolidColorBrush(&colour(c, a * part), None) } {
                 unsafe { t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: box_, radiusX: radius + grow, radiusY: radius + grow }, &b) };
             }
         }
@@ -355,6 +389,40 @@ impl Canvas {
         }
     }
 
+    /// What is drawn until `ungroup` is one thing: `opacity` of it shows (0 to 1), `size` times as large
+    /// about the point `at`, shifted by `shift`. `bounds`: where it is drawn at most, before it is moved.
+    /// A group may be opened in another.
+    pub fn group(&self, bounds: RECT, opacity: f32, size: f32, at: (f32, f32), shift: (f32, f32)) {
+        let Some(t) = &self.target else { return };
+        let mut moves = self.moves.borrow_mut();
+        let now = placed(moves.last().copied().unwrap_or((1.0, (0.0, 0.0))), about(if size.is_finite() && size > 0.0 { size } else { 1.0 }, at, shift));
+        moves.push(now);
+        unsafe {
+            t.SetTransform(&matrix(now));
+            let how = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect(bounds),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 },
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            t.PushLayer(&how, None);
+        }
+    }
+
+    pub fn ungroup(&self) {
+        let Some(t) = &self.target else { return };
+        let mut moves = self.moves.borrow_mut();
+        if moves.pop().is_some() {
+            unsafe {
+                t.PopLayer();
+                t.SetTransform(&matrix(moves.last().copied().unwrap_or((1.0, (0.0, 0.0)))));
+            }
+        }
+    }
+
     /// One line of text laid out in a box `w` x `h`: cut with an ellipsis when it is longer, centred up and
     /// down, and across too when `centre`.
     fn layout(&self, s: &str, font: Font, w: f32, h: f32, centre: bool) -> Option<IDWriteTextLayout> {
@@ -463,6 +531,21 @@ mod tests {
         assert_eq!((p.left, p.top, p.right, p.bottom), (12.0, 22.0, 108.0, 68.0));
         let p = inner(r, 1.0);
         assert_eq!((p.left, p.top, p.right, p.bottom), (10.5, 20.5, 109.5, 69.5));
+    }
+
+    #[test]
+    fn a_group_in_a_group_is_moved_by_both() {
+        let at = |m: (f32, (f32, f32)), p: (f32, f32)| (p.0 * m.0 + m.1.0, p.1 * m.0 + m.1.1);
+        // Half as large about (100, 40): that point stays, one 20 right of it is 10 right of it.
+        let half = about(0.5, (100.0, 40.0), (0.0, 0.0));
+        assert_eq!((at(half, (100.0, 40.0)), at(half, (120.0, 60.0))), ((100.0, 40.0), (110.0, 50.0)));
+        // Shifted only.
+        assert_eq!(at(about(1.0, (7.0, 7.0), (3.0, -4.0)), (10.0, 10.0)), (13.0, 6.0));
+        // The inner group's move first, then the outer's.
+        let both = placed(about(1.0, (0.0, 0.0), (5.0, 0.0)), half);
+        assert_eq!(at(both, (120.0, 60.0)), (115.0, 50.0));
+        let m = matrix(both);
+        assert_eq!((m.M11, m.M22, m.M31, m.M32), (0.5, 0.5, 55.0, 20.0));
     }
 
     #[test]

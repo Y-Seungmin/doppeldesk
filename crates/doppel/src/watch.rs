@@ -11,7 +11,8 @@
 //! (for a sign-in or a robot check the agent leaves to the person), until Ctrl+] again.
 //!
 //! The pointer is drawn in the driving agent's colour with its name beside it (from `agent.txt`, the MCP client's
-//! name): two fading afterimages follow it while it moves, and corner brackets close in on what it is about to click.
+//! name): corner brackets close in on what it is about to click. What comes, goes and moves in the window does
+//! so over a moment (`Motion`, `watch_move`), unless Windows is set to show no animations.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
+    KillTimer, SW_SHOW, SetTimer, ShowWindow, TranslateMessage,
     DestroyWindow, IsWindow, PostMessageW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, w};
@@ -41,6 +42,7 @@ use crate::watch_back as back;
 use crate::watch_cam::{self as cam, Camera};
 use crate::watch_draw::{Canvas, Font, Pixels, Rgb, dimmed};
 use crate::watch_look::{self as look, Bar, Lead, layout, px};
+use crate::watch_move::{self as mv, Shown, Swap};
 use crate::watch_set::{self as set, Backdrop};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -51,10 +53,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_SETTINGCHANGE};
 
-const GLIDE: Duration = Duration::from_millis(280);
-const RING: Duration = Duration::from_millis(500);
-/// How far behind the pointer its two afterimages are.
-const GHOSTS: [(u64, f64); 2] = [(110, 0.22), (55, 0.42)];
+/// How long the pointer takes to where the agent acts, and the ring of a click to go out.
+const GLIDE: Duration = Duration::from_millis(560);
+const RING: Duration = Duration::from_millis(520);
+/// How long, in milliseconds: the picture of a session that begins to show takes to open and its log to
+/// slide in; the screen before it to go; the toast that says so to come or go, and how long it stays; one
+/// backdrop to come over another; the ring of a chosen backdrop to come; a pressed tile to get smaller, and
+/// to get back; the light round a picture that is not heard from to come and go once; the ring from the
+/// status line's dot to go out once.
+const OPENS: u64 = 560;
+const SLIDES: u64 = 380;
+const EMPTY_GOES: u64 = 260;
+const EMPTY_COMES: u64 = 700;
+const TOAST_MOVES: u64 = 320;
+const TOAST_STAYS: Duration = Duration::from_millis(2600);
+const WALL_CROSS: u64 = 420;
+const CHOSEN: u64 = 160;
+const PRESS: u64 = 140;
+const BREATH: u64 = 1600;
+const PING: u64 = 1400;
+/// The timer that looks for news (and draws what goes on and on), and the one that draws what moves: as
+/// often as a screen shows, only while something does.
+const TIMER: usize = 1;
+const TIMER_MOVING: usize = 2;
 /// Corner brackets: they close in from LOCK_EARLY before the pointer arrives, stay for LOCK_HOLD, then fade.
 const LOCK_EARLY: Duration = Duration::from_millis(120);
 const LOCK_CLOSE: Duration = Duration::from_millis(220);
@@ -114,6 +135,9 @@ const SLOT_UNDER: usize = 1;
 const SLOT_WALL: usize = 2;
 const SLOT_TINT: usize = 3;
 const SLOT_TILE: usize = 4;
+/// (The backdrop before, and its tint, while another comes over them.)
+const SLOT_WALL_WAS: usize = 12;
+const SLOT_TINT_WAS: usize = 13;
 
 /// The longest side of the backdrop as it is kept, of its small copy that tints the window, and of a tile
 /// of the settings sheet.
@@ -130,6 +154,157 @@ struct Wall {
     tint: Option<Frame>,
     /// Or a colour, when it is no picture.
     colour: Option<Rgb>,
+}
+
+impl Wall {
+    /// Whether anything is drawn for it.
+    fn shows(&self) -> bool {
+        self.tint.is_some() || self.colour.is_some()
+    }
+}
+
+/// Which tile of the settings sheet is `b`'s.
+fn tile_of(b: &Backdrop) -> usize {
+    match b {
+        Backdrop::Auto => 0,
+        Backdrop::Builtin(i) => 1 + i,
+        Backdrop::File(_) => 5,
+        Backdrop::Colour(_) => 6,
+        Backdrop::None => 7,
+    }
+}
+
+/// What moves in the window by itself, and since when: each thing is drawn by how far along it is
+/// (`watch_move`). `settle` keeps it in step with what is so.
+struct Motion {
+    /// Since when the session on screen shows: its picture opens, its log slides in, its header comes in.
+    opened: Option<Instant>,
+    /// Since when the screen without a session shows; and when it stopped showing, for a session.
+    empty: Option<Instant>,
+    emptied: Option<Instant>,
+    /// Since when the toast shows that says a session opened.
+    toast: Option<Instant>,
+    /// The picture as one of a session that is not heard from; the bar that says so; the bar the agent asks
+    /// with; the map of a desktop the camera is zoomed in on.
+    dim: Shown,
+    unheard: Shown,
+    asks: Shown,
+    map: Shown,
+    /// The settings sheet, and the pictures of one that is going; the switch of the camera in it.
+    sheet: Shown,
+    gone: Option<Tiles>,
+    follows: Shown,
+    /// Whether there is a backdrop; and the one before, while another comes over it, since when.
+    walled: Shown,
+    wall: Option<(Wall, Instant)>,
+    /// The tile that was chosen before, since another is; the tile pressed last, and when.
+    chose: Option<(usize, Instant)>,
+    pressed: Option<(usize, Instant)>,
+    /// What the status line says, and how many actions the line under the log counts.
+    status: Swap<Line>,
+    foot: Swap<u64>,
+}
+
+impl Motion {
+    /// Of a window that opens at `now` with nothing on show: with a backdrop or not, its camera following
+    /// or not.
+    fn new(now: Instant, walled: bool, follows: bool) -> Motion {
+        Motion {
+            opened: None,
+            empty: Some(now),
+            emptied: None,
+            toast: None,
+            dim: Shown::new(false, 420, mv::OUT),
+            unheard: Shown::new(false, 260, mv::OUT),
+            asks: Shown::new(false, 260, mv::OUT),
+            map: Shown::new(false, 260, mv::OUT),
+            sheet: Shown::new(false, 170, mv::OUT),
+            gone: None,
+            follows: Shown::new(follows, 200, mv::OUT),
+            walled: Shown::new(walled, 360, mv::EASE),
+            wall: None,
+            chose: None,
+            pressed: None,
+            status: Swap::new(Line::waiting()),
+            foot: Swap::new(0),
+        }
+    }
+
+    /// Another session shows from `now` on (`said`: with a toast), or none: what was of the one before is
+    /// as it is without one, at once.
+    fn session(&mut self, shows: bool, said: bool, now: Instant) {
+        for shown in [&mut self.dim, &mut self.unheard, &mut self.asks, &mut self.map] {
+            shown.set(false, now, false);
+        }
+        // The screen without a session goes softly when it was really there (not the moment a window
+        // opens on a session that runs already).
+        self.emptied = self.empty.take().filter(|t| shows && now.saturating_duration_since(*t) >= Duration::from_millis(300)).map(|_| now);
+        (self.opened, self.toast) = (shows.then_some(now), (shows && said).then_some(now));
+        if !shows {
+            self.empty = Some(now);
+        }
+    }
+
+    /// Whether anything of it is on its way at `now`: then the window is drawn as often as a screen shows.
+    fn moving(&self, now: Instant) -> bool {
+        let since = |t: Option<Instant>, ms: u64| mv::going(t, now, ms);
+        since(self.opened, OPENS)
+            || since(self.empty, EMPTY_COMES)
+            || since(self.emptied, EMPTY_GOES)
+            || since(self.toast, TOAST_MOVES)
+            || since(self.toast.map(|t| t + TOAST_STAYS), TOAST_MOVES)
+            || [&self.dim, &self.unheard, &self.asks, &self.map, &self.sheet, &self.follows, &self.walled].iter().any(|shown| shown.moving(now))
+            || since(self.wall.as_ref().map(|(_, t)| *t), WALL_CROSS)
+            || since(self.chose.map(|(_, t)| t), CHOSEN)
+            || since(self.pressed.map(|(_, t)| t), 2 * PRESS)
+            || self.status.moving(now)
+            || self.foot.moving(now)
+    }
+}
+
+/// The settings sheet is closed: `softly` (it goes back to its button), or at once.
+fn close_sheet(s: &mut State, softly: bool) {
+    let now = Instant::now();
+    s.mv.gone = s.sheet.take().filter(|_| softly);
+    s.mv.sheet.set(false, now, softly);
+}
+
+/// What moves follows what is so: looked at with every tick, and when the person did something.
+fn settle(s: &mut State, now: Instant) {
+    let (line, asks) = {
+        let asking = asked(s).filter(|_| s.shown.is_some());
+        (status(s, asking), asking.is_some())
+    };
+    // Taking control and handing it back are done with a key: said at once.
+    let softly = line.held == s.mv.status.get().held;
+    s.mv.status.set(line, now, softly);
+    s.mv.foot.set(s.action.as_ref().map_or(0, |(a, _)| a.n), now, true);
+    s.mv.dim.set(s.lost.is_some(), now, true);
+    s.mv.unheard.set(s.lost.is_some(), now, true);
+    s.mv.asks.set(asks && s.lost.is_none(), now, true);
+    s.mv.map.set(s.shown.is_some() && s.cam.zoom(now) > cam::ZOOMED, now, true);
+    // What is over is let go of.
+    if s.mv.toast.is_some_and(|t| !mv::going(Some(t + TOAST_STAYS), now, TOAST_MOVES)) {
+        s.mv.toast = None;
+    }
+    if s.mv.gone.is_some() && !s.mv.sheet.moving(now) {
+        s.mv.gone = None;
+    }
+    if s.mv.wall.as_ref().is_some_and(|(_, t)| !mv::going(Some(*t), now, WALL_CROSS)) {
+        s.mv.wall = None;
+    }
+}
+
+/// Whether the window is to be drawn as often as a screen shows: something in it is on its way.
+fn in_motion(s: &State, now: Instant) -> bool {
+    s.mv.moving(now)
+        || s.cam.moving(now)
+        || mv::going(s.to.is_some().then_some(s.glide_start), now, GLIDE.as_millis() as u64)
+        || s.ring.is_some_and(|(_, t)| now < t + RING + Duration::from_millis(40))
+        || s.lock.is_some_and(|(_, _, t)| now < t + LOCK_HOLD + LOCK_FADE + Duration::from_millis(40))
+        || s.back.is_some_and(|t| now.saturating_duration_since(t) < BACK_FLASH + Duration::from_millis(40))
+        // A new row of the log makes room for itself and is lit a moment.
+        || s.log.front().is_some_and(|(_, t)| mv::going(Some(*t), now, 1100))
 }
 
 /// What is drawn for `b`. A picture that cannot be read (it is gone, or no picture) is the wallpaper of this
@@ -250,7 +425,14 @@ fn choose(s: &mut State, hwnd: HWND, b: Backdrop) {
         s.plain = c;
     }
     set::set_backdrop(&b);
-    s.wall = wall_of(&s.wic, &b);
+    // The one before stays under it while it comes; the ring goes from that one's tile to this one's.
+    let now = Instant::now();
+    let before = std::mem::replace(&mut s.wall, wall_of(&s.wic, &b));
+    s.mv.walled.set(s.wall.shows(), now, true);
+    s.mv.wall = before.shows().then_some((before, now));
+    if tile_of(&b) != tile_of(&s.backdrop) {
+        s.mv.chose = Some((tile_of(&s.backdrop), now));
+    }
     caption(hwnd, &s.wall);
     if let (Some(tiles), Backdrop::File(_)) = (s.sheet.as_mut(), &b) {
         *tiles = tiles_of(&s.wic, &b);
@@ -293,6 +475,7 @@ fn front_unit(s: &State, hwnd: HWND) -> (Option<(u64, cam::Part)>, f64) {
 fn set_camera(s: &mut State, hwnd: HWND, on: bool) {
     let now = Instant::now();
     s.camera = on;
+    s.mv.follows.set(on, now, true);
     set::set_camera(on);
     s.cam.set_follow(on, now);
     if on && s.cam.zoom(now) <= cam::ZOOMED {
@@ -364,6 +547,8 @@ struct State {
     sheet: Option<Tiles>,
     /// A dialog to ask the person with, as soon as this state is not in use.
     want: Option<Want>,
+    /// What is on its way in the window.
+    mv: Motion,
     wic: IWICImagingFactory,
     /// What the window is drawn with (it keeps the drawing surface and the picture's bitmap between paints).
     canvas: std::cell::RefCell<Canvas>,
@@ -793,7 +978,9 @@ pub fn run() -> Result<(), String> {
         let canvas = Canvas::new().map_err(|e| e.to_string())?;
         let (camera, backdrop) = (set::camera(), set::backdrop());
         let wall = wall_of(&wic, &backdrop);
+        mv::set_still(mv::read_still());
         let mut cam = Camera::new(now);
+        cam.still = mv::still();
         if !camera {
             cam.mode = cam::Mode::All;
         }
@@ -834,6 +1021,7 @@ pub fn run() -> Result<(), String> {
                     _ => set::PLAIN,
                 },
                 backdrop,
+                mv: Motion::new(now, wall.shows(), camera),
                 wall,
                 sheet: None,
                 want: None,
@@ -879,7 +1067,7 @@ pub fn run() -> Result<(), String> {
         let _ = AdjustWindowRectExForDpi(&mut outer, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, GetDpiForWindow(hwnd));
         let _ = SetWindowPos(hwnd, None, 0, 0, outer.right - outer.left, outer.bottom - outer.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(Some(hwnd), 1, 33, None);
+        SetTimer(Some(hwnd), TIMER, 33, None);
         let raw = hwnd.0 as isize;
         WINDOW.store(raw, std::sync::atomic::Ordering::Relaxed);
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ends), true);
@@ -956,8 +1144,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_MOVING => {
+                // Drawn again while something is on its way; then this timer ends. (Not looked at while the
+                // state is in use: the next time, then.)
+                let moving = STATE.with(|s| s.try_borrow().ok().map(|s| s.as_ref().is_some_and(|s| in_motion(s, Instant::now()))));
+                match moving {
+                    Some(true) => {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    Some(false) => {
+                        let _ = KillTimer(Some(hwnd), TIMER_MOVING);
+                    }
+                    None => {}
+                }
+                LRESULT(0)
+            }
             WM_TIMER | WM_FILES_CHANGED => {
-                let changed = STATE.with_borrow_mut(|s| s.as_mut().map(|s| tick(s, hwnd)).unwrap_or(false));
+                let (changed, moving) = STATE.with_borrow_mut(|s| s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()))).unwrap_or((false, false)));
+                if moving {
+                    SetTimer(Some(hwnd), TIMER_MOVING, 15, None);
+                }
                 // The next notice is let in only now that this one was handled: notices that keep coming cannot
                 // queue up ahead of the person's keys and the painting. One that came meanwhile is not lost for
                 // long: the timer looks too.
@@ -984,14 +1190,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 LRESULT(0)
             }
-            WM_SETTINGCHANGE if wp.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+            WM_SETTINGCHANGE => {
+                // Windows may have been told to show animations, or none.
+                mv::set_still(mv::read_still());
                 // Another wallpaper on this PC: the backdrop may be drawn from it. (Not while the state is in
                 // use: then it is the old one until the next change.)
                 STATE.with(|s| {
                     if let Ok(mut s) = s.try_borrow_mut()
                         && let Some(s) = s.as_mut()
                     {
+                        s.cam.still = mv::still();
+                        if wp.0 != SPI_SETDESKWALLPAPER.0 as usize {
+                            return;
+                        }
                         s.wall = wall_of(&s.wic, &s.backdrop);
+                        s.mv.walled.set(s.wall.shows(), Instant::now(), false);
+                        s.mv.wall = None;
                         caption(hwnd, &s.wall);
                         if s.sheet.is_some() {
                             s.sheet = Some(tiles_of(&s.wic, &s.backdrop));
@@ -1023,6 +1237,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // Also the hand-back ("done" without control): control is off then, the word still goes.
                         if used && (s.ctl.on || s.ctl.say.release) {
                             control_tick(s);
+                        }
+                        if used {
+                            settle(s, Instant::now());
                         }
                         (used, s.want.take())
                     })
@@ -1134,7 +1351,8 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.log.clear();
             s.cam.clear(now);
             (s.front, s.under) = (0, None);
-            s.sheet = None;
+            close_sheet(s, false);
+            s.mv.session(false, false, now);
             s.known = known_agents();
             changed = true;
         }
@@ -1211,6 +1429,8 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             let age = std::fs::metadata(dir.join(AGENT_NAME)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             let (started, at) = began_at(age, now);
             logged(&mut s.log, Event::Began { desk: desk(&name, &l).replace(" · ", " "), started }, at);
+            // Said in a toast when it opened just now (not one this window comes to late).
+            s.mv.session(true, started && now.saturating_duration_since(at) < Duration::from_secs(5), now);
         }
         if let Some(a) = &l.action
             && old.as_ref().and_then(|o| o.action.as_ref()).is_none_or(|o| o.n != a.n)
@@ -1220,8 +1440,10 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
                 s.to = Some((x as f64, y as f64));
                 s.glide_start = now;
                 if a.kind.contains("click") || a.kind == "set_value" {
-                    s.ring = Some(((x as f64, y as f64), now + GLIDE));
-                    s.lock = Some((a.rect, (x as f64, y as f64), now + GLIDE));
+                    // When the pointer is there: after its way, or at once where nothing moves.
+                    let there = now + if s.from.is_some() && !mv::still() { GLIDE } else { Duration::ZERO };
+                    s.ring = Some(((x as f64, y as f64), there));
+                    s.lock = Some((a.rect, (x as f64, y as f64), there));
                 }
             }
             s.action = Some((a.clone(), now));
@@ -1298,11 +1520,11 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     // The bar of a control that just began goes away by itself.
     let bar = control_bar(&s.ctl, now);
     let changed = changed || outlined || std::mem::replace(&mut s.ctl.bar, bar) != bar;
-    let gliding = now - s.glide_start < GLIDE + Duration::from_millis(GHOSTS[0].0 + 40);
-    let ringing = s.ring.is_some_and(|(_, t)| now < t + RING + Duration::from_millis(40));
-    let locked = s.lock.is_some_and(|(_, _, t)| now < t + LOCK_HOLD + LOCK_FADE + Duration::from_millis(40));
-    // The ring that turns while the session is not heard from, and the edge lit when it is again.
-    let turning = s.lost.is_some() || s.back.is_some_and(|t| now.saturating_duration_since(t) < BACK_FLASH + Duration::from_millis(40));
+    settle(s, now);
+    // What goes on and on, drawn with this timer: the ring that turns and the light that comes and goes
+    // while the session is not heard from, the rings of the screen that waits for a session, the ring from
+    // the dot of an agent at work.
+    let turning = s.lost.is_some() || (!mv::still() && (s.shown.is_none() || s.mv.status.get().word == WORKING));
     // Once a second, what says how long ago something was: the last action, the session that is heard from
     // again, the one that ended.
     let second = |t: Option<Instant>| t.is_some_and(|t| t.elapsed().as_millis() % 1000 < 40);
@@ -1310,7 +1532,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         || second(s.log.front().map(|(_, t)| *t))
         || second(s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)))
         || second(s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t));
-    changed || gliding || ringing || locked || turning || said || s.cam.moving(now)
+    changed || turning || said || in_motion(s, now)
 }
 
 /// Tell the guest of every session what this window wants to be sent: pictures as large as the picture's
@@ -1429,7 +1651,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     // The settings sheet is closed with Esc; while it is open the wheel turns nothing under it.
     if s.sheet.is_some() && (msg == WM_MOUSEWHEEL || (msg == WM_KEYDOWN && wp.0 == 0x1B)) {
         if msg == WM_KEYDOWN {
-            s.sheet = None;
+            close_sheet(s, false); // a key: at once
         }
         return true;
     }
@@ -1447,13 +1669,18 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             Some(Pressed::Control) if msg == WM_LBUTTONDOWN => toggle_control(s),
             Some(Pressed::Follow(on)) if msg == WM_LBUTTONDOWN => s.cam.set_follow(on, Instant::now()),
             Some(Pressed::More) if msg == WM_LBUTTONDOWN => {
-                s.sheet = match s.sheet.take() {
-                    Some(_) => None,
-                    None => Some(tiles_of(&s.wic, &s.backdrop)),
-                };
+                if s.sheet.is_some() {
+                    close_sheet(s, true);
+                } else {
+                    (s.sheet, s.mv.gone) = (Some(tiles_of(&s.wic, &s.backdrop)), None);
+                    s.mv.sheet.set(true, Instant::now(), true);
+                }
             }
             Some(Pressed::Camera) if msg == WM_LBUTTONDOWN => set_camera(s, hwnd, !s.camera),
-            Some(Pressed::Tile(i)) if msg == WM_LBUTTONDOWN => pick(s, hwnd, i),
+            Some(Pressed::Tile(i)) if msg == WM_LBUTTONDOWN => {
+                s.mv.pressed = Some((i, Instant::now()));
+                pick(s, hwnd, i);
+            }
             // "Done" without taking control: the person dealt with it some other way, or has nothing to do.
             Some(Pressed::Done(shown)) if msg == WM_LBUTTONDOWN && asked(s).is_some() => {
                 // The button was drawn for one request of one session. Look again now: when that is no longer what
@@ -1472,7 +1699,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         }
         // A press anywhere but in the sheet or on its button closes the sheet, and does nothing else.
         if s.sheet.is_some() && !on_sheet {
-            s.sheet = None;
+            close_sheet(s, true);
             return true;
         }
         if on_button {
@@ -1673,8 +1900,8 @@ fn control_tick(s: &mut State) -> bool {
 fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
     let Some(to) = s.to else { return s.from.unwrap_or((0.0, 0.0)) };
     let Some(from) = s.from else { return to };
-    let t = (now.saturating_duration_since(s.glide_start).as_secs_f64() / GLIDE.as_secs_f64()).clamp(0.0, 1.0);
-    let e = 1.0 - (1.0 - t).powi(3); // ease out
+    // Slow, fast, slow, as what moves across a screen; there at once where nothing moves.
+    let e = mv::IN_OUT.at(mv::share(s.glide_start, now, GLIDE.as_millis() as u64)) as f64;
     (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
 }
 
@@ -1773,9 +2000,45 @@ fn control_bar(ctl: &Ctl, now: Instant) -> bool {
     ctl.on && ctl.say.acked && ctl.since.is_some_and(|t| now.saturating_duration_since(t) < CONTROL_BAR)
 }
 
-/// The status line: the colour of its dot, the colour of its word, the word for the state, and what is said
-/// after it.
-fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> (Rgb, Rgb, &'static str, String) {
+/// What the status line says: the colour of its dot, the colour of its word, the word for the state, what is
+/// said after it, since when that is so (said as how long ago), and a problem to say with it. `held`: the
+/// person has control or is taking it.
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    dot: Rgb,
+    ink: Rgb,
+    word: &'static str,
+    said: String,
+    when: Option<Instant>,
+    problem: Option<String>,
+    held: bool,
+}
+
+/// The word for an agent that did something just now.
+const WORKING: &str = "작업 중";
+
+impl Line {
+    /// The line while nothing shows.
+    fn waiting() -> Line {
+        Line { dot: look::DIM, ink: look::FG, word: "대기 중", said: String::new(), when: None, problem: None, held: false }
+    }
+
+    /// What is said after the word.
+    fn text(&self) -> String {
+        let said = match self.when {
+            Some(t) => format!("{} · {}", self.said, ago(t.elapsed())),
+            None => self.said.clone(),
+        };
+        match &self.problem {
+            Some(p) if said.is_empty() => p.clone(),
+            Some(p) => format!("{said} · ({p})"),
+            None => said,
+        }
+    }
+}
+
+/// The status line of the window as it is now.
+fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
     let agent = s.agent.1;
     let (dot, ink, word, said) = match (&s.shown, &s.action) {
         (None, _) => (look::DIM, look::FG, "대기 중", String::new()),
@@ -1784,43 +2047,72 @@ fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> (Rgb, Rgb, &'static
         _ if s.ctl.on => (agent, agent, "조작 중", "클릭·휠·키가 에이전트 화면으로 감 · 에이전트는 멈춰 있음".to_string()),
         _ if asking.is_some() => (agent, agent, "부름", format!("{} · Ctrl+]로 조작 시작", asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)"))),
         _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, "다른 창에서 조작 중", "에이전트는 멈춰 있음".to_string()),
-        (_, Some((_, t))) if t.elapsed() < AT_WORK => (look::OK, look::OK, "작업 중", String::new()),
+        (_, Some((_, t))) if t.elapsed() < AT_WORK => (look::OK, look::OK, WORKING, String::new()),
         _ => (look::DIM, look::FG, "대기 중", String::new()),
     };
     // What the agent did last, where nothing more pressing is said.
-    let said = match (&s.shown, &s.action, s.back) {
-        _ if !said.is_empty() || s.shown.is_none() => said,
-        (_, _, Some(t)) if t.elapsed() < BACK_SAID => format!("다시 붙음 · {}", ago(t.elapsed())),
-        (_, Some((a, t)), _) => format!("{} · {}", describe(a), ago(t.elapsed())),
-        _ => "아직 한 일 없음".to_string(),
+    let (said, when) = match (&s.shown, &s.action, s.back) {
+        _ if !said.is_empty() || s.shown.is_none() => (said, None),
+        (_, _, Some(t)) if t.elapsed() < BACK_SAID => ("다시 붙음".to_string(), Some(t)),
+        (_, Some((a, t)), _) => (describe(a), Some(*t)),
+        _ => ("아직 한 일 없음".to_string(), None),
     };
-    let said = match &s.ctl.problem {
-        Some(p) if said.is_empty() => problem_ko(p),
-        Some(p) => format!("{said} · ({})", problem_ko(p)),
-        None => said,
-    };
-    (dot, ink, word, said)
+    Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_ko), held: s.ctl.on }
+}
+
+/// How much of the toast of a session that opened at `since` is there at `now`: it comes, stays, and goes.
+fn toast_level(since: Instant, now: Instant) -> f32 {
+    if now.saturating_duration_since(since) < TOAST_STAYS { mv::OUT.at(mv::share(since, now, TOAST_MOVES)) } else { 1.0 - mv::OUT.at(mv::share(since + TOAST_STAYS, now, TOAST_MOVES)) }
+}
+
+/// How large a tile of the settings sheet is drawn, `since` it was pressed: a little smaller, and back.
+fn pressed_size(since: Instant, now: Instant) -> f32 {
+    let down = mv::OUT.at(mv::share(since, now, PRESS));
+    let up = mv::OUT.at(mv::share(since + Duration::from_millis(PRESS), now, PRESS));
+    1.0 - 0.05 * (down - up)
 }
 
 /// Draw the window. True when it has to be drawn once more: its drawing surface was lost and is made anew.
 fn paint(s: &State, hwnd: HWND) -> bool {
     let area = client(hwnd);
+    let now = Instant::now();
     // The window's own parts take a tint of the backdrop: a soft copy of the picture over all of the window,
-    // or the colour.
-    let glass = s.wall.tint.is_some() || s.wall.colour.is_some();
-    let l = look::Layout { glass, ..layout(area, scale(hwnd)) };
+    // or the colour. A backdrop that was just chosen comes softly (`glass`: how much of one is there), over
+    // the one before it (`before`, and how much of the new one is over it: `crossed`).
+    let glass = s.mv.walled.level(now);
+    let before = s.mv.wall.as_ref().filter(|(w, t)| w.shows() && mv::share(*t, now, WALL_CROSS) < 1.0);
+    let crossed = before.map_or(1.0, |(_, t)| mv::EASE.at(mv::share(*t, now, WALL_CROSS)));
+    // The log of a session that begins to show slides in from the right.
+    let whole_window = look::Layout { glass, ..layout(area, scale(hwnd)) };
+    let l = match s.mv.opened.filter(|_| s.shown.is_some()) {
+        Some(t) => whole_window.slid(mv::DRAWER.at(mv::share(t, now, SLIDES))),
+        None => whole_window,
+    };
     let k = l.k;
     let mut canvas = s.canvas.borrow_mut();
     if !canvas.begin(hwnd, area.right - area.left, area.bottom - area.top, k) {
         return false; // minimized: nothing to draw on
     }
-    canvas.clear(s.wall.colour.filter(|_| s.wall.tint.is_none()).map_or(look::WIN, |c| back::tinted(look::WIN, c)));
-    if let Some(t) = &s.wall.tint {
-        let over = back::cover(t.w as f64, t.h as f64, (area.right - area.left) as f64, (area.bottom - area.top) as f64).map(|v| v as f32);
-        canvas.picture(SLOT_TINT, t.pixels(), area, over, 0.0, false);
+    canvas.clear(look::WIN);
+    let tint = |canvas: &mut Canvas, wall: &Wall, slot: usize, level: f32| match (&wall.tint, wall.colour) {
+        (Some(t), _) if level > 0.0 => {
+            let over = back::cover(t.w as f64, t.h as f64, (area.right - area.left) as f64, (area.bottom - area.top) as f64).map(|v| v as f32);
+            if level < 1.0 {
+                canvas.group(area, level, 1.0, (0.0, 0.0), (0.0, 0.0));
+            }
+            canvas.picture(slot, t.pixels(), area, over, 0.0, false);
+            if level < 1.0 {
+                canvas.ungroup();
+            }
+        }
+        (None, Some(c)) => canvas.fill(area, back::tinted(look::WIN, c), level),
+        _ => {}
+    };
+    if let Some((was, _)) = before {
+        tint(&mut canvas, was, SLOT_TINT_WAS, glass);
     }
+    tint(&mut canvas, &s.wall, SLOT_TINT, if before.is_some() { glass * crossed } else { glass });
 
-    let now = Instant::now();
     // The picture this paint draws, kept for the person's presses once it is on screen (below); and so what
     // can be pressed beside it.
     let mut pictured = None;
@@ -1829,17 +2121,21 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     let mut more = None;
     let in_control = s.ctl.on && s.ctl.say.acked;
     let asking = asked(s).filter(|_| s.shown.is_some());
+    let last = s.last.as_ref().map(|(who, t)| format!("마지막 세션: {who} · {} 끝남", ago(t.elapsed()))).unwrap_or_default();
     if let (Some(f), Some((name, _, live))) = (&s.frame, &s.shown) {
         let lost = s.lost.is_some();
-        // A session that is not heard from: its picture, and what is drawn on it, is dimmed.
-        let colour = if lost { dimmed(s.agent.1) } else { s.agent.1 };
+        // A session that is not heard from: its picture, and what is drawn on it, is dimmed (`dim`: how
+        // much, as it goes dim and comes back).
+        let dim = s.mv.dim.level(now);
+        let colour = look::mix(s.agent.1, dimmed(s.agent.1), dim);
         buttons.session = live.session;
         // The camera is of this desktop (a session from before the guest told its desktop's size has none).
         let desk_px = desk_size(live, f);
         let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
         // (And of a person who lets it follow: turned off in the settings, it has no switch.)
         let switch = (filmed && s.camera).then(|| look::Switch { follow: s.cam.mode == cam::Mode::Follow, all: s.cam.mode == cam::Mode::All, frozen: s.cam.frozen() });
-        let head = look::Head { name: &s.agent.0, colour: s.agent.1, place: &desk(name, live), control: in_control, camera: switch, open: s.sheet.is_some() };
+        let place = desk(name, live);
+        let head = look::Head { name: &s.agent.0, colour: s.agent.1, place: &place, control: in_control, camera: switch, open: s.sheet.is_some(), age: mv::age(s.mv.opened, now) };
         let head = look::header(&canvas, &l, &head);
         (buttons.control, buttons.follow, buttons.all, buttons.more) = (Some(head.control), head.follow, head.all, Some(head.more));
         more = Some(head.more);
@@ -1850,14 +2146,16 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             .take(look::rows_shown(&l))
             .map(|(event, t)| {
                 let (sign, what, detail) = row_of(event);
-                look::Row { sign, what, detail, when: ago(t.elapsed()) }
+                look::Row { sign, what, detail, when: ago(t.elapsed()), age: mv::age(Some(*t), now) }
             })
             .collect();
-        let (count, foot) = match &s.action {
-            Some((a, t)) => (a.n, format!("{}번 동작 · 마지막 {}", a.n, ago(t.elapsed()))),
-            None => (0, "아직 동작 없음".to_string()),
+        // Under it, how many actions there were: said anew with each.
+        let (counted, foot_level) = s.mv.foot.shown(now);
+        let foot = match (&s.action, *counted) {
+            (Some((_, t)), n) if n > 0 => format!("{n}번 동작 · 마지막 {}", ago(t.elapsed())),
+            _ => "아직 동작 없음".to_string(),
         };
-        look::side(&canvas, &l, count, &rows, &foot);
+        look::side(&canvas, &l, s.agent.1, s.action.as_ref().map_or(0, |(a, _)| a.n), &rows, (&foot, foot_level));
         let pr = picture_rect(l.room, desk_px);
         // The part of the desktop the frame's picture is of, and the part the picture's place shows: what the
         // camera looks at (whole pixels when it rests), or without a camera what the frame has.
@@ -1878,15 +2176,51 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // not here yet), the last picture of the whole desktop is drawn under it.
         let short = on[0] > pr.left as f32 + 0.5 || on[1] > pr.top as f32 + 0.5 || on[2] < pr.right as f32 - 0.5 || on[3] < pr.bottom as f32 - 0.5;
         let radius = look::CARD_RADIUS * k;
-        let copied = if live.composed && glass {
+
+        // Light round the picture, under it: amber that comes and goes slowly while the session is not
+        // heard from, green for a moment when it is again.
+        let flash = s.back.map(|t| mv::OUT.at(mv::share(t, now, BACK_FLASH.as_millis() as u64))).filter(|gone| *gone < 1.0);
+        canvas.clip(l.scr);
+        if let Some(turned) = s.lost.and_then(|t| mv::turn(t, now, BREATH)) {
+            let breath = if turned < 0.5 { mv::EASE_IN_OUT.at(2.0 * turned) } else { 1.0 - mv::EASE_IN_OUT.at(2.0 * turned - 1.0) };
+            canvas.glow(look::grown(pr, px(k, 2.0)), radius + 2.0 * k, 26.0 * k, look::AMBER, 0.14 * breath);
+            canvas.frame_round(look::grown(pr, px(k, 6.0)), radius + 6.0 * k, 4.0 * k, look::AMBER, 0.2 * breath);
+        }
+        if let Some(gone) = flash {
+            canvas.glow(look::grown(pr, px(k, 2.0)), radius + 2.0 * k, 36.0 * k * (1.0 - gone), look::OK, 0.3 * (1.0 - gone));
+        }
+        canvas.unclip();
+
+        // The picture of a session that begins to show opens from a line across its middle.
+        let opened = mv::IN_OUT.at(s.mv.opened.map_or(1.0, |t| mv::share(t, now, OPENS)));
+        if opened < 1.0 {
+            let (middle, half) = ((pr.top + pr.bottom) as f32 / 2.0, ((pr.bottom - pr.top) as f32 / 2.0 + 2.0 * k) * opened);
+            canvas.round(RECT { left: pr.left - px(k, 2.0), top: (middle - half).floor() as i32, right: pr.right + px(k, 2.0), bottom: (middle + half).ceil() as i32 }, radius);
+        }
+
+        // The desktop, once for every look of it that shows now (`passes`): as its picture has it, or
+        // (`wall`) with this window's own backdrop behind its windows; as it is, or as one that is not heard
+        // from (`lost`).
+        let desktop = |canvas: &mut Canvas, wall: Option<(&Wall, usize)>, lost: bool| -> bool {
+            let Some((wall, slot)) = wall else {
+                // The desktop as its picture has it; where that is short, on the desktop's own colour.
+                if short {
+                    let ground = (0x26, 0x2a, 0x33);
+                    canvas.fill_round(pr, radius, if lost { dimmed(ground) } else { ground }, 1.0);
+                    if let Some(u) = &s.under {
+                        canvas.picture(SLOT_UNDER, u.pixels(), pr, whole, radius, lost);
+                    }
+                }
+                return canvas.picture(SLOT_FRAME, f.pixels(), pr, on, radius, lost);
+            };
             // A desktop whose picture is put together of its windows on a plain ground: instead of that
             // ground this window's own backdrop, as large as the desktop, and on it each window where the
             // guest says it is, the one at the back first, with a shadow under it.
             canvas.round(pr, radius);
-            match (&s.wall.picture, s.wall.colour) {
+            match (&wall.picture, wall.colour) {
                 (Some(p), _) => {
                     let c = back::cover(p.w as f64, p.h as f64, (whole[2] - whole[0]) as f64, (whole[3] - whole[1]) as f64).map(|v| v as f32);
-                    canvas.picture(SLOT_WALL, p.pixels(), pr, [whole[0] + c[0], whole[1] + c[1], whole[0] + c[2], whole[1] + c[3]], 0.0, lost);
+                    canvas.picture(slot, p.pixels(), pr, [whole[0] + c[0], whole[1] + c[1], whole[0] + c[2], whole[1] + c[3]], 0.0, lost);
                 }
                 (None, Some(c)) => canvas.fill(pr, if lost { dimmed(c) } else { c }, 1.0),
                 _ => {}
@@ -1914,17 +2248,36 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             }
             canvas.unround();
             true
-        } else {
-            // The desktop as its picture has it; where that is short, on the desktop's own colour.
-            if short {
-                let ground = (0x26, 0x2a, 0x33);
-                canvas.fill_round(pr, radius, if lost { dimmed(ground) } else { ground }, 1.0);
-                if let Some(u) = &s.under {
-                    canvas.picture(SLOT_UNDER, u.pixels(), pr, whole, radius, lost);
-                }
-            }
-            canvas.picture(SLOT_FRAME, f.pixels(), pr, on, radius, lost)
         };
+        let pass = |canvas: &mut Canvas, wall: Option<(&Wall, usize)>, lost: bool, level: f32| -> bool {
+            if level <= 0.0 {
+                return false;
+            }
+            if level < 1.0 {
+                canvas.group(pr, level, 1.0, (0.0, 0.0), (0.0, 0.0));
+            }
+            let there = desktop(canvas, wall, lost);
+            if level < 1.0 {
+                canvas.ungroup();
+            }
+            there
+        };
+        // With a backdrop only a desktop whose picture is put together of its windows.
+        let wall_now = (live.composed && s.wall.shows()).then_some((&s.wall, SLOT_WALL));
+        let wall_was = before.filter(|_| live.composed).map(|(w, _)| (w, SLOT_WALL_WAS));
+        let mut copied = false;
+        if wall_now.is_none() || glass < 1.0 {
+            copied |= pass(&mut canvas, None, dim >= 1.0, 1.0);
+        }
+        if let Some(was) = wall_was {
+            copied |= pass(&mut canvas, Some(was), dim >= 1.0, glass);
+        }
+        if let Some(wall) = wall_now {
+            copied |= pass(&mut canvas, Some(wall), dim >= 1.0, if wall_was.is_some() { glass * crossed } else { glass });
+        }
+        if dim > 0.0 && dim < 1.0 {
+            pass(&mut canvas, wall_now, true, dim);
+        }
         // A picture that could not be drawn is not there: no point of the window is a point of it.
         pictured = copied.then_some((pr, view.map(|v| v.round() as i32), live.session));
         // The line round the picture says whose turn it is: the agent's colour while what the person clicks and
@@ -1934,9 +2287,8 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             (_, true) => look::card_edge(&canvas, k, pr, 2.0, s.agent.1, 1.0),
             _ => look::card_edge(&canvas, k, pr, 1.0, look::EDGE, 1.0),
         }
-        if let Some(t) = s.back.map(|t| now.saturating_duration_since(t)).filter(|t| *t < BACK_FLASH) {
-            let fade = 1.0 - t.as_secs_f32() / BACK_FLASH.as_secs_f32();
-            look::card_edge(&canvas, k, pr, 3.0, look::OK, fade * fade);
+        if let Some(gone) = flash {
+            look::card_edge(&canvas, k, pr, 3.0, look::OK, 1.0 - gone);
         }
         // The window a drag holds, where it is going: the picture follows a moment later.
         let going = match s.ctl.press {
@@ -1974,29 +2326,39 @@ fn paint(s: &State, hwnd: HWND) -> bool {
                 draw_lock(&canvas, k, target, colour, t, s.ring.is_some_and(|(_, rt)| rt == t), now);
             }
         }
+        // A click: a ring that goes out from it and fades.
         if let Some(((rx, ry), t)) = s.ring
             && now >= t
             && now < t + RING
         {
-            let t = (now - t).as_secs_f32() / RING.as_secs_f32();
-            canvas.ring(map((rx, ry)), (8.0 + 30.0 * t) * k, ((1.0 - t) * 5.0).max(1.0) * k, colour, 1.0);
+            let gone = mv::OUT.at((now - t).as_secs_f32() / RING.as_secs_f32());
+            let size = 0.4 + 1.2 * gone;
+            canvas.ring(map((rx, ry)), 19.0 * k * size, 2.0 * k * size, colour, 0.9 * (1.0 - gone));
         }
         if s.to.is_some() {
             let (x, y) = map(pointer_now(s, now));
-            for (back, alpha) in GHOSTS {
-                let (gx, gy) = map(pointer_now(s, now.checked_sub(Duration::from_millis(back)).unwrap_or(now)));
-                if (gx - x).abs() + (gy - y).abs() > 4 {
-                    draw_pointer(&canvas, k, gx, gy, colour, colour, alpha as f32);
-                }
-            }
             draw_pointer(&canvas, k, x, y, colour, darker(colour), 1.0);
             draw_tag(&canvas, k, x, y, &s.agent.0, colour, pr);
         }
         canvas.unclip();
-        // Zoomed in: where on the desktop that is, and how much.
-        if filmed && s.cam.zoom(now) > cam::ZOOMED {
+        // Zoomed in: where on the desktop that is, and how much (it comes up softly, and goes so).
+        let mapped = s.mv.map.level(now);
+        if filmed && mapped > 0.0 {
             let windows: Vec<[i32; 4]> = live.windows.iter().filter(|w| w.kind == doppel_proto::WinKind::Normal).map(|w| w.rect).collect();
-            look::minimap(&canvas, k, pr, (desk_px.0 as f64, desk_px.1 as f64), view, &windows, colour);
+            look::faded(&canvas, pr, mapped, (0.0, 6.0 * k * (1.0 - mapped)), || look::minimap(&canvas, k, pr, (desk_px.0 as f64, desk_px.1 as f64), view, &windows, colour));
+        }
+        if opened < 1.0 {
+            canvas.unround();
+        }
+        // With the opening picture a line of light across the picture's part: it grows from the middle, then fades.
+        if let Some(t) = s.mv.opened.map(|t| mv::share(t, now, OPENS)).filter(|t| *t < 1.0) {
+            let (wide, there) = if t < 0.4 { (0.2 + 0.8 * mv::IN_OUT.at(t / 0.4), 1.0) } else { (1.0, 1.0 - mv::IN_OUT.at((t - 0.4) / 0.6)) };
+            let (middle, half, y) = ((l.scr.left + l.scr.right) as f32 / 2.0, (l.scr.right - l.scr.left) as f32 / 2.0 * wide, (l.scr.top + l.scr.bottom) / 2);
+            let line = RECT { left: (middle - half) as i32, top: y, right: (middle + half) as i32, bottom: y + px(k, 2.0) };
+            canvas.clip(l.scr);
+            canvas.glow(look::grown(line, px(k, 4.0)), 3.0 * k, 16.0 * k, s.agent.1, 0.5 * there);
+            canvas.fill(line, s.agent.1, there);
+            canvas.unclip();
         }
 
         // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
@@ -2013,30 +2375,64 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             canvas.text(label, &doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE), look::SMALL, ink, false);
         }
 
-        // One bar over the top of the picture, for what the person has to know now.
-        if lost {
+        // One bar over the top of the picture, for what the person has to know now. The bar of a session
+        // that is not heard from, and the one the agent asks with, come down softly; the first goes so too.
+        let comes = |level: f32, what: &dyn Fn()| look::faded(&canvas, l.scr, level, (0.0, -10.0 * k * (1.0 - level)), what);
+        let unheard = || {
             let turn = s.lost.map_or(0.0, |t| (now.saturating_duration_since(t).as_millis() % 700) as f32 / 700.0);
             let (ground, edge) = Bar::WARN;
             look::info_bar(&canvas, &l, &Bar { lead: Lead::Spinner(turn), bold: "화면이 끊김.", text: "게스트가 응답 없음 · 다시 붙는 중…", link: "", ground, edge });
+        };
+        if lost {
+            comes(s.mv.unheard.level(now), &unheard);
         } else if let Some(hold) = asking {
+            let level = s.mv.asks.level(now);
             let (_, done) = look::ask_rects(l.scr, k);
-            look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or("(이유 없음)"));
-            buttons.done = (done.right > done.left).then(|| (done, hold.clone()));
+            comes(level, &|| look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or("(이유 없음)")));
+            // Its button is pressed where it is drawn: once the bar has come.
+            buttons.done = (level >= 1.0 && done.right > done.left).then(|| (done, hold.clone()));
         } else if control_bar(&s.ctl, now) {
             let (ground, edge) = Bar::PLAIN;
             let bar = Bar { lead: Lead::Icon('\u{E946}'), bold: "", text: "이 창의 클릭·휠·키가 에이전트 화면으로 감", link: "보기로 돌아가기", ground, edge };
             let (at, back) = look::info_bar(&canvas, &l, &bar);
             (buttons.bar, buttons.back) = (Some(at), back);
+        } else {
+            comes(s.mv.unheard.level(now), &unheard);
+        }
+        // The screen that showed before the session goes softly.
+        if let Some(gone) = s.mv.emptied.map(|t| mv::OUT.at(mv::share(t, now, EMPTY_GOES))).filter(|gone| *gone < 1.0) {
+            let body = whole_window.body;
+            canvas.group(body, 1.0 - gone, 1.0 - 0.02 * gone, ((body.left + body.right) as f32 / 2.0, (body.top + body.bottom) as f32 / 2.0), (0.0, 0.0));
+            look::empty(&canvas, &whole_window, &s.known, &last, None);
+            canvas.ungroup();
         }
     } else {
-        let last = s.last.as_ref().map(|(who, t)| format!("마지막 세션: {who} · {} 끝남", ago(t.elapsed()))).unwrap_or_default();
-        look::empty(&canvas, &l, &s.known, &last);
+        // It comes softly (after a session that ended).
+        let there = s.mv.empty.map_or(1.0, |t| mv::OUT.at(mv::share(t, now, EMPTY_GOES)));
+        if there < 1.0 {
+            canvas.group(l.body, there, 1.0, (0.0, 0.0), (0.0, 0.0));
+        }
+        look::empty(&canvas, &l, &s.known, &last, (!mv::still()).then(|| mv::age(s.mv.empty, now)));
+        if there < 1.0 {
+            canvas.ungroup();
+        }
     }
 
-    let (dot, ink, word, said) = status(s, asking);
-    look::chrome(&canvas, &l, dot, ink, word, &said, if s.ctl.on { "Ctrl+] 돌려주기" } else { "Ctrl+] 조작" });
-    // The settings sheet, over everything else.
-    if let (Some(more), Some(tiles)) = (more, &s.sheet) {
+    // The status line: what it says no more goes, then what it says now comes; its dot is that of now.
+    let (line, level) = s.mv.status.shown(now);
+    let dot = s.mv.status.get().dot;
+    let ping = s.action.as_ref().filter(|_| s.mv.status.get().word == WORKING).and_then(|(_, t)| mv::turn(*t, now, PING));
+    look::chrome(&canvas, &l, &look::Status { dot, ink: line.ink, word: line.word, act: &line.text(), hint: if s.ctl.on { "Ctrl+] 돌려주기" } else { "Ctrl+] 조작" }, level, ping });
+    // The toast of a session that just opened, over the header.
+    if let (Some(level), Some((name, _, live))) = (s.mv.toast.map(|t| toast_level(t, now)).filter(|level| *level > 0.0), &s.shown) {
+        let top = ((area.left + area.right) as f32 / 2.0, (l.head.top + px(k, 24.0)) as f32);
+        canvas.group(area, level, 0.97 + 0.03 * level, (top.0, top.1 + 30.0 * k), (0.0, -16.0 * k * (1.0 - level)));
+        look::toast(&canvas, &l, &s.agent.0, s.agent.1, &desk(name, live));
+        canvas.ungroup();
+    }
+    // The settings sheet, over everything else: it grows from its button, and goes back to it.
+    let sheet = s.mv.sheet.level(now);
+    if let (Some(more), Some(tiles)) = (more, s.sheet.as_ref().or(s.mv.gone.as_ref()).filter(|_| sheet > 0.0)) {
         let note = look::note_lines(&canvas, k, note_of(&s.backdrop));
         let at = look::sheet_rects(l.head, more, k, note.len());
         fn tile<'a>(picture: Option<&'a Frame>, ground: Rgb, sign: Option<char>, words: &'a str, label: &'a str, off: bool) -> look::Tile<'a> {
@@ -2054,15 +2450,19 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             tile(None, s.plain, None, "단색", "", false),
             tile(None, (0x26, 0x2a, 0x33), None, "에이전트\n화면 그대로", "", false),
         ];
-        let chosen = match &s.backdrop {
-            Backdrop::Auto => 0,
-            Backdrop::Builtin(i) => 1 + i,
-            Backdrop::File(_) => 5,
-            Backdrop::Colour(_) => 6,
-            Backdrop::None => 7,
-        };
-        look::sheet(&mut canvas, k, &at, look::Sheet { camera: s.camera, colour: s.agent.1, tiles: shown, chosen, note: &note }, SLOT_TILE);
-        buttons.sheet = Some(at);
+        // The ring of the one that is chosen comes as that of the one before goes.
+        let ring = s.mv.chose.map_or(1.0, |(_, t)| mv::EASE.at(mv::share(t, now, CHOSEN)));
+        let was = s.mv.chose.map(|(was, _)| (was, 1.0 - ring)).filter(|(_, left)| *left > 0.0);
+        let pressed = s.mv.pressed.map(|(i, t)| (i, pressed_size(t, now)));
+        if sheet < 1.0 {
+            canvas.group(look::grown(at.at, px(k, 60.0)), sheet, 0.96 + 0.04 * sheet, (at.at.right as f32, at.at.top as f32), (0.0, -4.0 * k * (1.0 - sheet)));
+        }
+        look::sheet(&mut canvas, k, &at, look::Sheet { camera: s.mv.follows.level(now), colour: s.agent.1, tiles: shown, chosen: tile_of(&s.backdrop), ring, was, pressed, note: &note }, SLOT_TILE);
+        if sheet < 1.0 {
+            canvas.ungroup();
+        }
+        // Pressed only while it is open (one that goes is pressed no more).
+        buttons.sheet = s.sheet.is_some().then_some(at);
     }
     // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the
     // buttons of the paint before are still there, and presses are still judged by them.
@@ -2611,6 +3011,52 @@ mod tests {
         assert!(!control_bar(&ctl, now + CONTROL_BAR));
         ctl.on = false;
         assert!(!control_bar(&ctl, now));
+    }
+
+    #[test]
+    fn a_session_that_opens_is_said_and_the_screen_before_it_goes() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        // A window that opens on a session that runs already: the empty screen was not really there.
+        let mut m = Motion::new(now, true, true);
+        m.session(true, true, now + ms(40));
+        assert_eq!((m.opened, m.emptied, m.empty, m.toast), (Some(now + ms(40)), None, None, Some(now + ms(40))));
+        assert!(m.moving(now + ms(100)) && !m.moving(now + ms(40) + TOAST_STAYS + ms(TOAST_MOVES + 60)));
+        // It ends: the empty screen again, and nothing left of the session.
+        m.dim.set(true, now + ms(50), false);
+        m.session(false, false, now + ms(5000));
+        assert_eq!((m.opened, m.toast, m.empty, m.emptied), (None, None, Some(now + ms(5000)), None));
+        assert_eq!(m.dim.level(now + ms(5000)), 0.0);
+        // The next one, a while after: the empty screen goes softly; one this window comes to late is not said.
+        m.session(true, false, now + ms(9000));
+        assert_eq!((m.emptied, m.empty, m.toast), (Some(now + ms(9000)), None, None));
+
+        // The toast comes, stays, and goes.
+        assert_eq!(toast_level(now, now), 0.0);
+        assert_eq!(toast_level(now, now + ms(TOAST_MOVES)), 1.0);
+        assert_eq!(toast_level(now, now + TOAST_STAYS - ms(1)), 1.0);
+        let going = toast_level(now, now + TOAST_STAYS + ms(40));
+        assert!(going > 0.0 && going < 1.0, "{going}");
+        assert_eq!(toast_level(now, now + TOAST_STAYS + ms(TOAST_MOVES)), 0.0);
+        // A pressed tile is a little smaller for a moment.
+        assert_eq!((pressed_size(now, now), pressed_size(now, now + ms(2 * PRESS))), (1.0, 1.0));
+        assert!((pressed_size(now, now + ms(PRESS)) - 0.95).abs() < 1e-4);
+        for t in 0..=2 * PRESS {
+            assert!((0.95 - 1e-4..=1.0).contains(&pressed_size(now, now + ms(t))), "at {t}");
+        }
+    }
+
+    #[test]
+    fn the_status_line_says_how_long_ago_and_what_went_wrong() {
+        let line = |said: &str, when: Option<Instant>, problem: Option<&str>| Line { said: said.to_string(), when, problem: problem.map(str::to_string), ..Line::waiting() };
+        assert_eq!(line("", None, None).text(), "");
+        assert_eq!(line("에이전트는 멈춰 있음", None, None).text(), "에이전트는 멈춰 있음");
+        assert_eq!(line("클릭", Some(Instant::now()), None).text(), "클릭 · 방금");
+        assert_eq!(line("", None, Some("안 됨")).text(), "안 됨");
+        assert_eq!(line("클릭", Some(Instant::now()), Some("안 됨")).text(), "클릭 · 방금 · (안 됨)");
+        // Every backdrop has a tile of its own.
+        let tiles: Vec<usize> = [Backdrop::Auto, Backdrop::Builtin(0), Backdrop::Builtin(3), Backdrop::File(PathBuf::from("a.png")), Backdrop::Colour((1, 2, 3)), Backdrop::None].iter().map(tile_of).collect();
+        assert_eq!(tiles, [0, 1, 4, 5, 6, 7]);
     }
 
     #[test]

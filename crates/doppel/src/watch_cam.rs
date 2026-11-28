@@ -122,11 +122,13 @@ pub struct Camera {
     idle: Option<Instant>,
     /// The window it went in on (`WinRect::id`; 0: none).
     window: u64,
+    /// Nothing on this PC moves (Windows shows no animations): it is where it goes at once.
+    pub still: bool,
 }
 
 impl Camera {
     pub fn new(now: Instant) -> Self {
-        Camera { mode: Mode::Follow, frozen: false, desk: (0.0, 0.0), from: [0.0; 4], to: [0.0; 4], began: now, takes: Duration::ZERO, next: None, idle: None, window: 0 }
+        Camera { mode: Mode::Follow, frozen: false, desk: (0.0, 0.0), from: [0.0; 4], to: [0.0; 4], began: now, takes: Duration::ZERO, next: None, idle: None, window: 0, still: false }
     }
 
     fn whole(&self) -> Part {
@@ -165,7 +167,7 @@ impl Camera {
     /// The part shown at `now`.
     pub fn view(&self, now: Instant) -> Part {
         let since = now.saturating_duration_since(self.began);
-        if since >= self.takes {
+        if self.still || since >= self.takes {
             return self.to;
         }
         let e = in_out(since.as_secs_f64() / self.takes.as_secs_f64());

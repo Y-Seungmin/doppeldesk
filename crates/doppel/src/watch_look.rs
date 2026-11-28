@@ -5,6 +5,7 @@
 use windows::Win32::Foundation::RECT;
 
 use crate::watch_draw::{Canvas, Font, Pixels, Rgb};
+use crate::watch_move::OUT;
 
 pub const WIN: Rgb = (0x1c, 0x1c, 0x1e);
 pub const WIN2: Rgb = (0x23, 0x23, 0x25);
@@ -54,8 +55,43 @@ pub struct Layout {
     pub scr: RECT,
     pub side: RECT,
     pub room: RECT,
-    /// The window is tinted with its backdrop: its log and its status line let some of that through.
-    pub glass: bool,
+    /// How much the window is tinted with its backdrop (0 to 1): its log and its status line let some of
+    /// that through.
+    pub glass: f32,
+}
+
+impl Layout {
+    /// The same window with the share `slide` (0 to 1) of the log in it: the log comes in from the right
+    /// as wide as it is, and the picture's part has what is left of it.
+    pub fn slid(self, slide: f32) -> Layout {
+        let wide = self.side.right - self.side.left;
+        let out = wide - (wide as f32 * slide.clamp(0.0, 1.0)).round() as i32;
+        let side = RECT { left: self.side.left + out, right: self.side.right + out, ..self.side };
+        let scr = RECT { right: side.left, ..self.scr };
+        let room = RECT { right: (self.room.right + out).max(self.room.left), ..self.room };
+        Layout { side, scr, room, ..self }
+    }
+}
+
+/// Draw `what` as one thing of which `level` shows (0: nothing is drawn, 1: as it is), shifted by `shift`;
+/// `bounds` is where it is drawn at most.
+pub fn faded(c: &Canvas, bounds: RECT, level: f32, shift: (f32, f32), what: impl FnOnce()) {
+    if level <= 0.0 {
+        return;
+    }
+    if level < 1.0 || shift != (0.0, 0.0) {
+        c.group(bounds, level, 1.0, (0.0, 0.0), shift);
+        what();
+        c.ungroup();
+    } else {
+        what();
+    }
+}
+
+/// How much of what comes in over `takes` seconds is there, `age` seconds after it began (`after` seconds
+/// of that it waits).
+fn came(age: f32, after: f32, takes: f32) -> f32 {
+    OUT.at(((age - after) / takes).clamp(0.0, 1.0))
 }
 
 /// How wide the log is, and how wide the body has to be for it to show.
@@ -73,7 +109,7 @@ pub fn layout(area: RECT, k: f32) -> Layout {
     let pad = px(k, 15.0);
     let (left, top) = (scr.left + pad, scr.top + pad);
     let room = RECT { left, top, right: (scr.right - pad).max(left), bottom: (scr.bottom - pad).max(top) };
-    Layout { k, head, body, foot, scr, side, room, glass: false }
+    Layout { k, head, body, foot, scr, side, room, glass: 0.0 }
 }
 
 fn mid(r: RECT) -> i32 {
@@ -117,7 +153,7 @@ pub fn switch_width(k: f32, frozen: bool) -> i32 {
 
 /// What the header of a session says: the agent's name and its colour, where its desktop is, whether this
 /// window has control, the camera's switch (none: the desktop has no camera, or it is turned off), and
-/// whether the settings sheet is open.
+/// whether the settings sheet is open; and for how many seconds the session shows (its header comes in).
 pub struct Head<'a> {
     pub name: &'a str,
     pub colour: Rgb,
@@ -125,15 +161,21 @@ pub struct Head<'a> {
     pub control: bool,
     pub camera: Option<Switch>,
     pub open: bool,
+    pub age: f32,
 }
 
 /// The header of a session: the agent's name in its colour, where its desktop is, and at the right the button
 /// that takes or hands back control (lit while this window has it), the camera's switch and the button of the
 /// settings. Returns their places.
 pub fn header(c: &Canvas, l: &Layout, head: &Head) -> Header {
-    let Head { name, colour, place, control, camera, open } = *head;
+    let Head { name, colour, place, control, camera, open, age } = *head;
     let (k, y) = (l.k, mid(RECT { bottom: l.head.bottom - line(l.k, 1.0) as i32, ..l.head }));
     let more = boxed(l.head.right - px(k, 12.0) - px(k, 32.0), y, px(k, 32.0), px(k, 30.0));
+    // What stands at the right comes in as one.
+    let right_in = came(age, 0.0, 0.2);
+    if right_in < 1.0 {
+        c.group(l.head, right_in, 1.0, (0.0, 0.0), (0.0, 0.0));
+    }
     c.text(more, "\u{E712}", Font::icon(16.0), if open { WHITE } else { (0xcf, 0xcf, 0xcc) }, true);
     let mut right = more.left - px(k, 6.0);
     let (mut follow, mut all) = (None, None);
@@ -179,16 +221,23 @@ pub fn header(c: &Canvas, l: &Layout, head: &Head) -> Header {
     let key_box = boxed(x, y, key_w, px(k, 17.0));
     c.frame_round(key_box, px(k, 4.0) as f32, line(k, 1.0), key_edge.0, key_edge.1);
     c.text(key_box, key, key_font, key_ink, true);
+    if right_in < 1.0 {
+        c.ungroup();
+    }
 
-    // The agent: a dot and its name on a tint of its colour.
+    // The agent: a dot and its name on a tint of its colour. It comes in from a little to the left, and
+    // where its desktop is a moment after it.
     let name_w = c.width(name, BODY);
     let chip = boxed(l.head.left + px(k, 14.0), y, px(k, 10.0) + px(k, 8.0) + px(k, 7.0) + name_w + px(k, 10.0), px(k, 28.0));
     let room = button.left - px(k, 10.0);
     if chip.right <= room {
-        c.fill_round(chip, px(k, 6.0) as f32, colour, 0.12);
-        c.disc(((chip.left + px(k, 14.0)) as f32, y as f32), 4.0 * k, colour, 1.0);
-        c.text(row(chip, chip.left + px(k, 25.0), chip.right), name, BODY, mix(colour, WHITE, 0.45), false);
-        c.text(row(l.head, chip.right + px(k, 10.0), room), place, BODY, MUT, false);
+        let (first, second) = (came(age, 0.0, 0.26), came(age, 0.06, 0.26));
+        faded(c, l.head, first, (-8.0 * k * (1.0 - first), 0.0), || {
+            c.fill_round(chip, px(k, 6.0) as f32, colour, 0.12);
+            c.disc(((chip.left + px(k, 14.0)) as f32, y as f32), 4.0 * k, colour, 1.0);
+            c.text(row(chip, chip.left + px(k, 25.0), chip.right), name, BODY, mix(colour, WHITE, 0.45), false);
+        });
+        faded(c, l.head, second, (-8.0 * k * (1.0 - second), 0.0), || c.text(row(l.head, chip.right + px(k, 10.0), room), place, BODY, MUT, false));
     }
     Header { control: button, follow, all, more }
 }
@@ -257,17 +306,23 @@ pub struct Tile<'a> {
     pub off: bool,
 }
 
-/// What the settings sheet shows: whether the camera follows, the agent's colour, the backdrops and which of
-/// them is chosen, and the note under them (in lines).
+/// What the settings sheet shows: how far the switch of the camera is turned on (0: off, 1: on), the
+/// agent's colour, the backdrops and which of them is chosen, and the note under them (in lines). What
+/// moves in it: how much of the ring and the tick of the chosen one is there (`ring`, 0 to 1), the one that
+/// was chosen before and how much of its ring is left (`was`), and a tile that was just pressed with how
+/// large it is drawn (`pressed`).
 pub struct Sheet<'a> {
-    pub camera: bool,
+    pub camera: f32,
     pub colour: Rgb,
     pub tiles: [Tile<'a>; 8],
     pub chosen: usize,
+    pub ring: f32,
+    pub was: Option<(usize, f32)>,
+    pub pressed: Option<(usize, f32)>,
     pub note: &'a [String],
 }
 
-fn grown(r: RECT, by: i32) -> RECT {
+pub fn grown(r: RECT, by: i32) -> RECT {
     RECT { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by }
 }
 
@@ -289,23 +344,27 @@ pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
     };
     small(c, 63.9, 67.0, "동작하는 곳으로 확대해 따라감. 꺼도 휠로 직접 확대 가능");
     let switch = boxed(r.right - px(k, 17.0) - px(k, 40.0), y + px(k, 69.2), px(k, 40.0), px(k, 20.0));
-    let knob = |left: f32| ((switch.left + px(k, left)) as f32, mid(switch) as f32);
-    if s.camera {
-        c.fill_round(switch, 10.0 * k, s.colour, 1.0);
-        c.disc(knob(30.0), 6.0 * k, WHITE, 1.0);
-    } else {
-        c.frame_round(switch, 10.0 * k, self::line(k, 1.0), (0x8a, 0x8a, 0x8f), 1.0);
-        c.disc(knob(10.0), 6.0 * k, (0xcf, 0xcf, 0xcf), 1.0);
-    }
+    // Turned on: filled with the agent's colour, its knob at the right and white.
+    let on = s.camera.clamp(0.0, 1.0);
+    c.fill_round(switch, 10.0 * k, s.colour, on);
+    c.frame_round(switch, 10.0 * k, self::line(k, 1.0), mix((0x8a, 0x8a, 0x8f), s.colour, on), 1.0);
+    c.disc((switch.left as f32 + (10.0 + 20.0 * on) * k, mid(switch) as f32), 6.0 * k, mix((0xcf, 0xcf, 0xcf), WHITE, on), 1.0);
     c.fill(RECT { bottom: y + px(k, 108.0) + self::line(k, 1.0) as i32, ..line(108.0, 1.0, 13.0, 13.0) }, EDGE, 1.0);
     // The backdrop: what it is, and the eight to choose from.
     c.text(line(120.8, 19.5, 17.0, 17.0), "바탕", BODY, FG, false);
     small(c, 142.45, 17.0, "내 바탕화면은 이 창에서만 그려지고 에이전트 스크린샷엔 안 들어감");
     let round = 6.0 * k;
     for (i, (tile, t)) in at.tiles.into_iter().zip(s.tiles).enumerate() {
-        if i == s.chosen {
-            // A ring in the agent's colour round the one that is chosen, a little off it.
-            c.frame_round(grown(tile, px(k, 4.0)), round + 4.0 * k, 2.0 * k, s.colour, 1.0);
+        // A ring in the agent's colour round the one that is chosen, a little off it (and what is left of
+        // the ring of the one before), and a tick at its corner.
+        let ring = if i == s.chosen { s.ring } else { s.was.filter(|(was, _)| *was == i).map_or(0.0, |(_, left)| left) }.clamp(0.0, 1.0);
+        let pressed = s.pressed.filter(|(p, size)| *p == i && *size < 1.0);
+        if let Some((_, size)) = pressed {
+            let middle = ((tile.left + tile.right) as f32 / 2.0, (tile.top + tile.bottom) as f32 / 2.0);
+            c.group(grown(tile, px(k, 10.0)), 1.0, size, middle, (0.0, 0.0));
+        }
+        if ring > 0.0 {
+            c.frame_round(grown(tile, px(k, 4.0)), round + 4.0 * k, 2.0 * k, s.colour, ring);
         }
         c.fill_round(tile, round, t.ground, 1.0);
         if let Some(p) = t.picture {
@@ -338,11 +397,22 @@ pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
         if t.off {
             c.fill_round(tile, round, FLOAT, 0.65);
         }
-        if i == s.chosen {
+        if ring > 0.0 {
             let centre = ((tile.right - px(k, 3.0)) as f32, (tile.top + px(k, 3.0)) as f32);
-            c.disc(centre, 8.0 * k, s.colour, 1.0);
             let (cx, cy, half) = (centre.0 as i32, centre.1 as i32, px(k, 8.0));
-            c.text(RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half }, "\u{E73E}", Font::icon(9.0), WHITE, true);
+            let tick = RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+            // It comes from a little smaller.
+            if ring < 1.0 {
+                c.group(grown(tick, px(k, 2.0)), ring, 0.6 + 0.4 * ring, centre, (0.0, 0.0));
+            }
+            c.disc(centre, 8.0 * k, s.colour, 1.0);
+            c.text(tick, "\u{E73E}", Font::icon(9.0), WHITE, true);
+            if ring < 1.0 {
+                c.ungroup();
+            }
+        }
+        if pressed.is_some() {
+            c.ungroup();
         }
     }
     for (i, words) in s.note.iter().take(NOTE_LINES).enumerate() {
@@ -395,24 +465,76 @@ pub fn minimap(c: &Canvas, k: f32, at: RECT, desk: (f64, f64), view: [f64; 4], w
     c.text(chip, &zoom, font, (0xdd, 0xdd, 0xdd), true);
 }
 
-/// The line under the header, and the status line: a dot in `colour` and a word for the state in `ink`, what
-/// happened last, and at the right end how control is taken.
-pub fn chrome(c: &Canvas, l: &Layout, colour: Rgb, ink: Rgb, word: &str, act: &str, hint: &str) {
+/// What the status line says: a dot in `dot` and a word for the state in `ink`, what happened last (`act`),
+/// and at the right end how control is taken (`hint`). What moves in it: how much of the word and of what
+/// happened shows (`level`: one that is said no more goes, then the next comes), and how far the ring that
+/// goes out from the dot while the agent works has gone (`ping`, 0 to 1).
+pub struct Status<'a> {
+    pub dot: Rgb,
+    pub ink: Rgb,
+    pub word: &'a str,
+    pub act: &'a str,
+    pub hint: &'a str,
+    pub level: f32,
+    pub ping: Option<f32>,
+}
+
+/// The line under the header, and the status line.
+pub fn chrome(c: &Canvas, l: &Layout, s: &Status) {
+    let Status { dot: colour, ink, word, act, hint, level, ping } = *s;
     let k = l.k;
     let w = line(k, 1.0) as i32;
     c.fill(RECT { top: l.head.bottom - w, ..l.head }, LINE, 1.0);
-    c.fill(l.foot, BAR_BG, if l.glass { 0.66 } else { 1.0 });
+    c.fill(l.foot, BAR_BG, 1.0 - 0.34 * l.glass.clamp(0.0, 1.0));
     c.fill(RECT { bottom: (l.foot.top + w).min(l.foot.bottom), ..l.foot }, LINE, 1.0);
     let text = RECT { top: (l.foot.top + w).min(l.foot.bottom), ..l.foot };
     let (y, mut x) = (mid(text), l.foot.left + px(k, 14.0));
     let right = l.foot.right - px(k, 14.0) - c.width(hint, SMALL);
     c.text(row(text, right, l.foot.right), hint, SMALL, DIM, false);
     c.disc((x as f32 + 4.0 * k, y as f32), 4.0 * k, colour, 1.0);
+    if let Some(gone) = ping {
+        // From half as large as the dot's surround to nearly twice, fainter all the way.
+        let (far, size) = (OUT.at(gone), 0.5 + 1.3 * OUT.at(gone));
+        c.clip(l.foot);
+        c.ring((x + px(k, 4.0), y), 7.0 * k * size, 2.0 * k * size, colour, 0.8 * (1.0 - far));
+        c.unclip();
+    }
     x += px(k, 8.0) + px(k, 12.0);
     let room = right - px(k, 12.0);
-    c.text(row(text, x, room), word, SMALL, ink, false);
-    x += c.width(word, SMALL) + px(k, 12.0);
-    c.text(row(text, x, room), act, SMALL, MUT, false);
+    faded(c, text, level, (0.0, 0.0), || {
+        c.text(row(text, x, room), word, SMALL, ink, false);
+        c.text(row(text, x + c.width(word, SMALL) + px(k, 12.0), room), act, SMALL, MUT, false);
+    });
+}
+
+/// The toast that says a session has opened, in the middle of the window, over the header's lower half:
+/// the agent's initial on its colour, its `name` and that it opened its desktop, and under that where the
+/// desktop is (`place`).
+pub fn toast(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str) {
+    let k = l.k;
+    let (bold, plain, small) = (Font::text(13.5, 700), Font::text(13.5, 400), Font::text(12.0, 400));
+    let said = "가 자기 데스크탑을 열었음";
+    let (name_w, said_w) = (c.width(name, bold), c.width(said, plain));
+    let words = (name_w + said_w).max(c.width(place, small));
+    let w = (px(k, 13.0) + px(k, 26.0) + px(k, 10.0) + words + px(k, 15.0)).min((l.head.right - l.head.left - 2 * px(k, 12.0)).max(0));
+    let left = (l.head.left + l.head.right - w) / 2;
+    let at = RECT { left, top: l.head.top + px(k, 24.0), right: left + w, bottom: l.head.top + px(k, 24.0 + 60.25) };
+    c.shadow(at, 10.0 * k, 32.0 * k, px(k, 12.0), 0.64);
+    c.fill_round(at, 10.0 * k, (0x26, 0x26, 0x28), 1.0);
+    c.frame_round(at, 10.0 * k, line(k, 1.0), (0x3c, 0x3c, 0x40), 1.0);
+    c.clip(at);
+    let face = boxed(at.left + px(k, 13.0), mid(at), px(k, 26.0), px(k, 26.0));
+    c.fill_round(face, 7.0 * k, colour, 1.0);
+    let initial: String = name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    c.text(face, &initial, Font::text(12.0, 700), WHITE, true);
+    let (x, end) = (face.right + px(k, 10.0), at.right - px(k, 15.0));
+    let first = RECT { left: x, top: at.top + px(k, 11.0), right: end, bottom: at.top + px(k, 31.25) };
+    c.text(first, name, bold, FG, false);
+    if x + name_w < end {
+        c.text(row(first, x + name_w, end), said, plain, FG, false);
+    }
+    c.text(RECT { top: first.bottom, bottom: at.top + px(k, 49.25), ..first }, place, small, MUT, false);
+    c.unclip();
 }
 
 /// The line that frames the picture drawn in `pr`: just outside it, `width` wide, its corners round.
@@ -525,12 +647,14 @@ pub fn ask_bar(c: &Canvas, l: &Layout, colour: Rgb, reason: &str) {
     }
 }
 
-/// One thing in the log: a sign for its kind, what was done and to what, and how long ago.
+/// One thing in the log: a sign for its kind, what was done and to what, and how long ago; and for how many
+/// seconds the row is in the log (a new one comes in).
 pub struct Row {
     pub sign: char,
     pub what: String,
     pub detail: String,
     pub when: String,
+    pub age: f32,
 }
 
 /// How high a row of the log is, and where the rows begin under the top of the log.
@@ -545,14 +669,16 @@ pub fn rows_shown(l: &Layout) -> usize {
 }
 
 /// The log at the right of the picture: its name and how many actions there were (`count`), the newest of
-/// them first, and `foot` under them.
-pub fn side(c: &Canvas, l: &Layout, count: u64, rows: &[Row], foot: &str) {
+/// them first, and `foot` under them (and how much of that shows). A row that is new makes room for itself
+/// (the rows under it go down), comes in from a little above, and is lit in the agent's `colour` for a
+/// moment.
+pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot: (&str, f32)) {
     let (k, at) = (l.k, l.side);
     if at.right <= at.left {
         return;
     }
     c.clip(at);
-    c.fill(at, (0x19, 0x19, 0x1b), if l.glass { 0.7 } else { 1.0 });
+    c.fill(at, (0x19, 0x19, 0x1b), 1.0 - 0.3 * l.glass.clamp(0.0, 1.0));
     let edge = line(k, 1.0) as i32;
     c.fill(RECT { right: at.left + edge, ..at }, LINE, 1.0);
     let (left, right) = (at.left + edge + px(k, 16.0), at.right - px(k, 16.0));
@@ -563,8 +689,23 @@ pub fn side(c: &Canvas, l: &Layout, count: u64, rows: &[Row], foot: &str) {
     c.text(row(title, left, counted_left - px(k, 8.0)), "동작 기록", Font::text(13.0, 600), FG, false);
     let foot_at = RECT { top: (at.bottom - px(k, LOG_FOOT)).max(title.bottom), ..at };
     c.clip(RECT { top: at.top + px(k, ROWS_FROM), bottom: foot_at.top, ..at });
+    // How much the rows above are not yet as high as they will be.
+    let mut short = 0.0f32;
     for (i, r) in rows.iter().enumerate() {
-        let top = at.top + px(k, ROWS_FROM + ROW * i as f32);
+        let grown = came(r.age, 0.0, 0.26);
+        let top = at.top + px(k, ROWS_FROM + ROW * i as f32) - short.round() as i32;
+        short += ROW * k * (1.0 - grown);
+        let whole = RECT { left: at.left + edge, top, right: at.right, bottom: top + px(k, ROW) };
+        c.clip(RECT { bottom: top + (ROW * k * grown).round() as i32, ..whole });
+        let lit = 1.0 - came(r.age, 0.0, 1.1);
+        if lit > 0.0 {
+            c.fill(whole, colour, 0.12 * lit);
+            c.fill(RECT { right: whole.left + px(k, 2.0), ..whole }, colour, lit);
+        }
+        let there = came(r.age, 0.0, 0.24);
+        if there < 1.0 {
+            c.group(whole, there, 1.0, (0.0, 0.0), (0.0, -6.0 * k * (1.0 - grown)));
+        }
         let tile = RECT { left, top: top + px(k, 7.0), right: left + px(k, 26.0), bottom: top + px(k, 33.0) };
         c.fill_round(tile, px(k, 6.0) as f32, WIN3, 1.0);
         c.text(tile, &r.sign.to_string(), Font::icon(13.0), FG, true);
@@ -577,10 +718,14 @@ pub fn side(c: &Canvas, l: &Layout, count: u64, rows: &[Row], foot: &str) {
             c.text(row(first, said, right), &r.detail, SMALL, MUT, false);
         }
         c.text(RECT { top: first.bottom, bottom: top + px(k, 43.0), ..first }, &r.when, Font::text(11.5, 400), DIM, false);
+        if there < 1.0 {
+            c.ungroup();
+        }
+        c.unclip();
     }
     c.unclip();
     c.fill(RECT { bottom: foot_at.top + edge, ..foot_at }, LINE, 1.0);
-    c.text(row(foot_at, left, right), foot, Font::text(12.0, 400), MUT, false);
+    faded(c, foot_at, foot.1, (0.0, 0.0), || c.text(row(foot_at, left, right), foot.0, Font::text(12.0, 400), MUT, false));
     c.unclip();
 }
 
@@ -593,9 +738,15 @@ pub struct Known {
 }
 
 /// The screen while no session shows: what will appear here, which agents are set up to open one, what to say
-/// to them, and `last` (the session that was here before, if any).
-pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str) {
+/// to them, and `last` (the session that was here before, if any). `age`: for how many seconds it shows (its
+/// parts come up one after the other, and rings go out from its badge while it waits); none: nothing moves.
+pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f32>) {
     let k = l.k;
+    // The parts, from the top: each a twentieth of a second after the one before, from a little lower.
+    let part = |n: usize, what: &dyn Fn()| {
+        let there = age.map_or(1.0, |age| came(age, 0.05 * n as f32, 0.34));
+        faded(c, l.body, there, (0.0, 8.0 * k * (1.0 - there)), what);
+    };
     let w = px(k, 520.0).min((l.body.right - l.body.left - 2 * px(k, 24.0)).max(0));
     let rows = agents.len() as f32;
     let card_h = rows * 37.5 + (rows - 1.0).max(0.0) + 2.0;
@@ -603,40 +754,56 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str) {
     let (x, top) = ((l.body.left + l.body.right - w) / 2, (l.body.top + l.body.bottom - px(k, all)) / 2);
     let at = |y: f32, h: f32| RECT { left: x, top: top + px(k, y), right: x + w, bottom: top + px(k, y + h) };
     c.clip(l.body);
+    // On the window's own colour, whatever tints the rest of it.
+    c.fill(l.body, WIN, 1.0);
     // A badge: a screen.
     let badge = RECT { right: x + px(k, 52.0), ..at(0.0, 52.0) };
-    c.fill_round(badge, 13.0 * k, WIN3, 1.0);
-    c.text(badge, "\u{E7F4}", Font::icon(22.0), FG, true);
-    c.text(at(68.0, 32.0), "에이전트 화면이 여기에 뜸", Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false);
-    c.text(at(104.0, 21.0), "아래 에이전트가 doppeldesk 세션을 열면 바로 보이고, 동작마다 포인터가 따라 움직임.", Font::text(14.0, 400), MUT, false);
+    part(0, &|| {
+        c.fill_round(badge, 13.0 * k, WIN3, 1.0);
+        c.text(badge, "\u{E7F4}", Font::icon(22.0), FG, true);
+        // Two rings go out from it, one half a turn after the other (the second not before that).
+        for (after, age) in [0.0, 1.2].into_iter().filter_map(|after| age.filter(|age| *age >= after).map(|age| (after, age))) {
+            let gone = OUT.at(((age - after) % 2.4) / 2.4);
+            let (size, middle) = (1.0 + 0.9 * gone, ((badge.left + badge.right) as f32 / 2.0, (badge.top + badge.bottom) as f32 / 2.0));
+            c.group(grown(badge, px(k, 30.0)), 0.55 * (1.0 - gone), size, middle, (0.0, 0.0));
+            c.frame_round(badge, 13.0 * k, 1.5 * k, (0x8a, 0x8a, 0x90), 1.0);
+            c.ungroup();
+        }
+    });
+    part(1, &|| c.text(at(68.0, 32.0), "에이전트 화면이 여기에 뜸", Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false));
+    part(2, &|| c.text(at(104.0, 21.0), "아래 에이전트가 doppeldesk 세션을 열면 바로 보이고, 동작마다 포인터가 따라 움직임.", Font::text(14.0, 400), MUT, false));
     let label = Font::text(12.0, 400);
-    c.text(at(143.0, 18.0), "연결된 에이전트", label, MUT, false);
-    let card = at(167.0, card_h);
-    c.fill_round(card, 8.0 * k, WIN2, 1.0);
-    c.frame_round(card, 8.0 * k, line(k, 1.0), LINE, 1.0);
-    for (i, agent) in agents.iter().enumerate() {
-        let r = at(168.0 + i as f32 * 38.5, 37.5);
-        if i > 0 {
-            c.fill(RECT { top: r.top - line(k, 1.0) as i32, bottom: r.top, ..r }, LINE, 1.0);
+    part(3, &|| c.text(at(143.0, 18.0), "연결된 에이전트", label, MUT, false));
+    part(4, &|| {
+        let card = at(167.0, card_h);
+        c.fill_round(card, 8.0 * k, WIN2, 1.0);
+        c.frame_round(card, 8.0 * k, line(k, 1.0), LINE, 1.0);
+        for (i, agent) in agents.iter().enumerate() {
+            let r = at(168.0 + i as f32 * 38.5, 37.5);
+            if i > 0 {
+                c.fill(RECT { top: r.top - line(k, 1.0) as i32, bottom: r.top, ..r }, LINE, 1.0);
+            }
+            let y = mid(r);
+            c.disc(((x + px(k, 16.0)) as f32, y as f32), 4.0 * k, agent.colour, 1.0);
+            let (said, ink) = if agent.registered { ("doppeldesk 등록됨", MUT) } else { ("doppeldesk 등록 안 됨", DIM) };
+            let said_left = r.right - px(k, 12.0) - c.width(said, BODY);
+            c.text(row(r, said_left, r.right), said, BODY, ink, false);
+            if agent.registered {
+                c.text(boxed(said_left - px(k, 19.0), y, px(k, 16.0), px(k, 20.0)), "\u{E73E}", Font::icon(13.0), OK, true);
+            }
+            c.text(row(r, x + px(k, 30.0), said_left - px(k, 24.0)), agent.name, BODY, FG, false);
         }
-        let y = mid(r);
-        c.disc(((x + px(k, 16.0)) as f32, y as f32), 4.0 * k, agent.colour, 1.0);
-        let (said, ink) = if agent.registered { ("doppeldesk 등록됨", MUT) } else { ("doppeldesk 등록 안 됨", DIM) };
-        let said_left = r.right - px(k, 12.0) - c.width(said, BODY);
-        c.text(row(r, said_left, r.right), said, BODY, ink, false);
-        if agent.registered {
-            c.text(boxed(said_left - px(k, 19.0), y, px(k, 16.0), px(k, 20.0)), "\u{E73E}", Font::icon(13.0), OK, true);
-        }
-        c.text(row(r, x + px(k, 30.0), said_left - px(k, 24.0)), agent.name, BODY, FG, false);
-    }
+    });
     let below = 167.0 + card_h;
-    c.text(at(below + 16.0, 18.0), "에이전트한테 이렇게 말하면 시작됨", label, MUT, false);
-    let prompt = at(below + 40.0, 41.0);
-    c.fill_round(prompt, 7.0 * k, (0x15, 0x15, 0x17), 1.0);
-    c.frame_round(prompt, 7.0 * k, line(k, 1.0), LINE, 1.0);
-    c.text(row(prompt, x + px(k, 13.0), prompt.right - px(k, 13.0)), "doppeldesk로 메모장 열어서 회의록 초안 써 줘", Font::text(14.0, 400), FG, false);
+    part(5, &|| {
+        c.text(at(below + 16.0, 18.0), "에이전트한테 이렇게 말하면 시작됨", label, MUT, false);
+        let prompt = at(below + 40.0, 41.0);
+        c.fill_round(prompt, 7.0 * k, (0x15, 0x15, 0x17), 1.0);
+        c.frame_round(prompt, 7.0 * k, line(k, 1.0), LINE, 1.0);
+        c.text(row(prompt, x + px(k, 13.0), prompt.right - px(k, 13.0)), "doppeldesk로 메모장 열어서 회의록 초안 써 줘", Font::text(14.0, 400), FG, false);
+    });
     if !last.is_empty() {
-        c.text(at(below + 93.0, 18.0), last, label, DIM, false);
+        part(6, &|| c.text(at(below + 93.0, 18.0), last, label, DIM, false));
     }
     c.unclip();
 }
@@ -675,6 +842,32 @@ mod tests {
             assert!(l.head.bottom <= area.bottom && l.foot.top >= l.head.bottom);
             assert_eq!(rows_shown(&l), 0);
         }
+    }
+
+    #[test]
+    fn the_log_slides_in_from_the_right() {
+        let l = layout(RECT { left: 0, top: 0, right: 1160, bottom: 688 }, 1.0);
+        assert_eq!(l.slid(1.0), l);
+        // Not in yet: it lies beside the window, and the picture's part is all of the body.
+        let out = l.slid(0.0);
+        assert_eq!((out.side.left, out.side.right, out.scr.right, out.room.right), (1160, 1450, 1160, 1145));
+        assert_eq!((out.head, out.foot, out.body, out.room.left), (l.head, l.foot, l.body, l.room.left));
+        // Half in: as wide as ever, half of it in the window.
+        let half = l.slid(0.5);
+        assert_eq!((half.side.left, half.side.right, half.scr.right, half.room.right), (1015, 1305, 1015, 1000));
+        // More than all, or less than nothing: as all, as nothing.
+        assert_eq!((l.slid(7.0), l.slid(-1.0)), (l, out));
+        // A window without a log has nothing to slide.
+        let narrow = layout(RECT { left: 0, top: 0, right: 700, bottom: 688 }, 1.0);
+        assert_eq!(narrow.slid(0.3), narrow);
+    }
+
+    #[test]
+    fn what_comes_in_waits_and_then_is_there() {
+        assert_eq!((came(0.0, 0.0, 0.26), came(0.26, 0.0, 0.26), came(f32::MAX, 0.06, 0.26)), (0.0, 1.0, 1.0));
+        assert_eq!(came(0.05, 0.06, 0.26), 0.0, "it waits first");
+        let part = came(0.1, 0.06, 0.26);
+        assert!(part > 0.0 && part < 1.0, "{part}");
     }
 
     #[test]

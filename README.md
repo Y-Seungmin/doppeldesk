@@ -57,6 +57,10 @@ pictures that come with Windows 11, a picture file you pick, a plain colour, or 
 is). The window's own parts take a soft tint of that backdrop. It is drawn in this window only: the agent's
 screenshots never have it. Both choices are kept (HKCU\Software\doppeldesk, `WatchCamera` and `WatchBackdrop`).
 
+What comes and goes in the window does so over a moment: a session's picture opens from a line, its log slides
+in, a new row of the log is lit, the pointer glides to where the agent acts. With "Animation effects" turned off in
+Windows' settings nothing of that moves.
+
 To watch inside a terminal instead (with the same Ctrl+] control):
 
 ```

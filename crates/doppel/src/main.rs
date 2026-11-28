@@ -17,6 +17,7 @@ mod watch_set;
 mod watch_draw;
 mod watch_cam;
 mod watch_look;
+mod watch_move;
 mod watch_input;
 
 use rmcp::{ServiceExt, transport::stdio};
