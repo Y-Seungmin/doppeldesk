@@ -160,13 +160,17 @@ Copilot:
 { "mcpServers": { "doppeldesk": { "command": "C:/path/to/doppel.exe", "args": ["mcp"] } } }
 ```
 
+Copilot's reference also asks for the tools a server may offer: add `"type": "local", "tools": ["*"]` to the entry
+there.
+
 Both ask before a server or a tool is used, and a run with nobody to ask has to be told beforehand:
 
 - Cursor CLI: approve the server once with `agent mcp enable doppeldesk` (until then it is "not loaded (needs
   approval)"), and allow its tools in `.cursor/cli.json` of the project or `~/.cursor/cli-config.json`:
   `{ "permissions": { "allow": ["Mcp(doppeldesk:*)"], "deny": [] } }` (without it the first call ends with "Tool
   rejected: User rejected MCP: doppeldesk-session_start"). Then `agent -p "..." --trust` runs; `--trust` is for a
-  folder Cursor has not been told to trust. `--approve-mcps --force` does it without either file, but reaches
+  folder Cursor has not been told to trust, and trusts all of it for that run, its project hooks included: use it
+  on a folder whose `.cursor` files you know. `--approve-mcps --force` does it without either file, but reaches
   further: every MCP server of the workspace is approved, and shell commands and file writes are not asked about.
 - Copilot CLI: `copilot -p "..." --allow-tool doppeldesk` allows every tool of the server.
 
