@@ -236,6 +236,15 @@ pub struct Pull {
     part: isize,
     start: [i32; 4],
     limits: [i32; 4],
+    /// Where it was asked to be last. The request is posted: the window may not be there yet.
+    asked: Option<[i32; 4]>,
+}
+
+/// Whether a step has nothing to ask: the window was asked for that place last, or was never asked and is there.
+/// Not "it is there now": a window slow to take the place before is still where it was, and a step back to
+/// that place left out would leave it at the place before when it gets there (review of 284213f).
+fn nothing_to_ask(asked: Option<[i32; 4]>, was: [i32; 4], want: [i32; 4]) -> bool {
+    asked.map_or(want == was, |asked| asked == want)
 }
 
 impl Pull {
@@ -244,7 +253,7 @@ impl Pull {
     pub fn begin(h: HWND, part: isize) -> Option<Pull> {
         doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
         raise(h);
-        Some(Pull { h: h.0 as usize, part, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) } })
+        Some(Pull { h: h.0 as usize, part, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
     }
 
     /// What a viewer needs to draw where the window is going before the picture shows it there: none for a
@@ -260,22 +269,27 @@ impl Pull {
         let got = unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut shows as *mut _ as _, size_of::<RECT>() as u32) }.is_ok();
         let [x, y, w, hgt] = self.start;
         let inset = if got { [shows.left - x, shows.top - y, x + w - shows.right, y + hgt - shows.bottom].map(|v| v.clamp(0, 64)) } else { [0; 4] };
-        Some(doppel_proto::Held { start: self.start, part: self.part, limits: self.limits, inset })
+        Some(doppel_proto::Held { start: self.start, part: self.part, limits: self.limits, inset, from: [0; 2] })
     }
 
     /// The pointer is (dx, dy) from where the drag began: the window is moved or sized to there (Windows' own
     /// moving reads the real mouse, which is the user's). A maximized window stays as it is.
-    pub fn to(&self, dx: i32, dy: i32) -> Result<(), String> {
+    /// A window that a modal dialog has come to block meanwhile is not moved on, as it is not begun on.
+    pub fn to(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         let h = HWND(self.h as *mut _);
         if !unsafe { IsWindow(Some(h)) }.as_bool() {
             return Err(format!("{}the window that was dragged is gone", crate::windows_list::NOTHING_DONE));
         }
+        if let Some(why) = crate::windows_list::click_blocked(h) {
+            return Err(why.replacen("nothing was clicked", "nothing more was dragged", 1));
+        }
         let (was, Some(want)) = (rect(h), doppel_proto::dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
-        if state(h) != "normal" || want == was {
+        if state(h) != "normal" || nothing_to_ask(self.asked, was, want) {
             return Ok(());
         }
         let [x, y, w, hgt] = want;
         unsafe { SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) }.map_err(|e| format!("SetWindowPos: {e}"))?;
+        self.asked = Some(want);
         let asked = Instant::now();
         while rect(h) == was && asked.elapsed() < PULL_WAIT {
             std::thread::sleep(Duration::from_millis(1));
@@ -287,7 +301,7 @@ impl Pull {
 /// A left drag that began on the frame of the top-level window `h` and ended (dx, dy) from there, in one step.
 /// None: not the frame's, drag in the client area as usual.
 pub fn frame_drag(h: HWND, part: isize, dx: i32, dy: i32) -> Option<Result<(), String>> {
-    Pull::begin(h, part).map(|held| held.to(dx, dy))
+    Pull::begin(h, part).map(|mut held| held.to(dx, dy))
 }
 
 /// The windows in front of `h` that it has to pass to be in front of its own kind, front to back: shown, not
@@ -529,6 +543,16 @@ mod tests {
         for part in [1, 8, 9, 20, 0, -1] {
             assert_eq!(dragged(at, part, 10, 10), None, "{part}");
         }
+    }
+
+    #[test]
+    fn a_step_is_left_out_only_when_it_was_asked_last() {
+        use super::nothing_to_ask;
+        let (a, b) = ([0, 0, 10, 10], [50, 0, 10, 10]);
+        assert!(nothing_to_ask(None, a, a) && !nothing_to_ask(None, a, b));
+        assert!(nothing_to_ask(Some(b), a, b), "asked already: on its way");
+        // Asked to b, still at a, and now wanted back at a: asked, or it ends at b.
+        assert!(!nothing_to_ask(Some(b), a, a));
     }
 
     #[test]

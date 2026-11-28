@@ -188,6 +188,9 @@ pub struct Held {
     pub limits: [i32; 4],
     #[serde(default)]
     pub inset: [i32; 4],
+    /// Where the press of that drag was: the answer may come when the next drag has begun.
+    #[serde(default)]
+    pub from: [i32; 2],
 }
 
 impl Held {
@@ -894,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_held_window_is_told_with_the_answer_and_drawn_where_it_goes() {
-        let held = Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7] };
+        let held = Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7], from: [300, 110] };
         let a = ControlAck { seq: 9, held: Some(held), ..Default::default() };
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<ControlAck>(&json).unwrap(), a);

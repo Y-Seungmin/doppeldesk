@@ -161,8 +161,9 @@ const OUTLINE_STAYS: Duration = Duration::from_millis(250);
 /// Where the frame of the window a drag holds is now (left, top, right, bottom on the agent desktop), by what
 /// the guest told of it: drawn at once, since the picture shows the window there only a moment later (said in
 /// the third test together, 2026-11-28: "like sound that is late for the video").
+/// Only for the drag the guest told it of (`Held::from`): an answer that comes late is of the drag before.
 fn outline(held: Option<doppel_proto::Held>, at: (i32, i32), to: (i32, i32)) -> Option<[i32; 4]> {
-    held?.shows(to.0.saturating_sub(at.0), to.1.saturating_sub(at.1))
+    held.filter(|h| h.from == [at.0, at.1])?.shows(to.0.saturating_sub(at.0), to.1.saturating_sub(at.1))
 }
 
 /// Whether a double-click message of `button` is sent as the second press of a double click: only when the
@@ -843,6 +844,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 (s.ctl.press, s.ctl.clicked) = (None, None);
                 return true;
             }
+            // Another button during a drag that is being passed on is not a new press: the drag goes on.
+            if matches!(s.ctl.press, Some((.., Some(_)))) {
+                return true;
+            }
             let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
             let second = again && second_press(s.ctl.clicked.take(), button);
             s.ctl.clicked = None;
@@ -853,6 +858,15 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             true
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            // Only the button that is held ends its press: another one let go meanwhile ended a drag early.
+            let released = match msg {
+                WM_RBUTTONUP => Button::Right,
+                WM_MBUTTONUP => Button::Middle,
+                _ => Button::Left,
+            };
+            if s.ctl.press.is_some_and(|p| p.0 != released) {
+                return true;
+            }
             let _ = unsafe { ReleaseCapture() };
             let (x, y) = point();
             if let Some((button, at, (x0, y0), double, passed)) = s.ctl.press.take() {
@@ -1482,12 +1496,14 @@ mod tests {
 
     #[test]
     fn the_outline_of_a_dragged_window_goes_with_the_pointer() {
-        let held = doppel_proto::Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7] };
+        let held = doppel_proto::Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7], from: [300, 110] };
         assert_eq!(outline(Some(held), (300, 110), (300, 110)), Some([107, 100, 893, 693]));
         assert_eq!(outline(Some(held), (300, 110), (350, 90)), Some([157, 80, 943, 673]));
         // Not told yet which window the drag holds (or it holds none): nothing is drawn.
         assert_eq!(outline(None, (300, 110), (350, 90)), None);
-        assert!(outline(Some(held), (i32::MIN, 0), (i32::MAX, 0)).is_some());
+        assert!(outline(Some(doppel_proto::Held { from: [i32::MIN, 0], ..held }), (i32::MIN, 0), (i32::MAX, 0)).is_some());
+        // The window of the drag before, told late: not drawn for a drag that began somewhere else.
+        assert_eq!(outline(Some(held), (301, 110), (350, 90)), None);
     }
 
     #[test]

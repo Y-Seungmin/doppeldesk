@@ -334,8 +334,8 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
 }
 
 /// A drag that is passed on while it is made (`Action::DragLive`): where its press was, and the window it holds
-/// by its frame; none for a drag anywhere else, which is made whole when it ends.
-type Pulled = ((i32, i32), Option<crate::window_ctl::Pull>);
+/// by its frame, or the control it began on for a drag anywhere else, which is made whole when it ends.
+type Pulled = ((i32, i32), Result<crate::window_ctl::Pull, usize>);
 static PULL: Mutex<Option<Pulled>> = Mutex::new(None);
 
 /// The window a drag just began to hold, for the answer to the viewer that sent it (`ControlAck::held`).
@@ -345,7 +345,7 @@ pub fn take_held() -> Option<doppel_proto::Held> {
     HELD.lock().unwrap().take()
 }
 
-/// No drag is being made any more: other input came.
+/// No drag is being made any more: other input came, or the control it was made under ended.
 pub fn forget_pull() {
     *PULL.lock().unwrap() = None;
 }
@@ -366,23 +366,33 @@ pub fn drag_live(from: (i32, i32), to: (i32, i32), part: doppel_proto::DragPart)
             return Err(why.replacen("nothing was clicked", "nothing was dragged", 1));
         }
         *LAST_CLICK.lock().unwrap() = target.0 as usize;
-        let held = crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1));
-        *HELD.lock().unwrap() = held.as_ref().and_then(|held| held.held());
+        let held = crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1)).ok_or(target.0 as usize);
+        // Told with where its press was: the viewer draws it only for the drag that began there.
+        *HELD.lock().unwrap() = held.as_ref().ok().and_then(|held| held.held()).map(|held| doppel_proto::Held { from: [from.0, from.1], ..held });
         *pull = Some((from, held));
     }
-    let Some((_, window)) = pull.as_ref().filter(|(began, _)| *began == from) else {
+    let Some((_, held)) = pull.as_mut().filter(|(began, _)| *began == from) else {
         *pull = None;
         return Err(format!("{}no drag from {},{} is being made", crate::windows_list::NOTHING_DONE, from.0, from.1));
     };
-    let stepped = window.as_ref().map(|held| held.to(to.0 - from.0, to.1 - from.1));
-    if part == DragPart::End || matches!(stepped, Some(Err(_))) {
+    // The numbers are a viewer's: far apart, their difference is none an i32 holds.
+    let stepped = match held {
+        Ok(window) => Ok(window.to(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1))),
+        Err(began_on) => Err(*began_on),
+    };
+    if part == DragPart::End || matches!(stepped, Ok(Err(_))) {
         *pull = None;
     }
     drop(pull);
     match stepped {
-        Some(done) => done,
-        None if part == DragPart::End => drag(from, to, Button::Left),
-        None => Ok(()),
+        Ok(done) => done,
+        // Made now, on what it began on: another window that has come over that point meanwhile is not dragged
+        // in its place.
+        Err(began_on) if part == DragPart::End => match at_point(from.0, from.1) {
+            Some((target, _)) if target.0 as usize == began_on => drag(from, to, Button::Left),
+            _ => Err(format!("{}what the drag from {},{} began on is no longer there", crate::windows_list::NOTHING_DONE, from.0, from.1)),
+        },
+        Err(_) => Ok(()),
     }
 }
 

@@ -183,6 +183,8 @@ fn main() {
     // Whose turn it is, and the windows as they were when it stopped being the agent's.
     let mut turns = hold::Turns::default();
     let mut before: Option<changes::Snap> = None;
+    // The control (viewer and token) the drag being passed on was begun under: it is not gone on with under another.
+    let mut pulled_under = (0u64, 0u64);
     loop {
         let change = turns.tick(doppel_proto::now_ms());
         turn_changed(&mut turns, &mut before, change);
@@ -254,6 +256,10 @@ fn main() {
             let refused = error.is_some();
             if !refused {
                 let expires_ms = c.expires_ms;
+                if pulled_under != (c.viewer, c.token) {
+                    hidden_input::forget_pull();
+                    pulled_under = (c.viewer, c.token);
+                }
                 error = run_inputs(c.actions, |a| {
                     if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
                         Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
@@ -470,6 +476,8 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         Action::Key { keys } if hidden => hidden_input::key(&keys),
         Action::Scroll { x, y, dy } if hidden => hidden_input::scroll(x, y, dy),
         Action::Drag { from_x, from_y, to_x, to_y, button } if hidden => hidden_input::drag((from_x, from_y), (to_x, to_y), button),
+        // A person's, from a viewer (`seq` 0): the agent has `drag`.
+        Action::DragLive { .. } if seq != 0 => Err("drag_live comes from a viewer only; use drag".to_string()),
         Action::DragLive { from_x, from_y, to_x, to_y, part } if hidden => hidden_input::drag_live((from_x, from_y), (to_x, to_y), part),
         // With real input the system moves the window itself while the button is held: the whole drag at its end.
         Action::DragLive { from_x, from_y, to_x, to_y, part: doppel_proto::DragPart::End } => {

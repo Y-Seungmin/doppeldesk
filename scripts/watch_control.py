@@ -88,7 +88,7 @@ foreach ($kind in 'plain', 'password', 'readonly') {
 # A window that writes down where it is each time it is moved or sized, and each press and release in it.
 PULL_FORM = r"""Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form; $f.Text = 'dd pull'; $f.StartPosition = 'Manual'
-$f.Location = New-Object Drawing.Point(700, 300); $f.Size = New-Object Drawing.Size(600, 400)
+$f.Location = New-Object Drawing.Point(60, 60); $f.Size = New-Object Drawing.Size(600, 400)
 $f.MinimumSize = New-Object Drawing.Size(320, 240)
 $log = '%s'
 $say = { param($what, $a, $b, $c, $d) [IO.File]::AppendAllText($log, "$what $a $b $c $d`n") }
