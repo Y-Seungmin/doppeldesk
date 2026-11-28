@@ -239,9 +239,9 @@ fn told(hwnd: HWND, f: &RECT, kind: WinKind, screen: (i32, i32)) -> Option<WinRe
 }
 
 /// The windows on a screen that is copied as it is (Windows Sandbox), front to back: every shown window with a
-/// frame on the screen, the shell's own among them (its desktop and taskbar).
-fn shown_windows() -> Vec<WinRect> {
-    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+/// frame on the screen, the shell's own among them (its desktop and taskbar). `screen`: the size of the picture
+/// they are told with (the screen as it was when that was taken).
+fn shown_windows(screen: (i32, i32)) -> Vec<WinRect> {
     let all = crate::windows_list::visible(false).into_iter();
     all.filter_map(|hwnd| unsafe { framed(hwnd, false) }.and_then(|(_, f, _, kind)| told(hwnd, &f, kind, screen))).take(WINDOWS_MAX).collect()
 }
@@ -485,7 +485,7 @@ pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
 
 /// `grab_screen` for the viewer loop's stream of pictures (see `grab_windows`).
 pub fn grab_screen_for_viewers(hidden: bool) -> windows::core::Result<Pictured> {
-    if hidden { grab_windows(true) } else { grab().map(|(w, h, px)| (w, h, px, shown_windows())) }
+    if hidden { grab_windows(true) } else { grab().map(|(w, h, px)| (w, h, px, shown_windows((w as i32, h as i32)))) }
 }
 
 /// A part of the screen to return: the rectangle (x, y, w, h, screen pixels) and, when clamping changed it, the one

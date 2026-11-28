@@ -1039,7 +1039,10 @@ fn picture_rect(area: RECT, f: &Frame) -> RECT {
     // Never less than nothing: a window lower than its status line has no room for the picture.
     let (aw, ah) = ((area.right - area.left).max(0) as f64, (area.bottom - area.top - BAR).max(0) as f64);
     let k = (aw / f.w as f64).min(ah / f.h as f64);
-    let (w, h) = ((f.w as f64 * k) as i32, (f.h as f64 * k) as i32);
+    // At least a pixel each way where there is room at all: a picture much wider than high (a part of the
+    // desktop one pixel high) would round to nothing, and then it has no place and no point of it can be clicked.
+    let least = if aw >= 1.0 && ah >= 1.0 { 1 } else { 0 };
+    let (w, h) = (((f.w as f64 * k) as i32).max(least).min(aw as i32), ((f.h as f64 * k) as i32).max(least).min(ah as i32));
     let (x, y) = (area.left + (aw as i32 - w) / 2, area.top + (ah as i32 - h) / 2);
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
@@ -1111,6 +1114,10 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
                 SelectObject(dc, op);
                 let _ = DeleteObject(pen.into());
             }
+            // What marks the agent's action is drawn on the picture only: a point outside the part that shows
+            // is not marked in the margin beside it.
+            let on_picture = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::IntersectClipRect(dc, pr.left, pr.top, pr.right, pr.bottom);
             if let Some((rect, at, t)) = s.lock {
                 let target = match rect {
                     Some([l, tp, r, b]) => {
@@ -1160,6 +1167,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
                 draw_pointer(dc, px, py, colour, darker(colour));
                 draw_tag(dc, px, py, &s.agent.0, colour, pr);
             }
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, on_picture);
         } else {
             let mut r = area;
             r.bottom -= BAR;
@@ -1563,6 +1571,10 @@ mod tests {
         assert_eq!(on_picture(pr, screen, 5000, 270, true), Some((1998, 500)));
         assert_eq!(on_picture(pr, screen, -40, -40, true), Some((0, 0)));
         assert_eq!(on_picture(pr, screen, 510, 9000, true), Some((1000, 998)));
+        // A picture 1280 wide and 1 high in a narrower window still has a place, and its one row can be clicked.
+        let thin = picture_rect(RECT { left: 0, top: 0, right: 800, bottom: 600 }, &Frame { w: 1280, h: 1, bgra: Vec::new() });
+        assert_eq!((thin.right - thin.left, thin.bottom - thin.top), (800, 1));
+        assert_eq!(on_picture(thin, [0, 50, 1280, 1], 400, thin.top, false), Some((640, 50)));
         // No room for the picture: nowhere.
         assert_eq!(on_picture(RECT { left: 10, top: 20, right: 10, bottom: 20 }, screen, 10, 20, true), None);
     }
