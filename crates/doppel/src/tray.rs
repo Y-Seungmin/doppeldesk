@@ -556,14 +556,8 @@ const KEPT: [usize; 7] = [16, 20, 24, 32, 40, 48, 64];
 /// One of those pictures at `size`: the smallest kept one that is not smaller (the largest, for a size beyond
 /// them), each pixel the one of it that lies there.
 fn kept(set: &[u8], size: usize) -> Vec<u32> {
-    let (mut from, mut side) = (0, KEPT[0]);
-    for s in KEPT {
-        side = s;
-        if s >= size {
-            break;
-        }
-        from += s * s * 4;
-    }
+    let n = KEPT.iter().position(|&s| s >= size).unwrap_or(KEPT.len() - 1);
+    let (from, side) = (KEPT[..n].iter().map(|s| s * s * 4).sum::<usize>(), KEPT[n]);
     let at = |x: usize, y: usize| {
         let i = from + ((y * side / size) * side + x * side / size) * 4;
         set.get(i..i + 4).map_or(0, |p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
@@ -808,7 +802,9 @@ mod tests {
         assert_eq!((MARK.len(), FACE.len()), (41024, 41024));
         assert_eq!(kept(FACE, 20).len(), 400);
         assert_eq!(kept(FACE, 22)[0], kept(FACE, 24)[0]);
-        assert_eq!(kept(FACE, 96).len(), 96 * 96);
+        let (large, largest) = (kept(FACE, 96), kept(FACE, 64));
+        assert_eq!(large.len(), 96 * 96);
+        assert_eq!((large[48 * 96 + 48], large[48 * 96 + 48] >> 24), (largest[32 * 64 + 32], 0xff)); // of the largest
         assert_eq!(icon_pixels(32, (1, 2, 3), true).len(), 32 * 32);
     }
 

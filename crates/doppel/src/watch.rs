@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON};
 use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO};
 use windows::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_SETTINGCHANGE};
 
@@ -374,7 +374,7 @@ fn caption(hwnd: HWND, wall: &Wall) {
 /// window's own colour, and over it Pel in lines, as high as the body and at its right, faint. Whether it was
 /// drawn: then the screen's parts stand beside it.
 fn waits_ground(canvas: &mut Canvas, l: &look::Layout, art: Option<&Frame>) -> bool {
-    let Some(art) = art.filter(|_| look::waits_art(l)) else { return false };
+    let Some(art) = art.filter(|a| look::waits_art(l, a.w, a.h)) else { return false };
     let body = l.body;
     canvas.fill(body, look::WIN, 1.0);
     let high = (body.bottom - body.top) as f32;
@@ -386,6 +386,22 @@ fn waits_ground(canvas: &mut Canvas, l: &look::Layout, art: Option<&Frame>) -> b
     let drawn = canvas.picture(SLOT_WAITS, art.pixels(), body, over, 0.0, false);
     canvas.ungroup();
     drawn
+}
+
+/// The window's icons: Pel's face, as large as the taskbar and the title bar show it on the screen the window
+/// is on (again when it comes to a screen of another scale). The ones it had are given back to Windows.
+fn set_icons(hwnd: HWND) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            if let Some(icon) = crate::tray::face_icon(GetSystemMetricsForDpi(metric, dpi)) {
+                let old = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+                if old.0 != 0 {
+                    let _ = DestroyIcon(HICON(old.0 as _));
+                }
+            }
+        }
+    }
 }
 
 /// What the note under the backdrops says of the one that is chosen.
@@ -1171,12 +1187,7 @@ pub fn run() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
-        // Its icon: Pel's face, as large as the taskbar and the title bar show it.
-        for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
-            if let Some(icon) = crate::tray::face_icon(GetSystemMetrics(metric)) {
-                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
-            }
-        }
+        set_icons(hwnd);
         // A dark title bar, whatever the system's app mode: the window is dark. (An older Windows that does not
         // know the attribute keeps its light one.)
         let dark = windows::core::BOOL::from(true);
@@ -1328,6 +1339,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // Moved to a screen of another scale: the size Windows proposes keeps the window as big as it looked.
                 let to = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                set_icons(hwnd);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {

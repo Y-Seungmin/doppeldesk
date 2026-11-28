@@ -739,10 +739,12 @@ pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot:
     c.unclip();
 }
 
-/// Whether the picture behind the screen that waits has room beside what the screen says: in a body 900
-/// wide or more.
-pub fn waits_art(l: &Layout) -> bool {
-    l.body.right - l.body.left >= px(l.k, 900.0)
+/// Whether the picture behind the screen that waits (`w` x `h`, drawn as high as the body) has room beside
+/// what the screen says: in a body 900 wide or more, of which it takes no more than 85 in 100 (79 as the
+/// window opens), so that it is whole and its figure right of the screen's parts.
+pub fn waits_art(l: &Layout, w: i32, h: i32) -> bool {
+    let (wide, high) = ((l.body.right - l.body.left) as f32, (l.body.bottom - l.body.top) as f32);
+    wide >= px(l.k, 900.0) as f32 && high * w as f32 / h.max(1) as f32 <= wide * 0.85
 }
 
 /// An agent that may open a session, for the screen that shows while there is none: its name, its colour, and
@@ -824,6 +826,16 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_that_waits_is_drawn_only_where_it_is_whole_beside_the_parts() {
+        let of = |w, h| waits_art(&layout(RECT { left: 0, top: 0, right: w, bottom: h }, 1.0), 1536, 1024);
+        assert!(of(1160, 688)); // as the window opens
+        assert!(!of(899, 500)); // too narrow for both
+        assert!(!of(900, 1578)); // higher than wide: the picture would be cut and under the parts
+        assert!(!of(1160, 780)); // 736 high: 1104 of 1160
+        assert!(of(1920, 1080));
+    }
 
     #[test]
     fn the_window_is_a_header_a_body_and_a_status_line() {
