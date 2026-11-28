@@ -164,6 +164,9 @@ Both ask before a server or a tool is used, and a run with nobody to ask has to 
 
 - Cursor CLI: `agent -p "..." --approve-mcps --force`. Without `--approve-mcps` the server is "not loaded (needs
   approval)"; without `--force` the first call ends with "Tool rejected: User rejected MCP: doppeldesk-session_start".
+  Both reach further than doppeldesk: `--approve-mcps` approves every MCP server the workspace has, and `--force`
+  also lets the agent run shell commands and write files without asking. Use them where that is acceptable, or
+  narrow what is allowed with Cursor's CLI permissions.
 - Copilot CLI: `copilot -p "..." --allow-tool doppeldesk` allows every tool of the server.
 
 The same task as for Codex, run on 28 November 2026 on the hidden desktop: Cursor CLI 2026.11.22 (model "Auto"),
