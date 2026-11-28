@@ -59,9 +59,10 @@ def dip(h, v):
 
 
 def body(h):
-    """The watch window's body (left, top, right, bottom): its client area under the header, over the status line."""
+    """The picture's part of the watch window (left, top, right, bottom): its client area under the header, over
+    the status line, and left of the log (290 wide, in a window 760 wide or more), as `watch_look::layout`."""
     r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
-    return 0, dip(h, 44), r.right, r.bottom - dip(h, 34)
+    return 0, dip(h, 44), r.right - (dip(h, 290) if r.right >= dip(h, 760) else 0), r.bottom - dip(h, 34)
 
 
 def done_point(h):

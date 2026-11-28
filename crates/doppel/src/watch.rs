@@ -132,6 +132,9 @@ struct State {
     known: Vec<look::Known>,
     /// The session that was on screen before: whose it was, and when it ended.
     last: Option<(String, Instant)>,
+    /// What happened in the session on screen since this window shows it, the newest first (at most LOG_MAX),
+    /// and when this window saw it.
+    log: std::collections::VecDeque<(Event, Instant)>,
     wic: IWICImagingFactory,
     /// What the window is drawn with (it keeps the drawing surface and the picture's bitmap between paints).
     canvas: std::cell::RefCell<Canvas>,
@@ -357,6 +360,64 @@ fn button_pressed(drawn: &Buttons, session: u64, x: i32, y: i32) -> Option<Press
     Some(if drawn.session == session { what } else { Pressed::Nothing })
 }
 
+/// One thing in the log at the right of the picture.
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    /// The first row of a session, with its desktop (`desk`). `started`: the row is of when the session
+    /// started; otherwise (that is not known) of when this window began to show it.
+    Began { desk: String, started: bool },
+    Did(LastAction),
+}
+
+/// Since when the first row of a session's log is, and whether that is the session's start: it is, as long
+/// ago as the agent's server wrote who it is into the session's folder (`age`, which it does on starting the
+/// session); when that cannot be told, the row is of now, when this window began to show the session.
+fn began_at(age: Option<Duration>, now: Instant) -> (bool, Instant) {
+    match age.and_then(|d| now.checked_sub(d)) {
+        Some(t) => (true, t),
+        None => (false, now),
+    }
+}
+
+/// How much of the log is kept: more than a window on any screen shows of it.
+const LOG_MAX: usize = 100;
+
+/// Put `event` at the head of the log; the oldest goes when there are more than LOG_MAX.
+fn logged(log: &mut std::collections::VecDeque<(Event, Instant)>, event: Event, now: Instant) {
+    log.push_front((event, now));
+    log.truncate(LOG_MAX);
+}
+
+/// A row of the log for `event`: the sign for its kind, what was done, and to what or with what.
+fn row_of(event: &Event) -> (char, String, String) {
+    const SCREEN: char = '\u{E7F4}';
+    const MOUSE: char = '\u{E962}';
+    const LETTERS: char = '\u{E8D2}';
+    const KEYS: char = '\u{E765}';
+    const PROGRAM: char = '\u{E756}';
+    const WINDOW: char = '\u{E737}';
+    let a = match event {
+        Event::Began { desk, started } => return (SCREEN, if *started { "세션 시작" } else { "보기 시작" }.into(), desk.clone()),
+        Event::Did(a) => a,
+    };
+    let (name, value) = a.text.split_once('\u{1f}').unwrap_or((a.text.as_str(), ""));
+    let target = if name.is_empty() { a.x.zip(a.y).map(|(x, y)| format!("({x}, {y})")).unwrap_or_default() } else { format!("\"{}\"", short(name, 30)) };
+    let (sign, what, detail) = match a.kind.as_str() {
+        "click" => (MOUSE, "클릭", target),
+        "right_click" => (MOUSE, "오른쪽 클릭", target),
+        "double_click" => (MOUSE, "더블클릭", target),
+        "drag" => (MOUSE, "끌기", target),
+        "scroll" => (MOUSE, "스크롤", if a.text == "down" { "아래로" } else { "위로" }.to_string()),
+        "type" => (LETTERS, "입력", format!("\"{}\"", short(&a.text, 40))),
+        "set_value" => (LETTERS, "입력", format!("{target} 칸에 \"{}\"", short(value, 40))),
+        "key" => (KEYS, "키", a.text.clone()),
+        "launch" => (PROGRAM, "실행", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text).to_string()),
+        "window" => (WINDOW, "창", format!("{target} {}", window_op(value))),
+        other => (MOUSE, other, target),
+    };
+    (sign, what.to_string(), detail)
+}
+
 /// What becomes of "not heard from since" (`lost`) as the guest of the session on screen beats or not: since
 /// when it is not heard from, and whether it was just heard from again.
 fn hearing(lost: Option<Instant>, beats: bool, now: Instant) -> (Option<Instant>, bool) {
@@ -502,6 +563,7 @@ pub fn run() -> Result<(), String> {
                 back: None,
                 known: known_agents(),
                 last: None,
+                log: Default::default(),
                 wic,
                 canvas: canvas.into(),
             })
@@ -763,6 +825,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.last = Some((s.agent.0.clone(), now));
             (s.shown, s.frame, s.lost, s.back) = (None, None, None, None);
             (s.from, s.to, s.ring, s.lock, s.action) = (None, None, None, None, None);
+            s.log.clear();
             s.known = known_agents();
             changed = true;
         }
@@ -813,6 +876,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             (s.from, s.to, s.ring, s.lock, s.action) = (None, None, None, None, None);
             (s.lost, s.back) = (None, None);
         }
+        let began = s.shown.as_ref().is_none_or(|(_, d, shown)| *d != dir || shown.session != l.session);
         if l.jpeg && old.as_ref().is_none_or(|o| o.key() != l.key()) {
             // Count the frame as shown only once its picture was read: the file may be mid-replace; retry next tick.
             let f = match decode(&s.wic, &dir.join(live_file(l.frame, true))) {
@@ -827,6 +891,14 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.frame = Some(f);
             s.sources[i].frame = l.key();
         }
+        // The log is of the session on screen: it begins anew with another one (only now, when that one's
+        // picture is taken: one that is refused leaves the screen and the log as they were).
+        if began {
+            s.log.clear();
+            let age = std::fs::metadata(dir.join(AGENT_NAME)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let (started, at) = began_at(age, now);
+            logged(&mut s.log, Event::Began { desk: desk(&name, &l).replace(" · ", " "), started }, at);
+        }
         if let Some(a) = &l.action
             && old.as_ref().and_then(|o| o.action.as_ref()).is_none_or(|o| o.n != a.n)
         {
@@ -840,6 +912,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
                 }
             }
             s.action = Some((a.clone(), now));
+            logged(&mut s.log, Event::Did(a.clone()), now);
         }
         s.shown = Some((name, dir, l));
         changed = true;
@@ -895,6 +968,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     // again, the one that ended.
     let second = |t: Option<Instant>| t.is_some_and(|t| t.elapsed().as_millis() % 1000 < 40);
     let said = second(s.action.as_ref().map(|(_, t)| *t))
+        || second(s.log.front().map(|(_, t)| *t))
         || second(s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)))
         || second(s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t));
     changed || gliding || ringing || locked || turning || said
@@ -1335,11 +1409,22 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // A session that is not heard from: its picture, and what is drawn on it, is dimmed.
         let colour = if lost { dimmed(s.agent.1) } else { s.agent.1 };
         buttons.session = live.session;
-        let desk = match (live.screen_width, live.screen_height) {
-            (0, _) | (_, 0) => place(name),
-            (w, h) => format!("{} · {w}×{h}", place(name)),
+        buttons.control = Some(look::header(&canvas, &l, &s.agent.0, s.agent.1, &desk(name, live), in_control));
+        // The log: as many of its rows as show, each with how long ago it was.
+        let rows: Vec<look::Row> = s
+            .log
+            .iter()
+            .take(look::rows_shown(&l))
+            .map(|(event, t)| {
+                let (sign, what, detail) = row_of(event);
+                look::Row { sign, what, detail, when: ago(t.elapsed()) }
+            })
+            .collect();
+        let (count, foot) = match &s.action {
+            Some((a, t)) => (a.n, format!("{}번 동작 · 마지막 {}", a.n, ago(t.elapsed()))),
+            None => (0, "아직 동작 없음".to_string()),
         };
-        buttons.control = Some(look::header(&canvas, &l, &s.agent.0, s.agent.1, &desk, in_control));
+        look::side(&canvas, &l, count, &rows, &foot);
         let pr = picture_rect(l.room, f);
         let copied = canvas.picture(Pixels { n: f.n, w: f.w, h: f.h, bgra: &f.bgra }, pr, look::CARD_RADIUS * k, lost);
         // Agent desktop pixels -> window pixels.
@@ -1437,7 +1522,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             let (ground, edge) = Bar::WARN;
             look::info_bar(&canvas, &l, &Bar { lead: Lead::Spinner(turn), bold: "화면이 끊김.", text: "게스트가 응답 없음 · 다시 붙는 중…", link: "", ground, edge });
         } else if let Some(hold) = asking {
-            let (_, done) = look::ask_rects(l.body, k);
+            let (_, done) = look::ask_rects(l.scr, k);
             look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or("(이유 없음)"));
             buttons.done = (done.right > done.left).then(|| (done, hold.clone()));
         } else if control_bar(&s.ctl, now) {
@@ -1518,6 +1603,27 @@ fn place(source: &str) -> String {
     if source == "sandbox" { "샌드박스".into() } else { "숨은 데스크탑".into() }
 }
 
+/// Where a session's desktop is and how big, as the header says it.
+fn desk(source: &str, live: &Live) -> String {
+    match (live.screen_width, live.screen_height) {
+        (0, _) | (_, 0) => place(source),
+        (w, h) => format!("{} · {w}×{h}", place(source)),
+    }
+}
+
+/// What was done to a window, in Korean.
+fn window_op(op: &str) -> &str {
+    match op {
+        "restore" => "복원",
+        "minimize" => "최소화",
+        "maximize" => "최대화",
+        "front" => "앞으로",
+        "close" => "닫기",
+        "move" => "옮기기",
+        other => other,
+    }
+}
+
 fn ago(d: Duration) -> String {
     match d.as_secs() {
         0 => "방금".into(),
@@ -1553,18 +1659,7 @@ pub fn describe(a: &LastAction) -> String {
         "drag" => format!("{target}까지 끌기"),
         "launch" => format!("프로그램 실행: {}", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text)),
         "set_value" => format!("{target} 칸에 입력: \"{}\"", short(value, 40)),
-        "window" => {
-            let what = match value {
-                "restore" => "복원",
-                "minimize" => "최소화",
-                "maximize" => "최대화",
-                "front" => "앞으로",
-                "close" => "닫기",
-                "move" => "옮기기",
-                other => other,
-            };
-            format!("{target} 창 {what}")
-        }
+        "window" => format!("{target} 창 {}", window_op(value)),
         other => other.to_string(),
     }
 }
@@ -1875,11 +1970,12 @@ mod tests {
     #[test]
     fn the_picture_keeps_its_aspect_in_the_middle_of_its_room() {
         let f = Frame { w: 1920, h: 1200, bgra: Vec::new(), n: 0 };
-        // A window 1000 x 708: the room is 970 x 600 at (15, 59), and the height is what limits the picture.
-        let l = layout(RECT { left: 0, top: 0, right: 1000, bottom: 708 }, 1.0);
+        // A window 1270 x 708: the room is 950 x 600 at (15, 59) (the log takes 290 at the right), and the width
+        // is what limits the picture.
+        let l = layout(RECT { left: 0, top: 0, right: 1270, bottom: 708 }, 1.0);
         let r = picture_rect(l.room, &f);
-        assert_eq!((r.right - r.left, r.bottom - r.top), (960, 600));
-        assert_eq!((r.left, r.top), (15 + (970 - 960) / 2, 59));
+        assert_eq!((r.right - r.left, r.bottom - r.top), (950, 593));
+        assert_eq!((r.left, r.top), (15, 59 + (600 - 593) / 2));
         assert!(r.top >= l.head.bottom && r.bottom <= l.foot.top);
     }
 
@@ -1903,6 +1999,44 @@ mod tests {
             assert_eq!(button_pressed(&drawn, 8, x, y), Some(Pressed::Nothing));
         }
         assert_eq!(button_pressed(&Buttons::default(), 0, 5, 5), None);
+    }
+
+    #[test]
+    fn the_log_says_what_was_done_newest_first() {
+        let row = |kind: &str, x: Option<i32>, text: &str| {
+            let (_, what, detail) = row_of(&Event::Did(act(kind, x, text)));
+            format!("{what} | {detail}")
+        };
+        assert_eq!(row("click", Some(10), ""), "클릭 | (10, 10)");
+        assert_eq!(row("double_click", Some(10), "Save"), "더블클릭 | \"Save\"");
+        assert_eq!(row("type", None, "hi\nthere"), "입력 | \"hi ⏎ there\"");
+        assert_eq!(row("set_value", Some(1), "Field\u{1f}값"), "입력 | \"Field\" 칸에 \"값\"");
+        assert_eq!(row("key", None, "ctrl+s"), "키 | ctrl+s");
+        assert_eq!(row("scroll", Some(1), "down"), "스크롤 | 아래로");
+        assert_eq!(row("launch", None, r"C:\Program Files\Edge\msedge.exe"), "실행 | msedge.exe");
+        assert_eq!(row("window", None, "메모\u{1f}minimize"), "창 | \"메모\" 최소화");
+        assert_eq!(row("something new", Some(3), ""), "something new | (3, 3)");
+        // The first row of a session: when it started, or (that is not known) when this window began to show it.
+        let began = |started| row_of(&Event::Began { desk: "숨은 데스크탑 1280×800".into(), started });
+        assert_eq!((began(true).1.as_str(), began(true).2.as_str()), ("세션 시작", "숨은 데스크탑 1280×800"));
+        assert_eq!(began(false).1, "보기 시작");
+        let now = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(began_at(Some(Duration::from_secs(90)), now), (true, now - Duration::from_secs(90)));
+        assert_eq!(began_at(None, now), (false, now));
+        // Longer ago than this computer's clock goes back: as if not known.
+        assert_eq!(began_at(Some(Duration::from_secs(u64::MAX / 4)), now), (false, now));
+        // Kinds of one sort share a sign; a click and typing do not.
+        assert_eq!(row_of(&Event::Did(act("click", None, ""))).0, row_of(&Event::Did(act("drag", None, ""))).0);
+        assert_ne!(row_of(&Event::Did(act("click", None, ""))).0, row_of(&Event::Did(act("type", None, "a"))).0);
+
+        // The newest is at the head, and no more than LOG_MAX are kept.
+        let (mut log, now) = (std::collections::VecDeque::new(), Instant::now());
+        for n in 0..LOG_MAX as u64 + 5 {
+            logged(&mut log, Event::Did(LastAction { n, ..act("key", None, "a") }), now);
+        }
+        assert_eq!(log.len(), LOG_MAX);
+        assert!(matches!(&log[0].0, Event::Did(a) if a.n == LOG_MAX as u64 + 4));
+        assert!(matches!(&log[LOG_MAX - 1].0, Event::Did(a) if a.n == 5));
     }
 
     #[test]

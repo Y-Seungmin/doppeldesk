@@ -41,16 +41,24 @@ pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (of(a.0, b.0), of(a.1, b.1), of(a.2, b.2))
 }
 
-/// Where the parts of the window are: the header, the body under it, the status line at the bottom, and in the
-/// body the room the picture may take (the body less the margin round the picture and the line that frames it).
+/// Where the parts of the window are: the header, the body under it, the status line at the bottom; in the
+/// body the picture's part (`scr`) and at its right the log of what the agent did (`side`: as wide as nothing
+/// in a narrow window); and in the picture's part the room the picture may take (less the margin round the
+/// picture and the line that frames it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub k: f32,
     pub head: RECT,
     pub body: RECT,
     pub foot: RECT,
+    pub scr: RECT,
+    pub side: RECT,
     pub room: RECT,
 }
+
+/// How wide the log is, and how wide the body has to be for it to show.
+const SIDE: f32 = 290.0;
+const SIDE_FROM: f32 = 760.0;
 
 /// The parts of a window whose client area is `area`, at `k` pixels to one of a 96 DPI screen. A window too
 /// low for all of them gives the header what there is, then the status line; no part ever has a negative size.
@@ -58,10 +66,12 @@ pub fn layout(area: RECT, k: f32) -> Layout {
     let head = RECT { bottom: (area.top + px(k, 44.0)).min(area.bottom), ..area };
     let foot = RECT { top: (area.bottom - px(k, 34.0)).max(head.bottom), ..area };
     let body = RECT { top: head.bottom, bottom: foot.top, ..area };
+    let side = RECT { left: if body.right - body.left >= px(k, SIDE_FROM) { body.right - px(k, SIDE) } else { body.right }, ..body };
+    let scr = RECT { right: side.left, ..body };
     let pad = px(k, 15.0);
-    let (left, top) = (body.left + pad, body.top + pad);
-    let room = RECT { left, top, right: (body.right - pad).max(left), bottom: (body.bottom - pad).max(top) };
-    Layout { k, head, body, foot, room }
+    let (left, top) = (scr.left + pad, scr.top + pad);
+    let room = RECT { left, top, right: (scr.right - pad).max(left), bottom: (scr.bottom - pad).max(top) };
+    Layout { k, head, body, foot, scr, side, room }
 }
 
 fn mid(r: RECT) -> i32 {
@@ -168,10 +178,10 @@ impl Bar<'_> {
 }
 
 fn bar_top(l: &Layout) -> i32 {
-    l.body.top + px(l.k, 24.0)
+    l.scr.top + px(l.k, 24.0)
 }
 
-/// Draw `bar` as wide as what it says, in the middle of the body's width; when the body is narrower, the text
+/// Draw `bar` as wide as what it says, in the middle of the picture's part; when that is narrower, the text
 /// is cut. Returns the bar's place and its link's (None when there is no link, or no room for it).
 pub fn info_bar(c: &Canvas, l: &Layout, bar: &Bar) -> (RECT, Option<RECT>) {
     let k = l.k;
@@ -179,9 +189,9 @@ pub fn info_bar(c: &Canvas, l: &Layout, bar: &Bar) -> (RECT, Option<RECT>) {
     let wide = |s: &str, font| if s.is_empty() { 0 } else { c.width(s, font) };
     let widths = [wide(bar.bold, BOLD), wide(bar.text, BODY), wide(bar.link, BODY)];
     let parts: i32 = widths.iter().filter(|w| **w > 0).map(|w| w + gap).sum();
-    let most = (l.body.right - l.body.left - 2 * px(k, 12.0)).max(0);
+    let most = (l.scr.right - l.scr.left - 2 * px(k, 12.0)).max(0);
     let w = (2 * pad + lead_w + parts).min(most);
-    let at = RECT { left: (l.body.left + l.body.right - w) / 2, top: bar_top(l), right: (l.body.left + l.body.right - w) / 2 + w, bottom: bar_top(l) + px(k, 37.0) };
+    let at = RECT { left: (l.scr.left + l.scr.right - w) / 2, top: bar_top(l), right: (l.scr.left + l.scr.right - w) / 2 + w, bottom: bar_top(l) + px(k, 37.0) };
     c.shadow(at, px(k, 7.0) as f32, 14.0 * k, px(k, 5.0), 0.30);
     c.fill_round(at, px(k, 7.0) as f32, bar.ground, 1.0);
     c.frame_round(at, px(k, 7.0) as f32, line(k, 1.0), bar.edge, 1.0);
@@ -213,10 +223,10 @@ pub fn info_bar(c: &Canvas, l: &Layout, bar: &Bar) -> (RECT, Option<RECT>) {
 
 /// The bar that shows while the agent asks for the person, and in it the button that answers "done" without
 /// taking control. Both have a place that does not depend on what is asked: the bar a set width (less in a
-/// narrow window) in the middle of the body, the button at its right end.
-pub fn ask_rects(body: RECT, k: f32) -> (RECT, RECT) {
-    let w = px(k, 560.0).min((body.right - body.left - 2 * px(k, 12.0)).max(0));
-    let (left, top, h) = ((body.left + body.right - w) / 2, body.top + px(k, 24.0), px(k, 38.0));
+/// narrow window) in the middle of the picture's part (`Layout::scr`), the button at its right end.
+pub fn ask_rects(scr: RECT, k: f32) -> (RECT, RECT) {
+    let w = px(k, 560.0).min((scr.right - scr.left - 2 * px(k, 12.0)).max(0));
+    let (left, top, h) = ((scr.left + scr.right - w) / 2, scr.top + px(k, 24.0), px(k, 38.0));
     let bar = RECT { left, top, right: left + w, bottom: top + h };
     let (bw, bh) = (px(k, 76.0).min(w), px(k, 26.0));
     let inset = (h - bh) / 2;
@@ -226,7 +236,7 @@ pub fn ask_rects(body: RECT, k: f32) -> (RECT, RECT) {
 /// Draw the bar of `ask_rects`: the agent's colour, that it asks, and for what.
 pub fn ask_bar(c: &Canvas, l: &Layout, colour: Rgb, reason: &str) {
     let k = l.k;
-    let (at, done) = ask_rects(l.body, k);
+    let (at, done) = ask_rects(l.scr, k);
     c.shadow(at, px(k, 7.0) as f32, 14.0 * k, px(k, 5.0), 0.30);
     c.fill_round(at, px(k, 7.0) as f32, mix(FLOAT, colour, 0.16), 1.0);
     c.frame_round(at, px(k, 7.0) as f32, line(k, 1.0), mix(EDGE, colour, 0.55), 1.0);
@@ -241,6 +251,65 @@ pub fn ask_bar(c: &Canvas, l: &Layout, colour: Rgb, reason: &str) {
     if x < end {
         c.text(row(at, x, end), reason, BODY, FG, false);
     }
+}
+
+/// One thing in the log: a sign for its kind, what was done and to what, and how long ago.
+pub struct Row {
+    pub sign: char,
+    pub what: String,
+    pub detail: String,
+    pub when: String,
+}
+
+/// How high a row of the log is, and where the rows begin under the top of the log.
+const ROW: f32 = 50.0;
+const ROWS_FROM: f32 = 41.5;
+const LOG_FOOT: f32 = 43.0;
+
+/// How many rows of the log show (the last of them may be cut by the line under them).
+pub fn rows_shown(l: &Layout) -> usize {
+    let room = (l.side.bottom - l.side.top) as f32 - (ROWS_FROM + LOG_FOOT) * l.k;
+    if l.side.right <= l.side.left || room <= 0.0 { 0 } else { (room / (ROW * l.k)).ceil() as usize }
+}
+
+/// The log at the right of the picture: its name and how many actions there were (`count`), the newest of
+/// them first, and `foot` under them.
+pub fn side(c: &Canvas, l: &Layout, count: u64, rows: &[Row], foot: &str) {
+    let (k, at) = (l.k, l.side);
+    if at.right <= at.left {
+        return;
+    }
+    c.clip(at);
+    c.fill(at, (0x19, 0x19, 0x1b), 1.0);
+    let edge = line(k, 1.0) as i32;
+    c.fill(RECT { right: at.left + edge, ..at }, LINE, 1.0);
+    let (left, right) = (at.left + edge + px(k, 16.0), at.right - px(k, 16.0));
+    let title = RECT { left, top: at.top + px(k, 14.0), right, bottom: at.top + px(k, 33.5) };
+    let counted = count.to_string();
+    let counted_left = right - c.width(&counted, BODY);
+    c.text(row(title, counted_left, right), &counted, BODY, MUT, false);
+    c.text(row(title, left, counted_left - px(k, 8.0)), "동작 기록", Font::text(13.0, 600), FG, false);
+    let foot_at = RECT { top: (at.bottom - px(k, LOG_FOOT)).max(title.bottom), ..at };
+    c.clip(RECT { top: at.top + px(k, ROWS_FROM), bottom: foot_at.top, ..at });
+    for (i, r) in rows.iter().enumerate() {
+        let top = at.top + px(k, ROWS_FROM + ROW * i as f32);
+        let tile = RECT { left, top: top + px(k, 7.0), right: left + px(k, 26.0), bottom: top + px(k, 33.0) };
+        c.fill_round(tile, px(k, 6.0) as f32, WIN3, 1.0);
+        c.text(tile, &r.sign.to_string(), Font::icon(13.0), FG, true);
+        // From the tile's left, not its right: the tile and the gap, each rounded, would be a pixel more.
+        let x = left + px(k, 36.0);
+        let first = RECT { left: x, top: top + px(k, 7.0), right, bottom: top + px(k, 25.75) };
+        c.text(first, &r.what, SMALL, FG, false);
+        let said = x + c.width(&r.what, SMALL) + px(k, 4.0);
+        if said < right {
+            c.text(row(first, said, right), &r.detail, SMALL, MUT, false);
+        }
+        c.text(RECT { top: first.bottom, bottom: top + px(k, 43.0), ..first }, &r.when, Font::text(11.5, 400), DIM, false);
+    }
+    c.unclip();
+    c.fill(RECT { bottom: foot_at.top + edge, ..foot_at }, LINE, 1.0);
+    c.text(row(foot_at, left, right), foot, Font::text(12.0, 400), MUT, false);
+    c.unclip();
 }
 
 /// An agent that may open a session, for the screen that shows while there is none: its name, its colour, and
@@ -310,26 +379,36 @@ mod tests {
         assert_eq!((l.head.top, l.head.bottom), (0, 44));
         assert_eq!((l.body.top, l.body.bottom), (44, 654));
         assert_eq!((l.foot.top, l.foot.bottom), (654, 688));
-        // The picture's room: the body less 14 of margin and the line round the picture.
-        assert_eq!((l.room.left, l.room.top, l.room.right, l.room.bottom), (15, 59, 1145, 639));
+        // The log is the body's right 290; the picture's part is the rest, and the picture's room that less
+        // 14 of margin and the line round the picture.
+        assert_eq!((l.side.left, l.side.right, l.scr.left, l.scr.right), (870, 1160, 0, 870));
+        assert_eq!((l.room.left, l.room.top, l.room.right, l.room.bottom), (15, 59, 855, 639));
+        assert_eq!(rows_shown(&l), 11, "610 high, less 41.5 above the rows and 43 under them, in rows of 50: ten and a part");
+        // A window narrower than 760 has no log: the picture's part is all of the body.
+        let narrow = layout(RECT { left: 0, top: 0, right: 759, bottom: 688 }, 1.0);
+        assert_eq!((narrow.side.left, narrow.side.right, narrow.scr.right, narrow.room.right), (759, 759, 759, 744));
+        assert_eq!(rows_shown(&narrow), 0);
+        assert_eq!(layout(RECT { left: 0, top: 0, right: 760, bottom: 688 }, 1.0).scr.right, 470);
         // On a screen at 125 %: every size a quarter bigger, in whole pixels.
         let l = layout(RECT { left: 0, top: 0, right: 1450, bottom: 860 }, 1.25);
         assert_eq!((l.head.bottom, l.foot.top, l.room.left, l.room.top), (55, 817, 19, 74));
+        assert_eq!((l.side.left, l.room.right), (1450 - 363, 1450 - 363 - 19));
         // A window with no room: no part is turned inside out, and the room is empty.
         for area in [RECT::default(), RECT { left: 0, top: 0, right: 20, bottom: 30 }, RECT { left: 0, top: 0, right: 400, bottom: 60 }] {
             let l = layout(area, 1.0);
-            for r in [l.head, l.body, l.foot, l.room] {
+            for r in [l.head, l.body, l.foot, l.scr, l.side, l.room] {
                 assert!(r.right >= r.left && r.bottom >= r.top, "{area:?}: {r:?}");
             }
             assert!(l.room.right == l.room.left || l.room.bottom == l.room.top, "{area:?}: {:?}", l.room);
             assert!(l.head.bottom <= area.bottom && l.foot.top >= l.head.bottom);
+            assert_eq!(rows_shown(&l), 0);
         }
     }
 
     #[test]
     fn the_done_button_has_its_place_whatever_is_asked() {
-        let body = RECT { left: 0, top: 44, right: 1160, bottom: 654 };
-        let (bar, done) = ask_rects(body, 1.0);
+        let scr = RECT { left: 0, top: 44, right: 1160, bottom: 654 };
+        let (bar, done) = ask_rects(scr, 1.0);
         assert_eq!((bar.left, bar.top, bar.right, bar.bottom), (300, 68, 860, 106));
         assert_eq!((done.left, done.top, done.right, done.bottom), (778, 74, 854, 100));
         // A narrow window: the bar is as wide as there is room, the button still inside it.
