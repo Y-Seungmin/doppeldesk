@@ -12,6 +12,8 @@ mod tray;
 mod view;
 mod view_input;
 mod watch;
+mod watch_back;
+mod watch_set;
 mod watch_draw;
 mod watch_cam;
 mod watch_look;

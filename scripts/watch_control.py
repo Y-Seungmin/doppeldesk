@@ -1,8 +1,9 @@
 """Control from the doppel watch window, end to end without touching the real keyboard or mouse: the test posts the
 window messages a person's input would produce (with ctrl held in that window's thread keyboard state only), then
-reads the test form back through MCP. Hidden desktop; a doppel watch window appears on your screen for ~20 s.
+reads the test form back through MCP. Hidden desktop; the doppel watch window is kept beside the screens (nothing
+of it shows, and it never takes the focus).
 Run after `cargo build --release`: python scripts/watch_control.py"""
-import ctypes, json, os, re, subprocess, sys, time
+import ctypes, json, os, re, subprocess, sys, time, winreg
 from ctypes import wintypes as w
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,11 +26,50 @@ def find_watch(pid):
     out = []
     def cb(h, _):
         p = w.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(p))
-        if p.value == pid and u.IsWindowVisible(h):
+        name = ctypes.create_unicode_buffer(64); u.GetClassNameW(h, name, 64)
+        if p.value == pid and name.value == "DoppeldeskWatch":
             out.append(h)
         return True
     u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
     return out[0] if out else None
+
+
+def start_watch(flags=0):
+    """Start doppel watch with nothing of it on the person's screen: its window begins hidden (what its first
+    ShowWindow does), is moved beside the screens, and is shown only there, without taking the focus. Its
+    buttons are pressed with posted messages all the same. Returns the process and the window."""
+    si = subprocess.STARTUPINFO()
+    si.dwFlags, si.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 0  # SW_HIDE
+    p = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, startupinfo=si, creationflags=flags)
+    h = wait(lambda: find_watch(p.pid), 10)
+    u.SetWindowPos(h, None, -6000, 200, 0, 0, 0x0001 | 0x0004 | 0x0010)  # not sized, not raised, not activated
+    for _ in range(12):  # its own first ShowWindow may come after this one, and hide it again
+        if not u.IsWindowVisible(h):
+            u.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+        time.sleep(0.05)
+    return p, h
+
+
+def setting(name):
+    """A value of doppel watch's settings in the registry (None: not there)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\doppeldesk") as key:
+            return winreg.QueryValueEx(key, name)
+    except OSError:
+        return None
+
+
+def put_back(saved):
+    """The person's own settings as they were before the test changed them."""
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\doppeldesk") as key:
+        for name, was in saved.items():
+            if was is not None:
+                winreg.SetValueEx(key, name, 0, was[1], was[0])
+            else:
+                try:
+                    winreg.DeleteValue(key, name)
+                except OSError:
+                    pass
 
 
 def with_ctrl(h, fn):
@@ -70,7 +110,7 @@ def switch(h, follow):
     how wide the switch is (while the camera is not held still)."""
     r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
     edge = max(int(u.GetDpiForWindow(h) / 96), 1) + dip(h, 2)
-    right = r.right - dip(h, 12) - edge
+    right = r.right - dip(h, 12) - dip(h, 32) - dip(h, 6) - edge  # left of the button of the settings
     x = right - dip(h, 59) - dip(h, 2) - dip(h, 82) // 2 if follow else right - dip(h, 59) // 2
     return (x, dip(h, 22)), 2 * edge + dip(h, 82) + dip(h, 2) + dip(h, 59)
 
@@ -137,6 +177,7 @@ $f.Add_MouseDown({ & $say down $_.X $_.Y 0 0 }); $f.Add_MouseUp({ & $say up $_.X
 
 c = Client("watch-control")
 watch = None
+SETTINGS = {name: setting(name) for name in ("WatchCamera", "WatchBackdrop")}
 try:
     c.call("session_start", backend="hidden")
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
@@ -144,8 +185,7 @@ try:
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
     for i in range(3):  # slots grown past one heartbeat (the guest could do that) must not be used
         open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "ab").write(b"x")
-    watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    h = wait(lambda: find_watch(watch.pid), 10)
+    watch, h = start_watch()
     wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
     time.sleep(1)
     # The camera would go in on what the agent does: the places below are those of a picture of the whole desktop.
@@ -181,6 +221,45 @@ try:
     check("following, the window asks for the part the agent works in; showing all, for the whole desktop", part and whole, "part %s, whole %s" % (part, bool(whole)))
     time.sleep(0.8)
 
+    # The settings sheet under the header's "..." button (`watch_look::sheet_rects`): the backdrop that is pressed
+    # is chosen and kept, and so is whether the camera follows. (Never the tile that asks for a file, nor the
+    # plain colour twice: those open a dialog of Windows on the person's screen.)
+    cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
+    more = cr.right - dip(h, 12) - dip(h, 16), dip(h, 22)
+    sheet = cr.right - dip(h, 12) - dip(h, 340), dip(h, 43)
+    tile = lambda i: (sheet[0] + dip(h, 17 + 78 * (i % 4) + 36), sheet[1] + dip(h, 181.5 + 51 * (i // 4) + 22))
+    camera = sheet[0] + dip(h, 170), sheet[1] + dip(h, 70)
+    kept = lambda name: (setting(name) or [None])[0]
+    press(h, *more)
+    time.sleep(0.4)
+    press(h, *tile(7)); none = wait(lambda: kept("WatchBackdrop") == "none" or None, 3)
+    press(h, *tile(6)); plain = wait(lambda: str(kept("WatchBackdrop")).startswith("color:#") or None, 3)
+    press(h, *tile(0)); auto = wait(lambda: kept("WatchBackdrop") == "auto" or None, 3)
+    check("the settings sheet: the backdrop that is pressed is chosen and kept", none and plain and auto, "none %s, colour %s, auto %s" % (bool(none), bool(plain), bool(auto)))
+    press(h, *camera); off = wait(lambda: kept("WatchCamera") == 0 or None, 3)
+    c.call("click", x=ex + ew // 2, y=ey + eh // 2)
+    time.sleep(1.5)
+    still = "crop" not in slot(3)
+    press(h, *camera); on = wait(lambda: kept("WatchCamera") == 1 or None, 3)
+    check("the settings sheet: a camera that is turned off goes in on nothing", off and still and on, "off %s, whole desktop asked %s, on %s" % (bool(off), still, bool(on)))
+    # A press outside the sheet closes it and is nothing else; Esc closes it too. After either, a press where
+    # a tile was chooses nothing.
+    left, _, _, bottom = body(h)
+    press(h, left + dip(h, 40), bottom - dip(h, 40))
+    time.sleep(0.3)
+    press(h, *tile(7))
+    time.sleep(0.5)
+    outside = kept("WatchBackdrop") == "auto"
+    press(h, *more)
+    time.sleep(0.3)
+    key(h, 0x1B)
+    time.sleep(0.3)
+    press(h, *tile(7))
+    time.sleep(0.5)
+    check("the settings sheet is closed by a press outside it and by Esc", outside and kept("WatchBackdrop") == "auto", "after a press outside %s, after Esc %s" % (outside, kept("WatchBackdrop")))
+    press(h, *switch(h, False)[0])  # the camera, turned on again, follows: all of the desktop for what comes
+    time.sleep(0.8)
+
     def titles():
         r = c.call("list_windows")[0]
         return [] if r.get("isError") else [x["title"] for x in json.loads(r["content"][0]["text"])]
@@ -201,7 +280,7 @@ try:
     # The header's button does what ctrl+] does. It stands left of the camera's switch, in the middle of the header
     # (40 from its right end: on the button also while it is wider, the switch having a lock in it).
     cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
-    hx, hy = cr.right - dip(h, 12) - switch(h, False)[1] - dip(h, 6) - dip(h, 40), dip(h, 22)
+    hx, hy = cr.right - dip(h, 12) - dip(h, 32) - dip(h, 6) - switch(h, False)[1] - dip(h, 6) - dip(h, 40), dip(h, 22)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
     time.sleep(1.0)
     r = c.call("list_windows")[0]
@@ -471,14 +550,14 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
               "held %s, gone %s, agent let in %s after %.1f s: %s" % (held, gone, free, took, note[:140]))
 
     closed_in_control("the window's close button", lambda: u.PostMessageW(h, 0x10, 0, 0))  # WM_CLOSE
-    watch = subprocess.Popen([DOPPEL, "watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    h = wait(lambda: find_watch(watch.pid), 10)
+    watch, h = start_watch(subprocess.CREATE_NEW_PROCESS_GROUP)
     time.sleep(2.5)  # the picture is on screen: control is taken only of a session shown
     import signal
     closed_in_control("ctrl+break in its console", lambda: os.kill(watch.pid, signal.CTRL_BREAK_EVENT))
 finally:
     if watch and watch.poll() is None:
         watch.terminate(); watch.wait(5)
+    put_back(SETTINGS)
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("watch control", "ok" if results and all(results) else "FAILED")
 sys.exit(0 if results and all(results) else 1)

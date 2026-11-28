@@ -4,7 +4,7 @@
 
 use windows::Win32::Foundation::RECT;
 
-use crate::watch_draw::{Canvas, Font, Rgb};
+use crate::watch_draw::{Canvas, Font, Pixels, Rgb};
 
 pub const WIN: Rgb = (0x1c, 0x1c, 0x1e);
 pub const WIN2: Rgb = (0x23, 0x23, 0x25);
@@ -54,6 +54,8 @@ pub struct Layout {
     pub scr: RECT,
     pub side: RECT,
     pub room: RECT,
+    /// The window is tinted with its backdrop: its log and its status line let some of that through.
+    pub glass: bool,
 }
 
 /// How wide the log is, and how wide the body has to be for it to show.
@@ -71,7 +73,7 @@ pub fn layout(area: RECT, k: f32) -> Layout {
     let pad = px(k, 15.0);
     let (left, top) = (scr.left + pad, scr.top + pad);
     let room = RECT { left, top, right: (scr.right - pad).max(left), bottom: (scr.bottom - pad).max(top) };
-    Layout { k, head, body, foot, scr, side, room }
+    Layout { k, head, body, foot, scr, side, room, glass: false }
 }
 
 fn mid(r: RECT) -> i32 {
@@ -102,6 +104,7 @@ pub struct Header {
     pub control: RECT,
     pub follow: Option<RECT>,
     pub all: Option<RECT>,
+    pub more: RECT,
 }
 
 /// The widths of the camera switch's two sides, and of the lock that the first gets while the camera is held.
@@ -112,12 +115,27 @@ pub fn switch_width(k: f32, frozen: bool) -> i32 {
     2 * (line(k, 1.0) as i32 + px(k, 2.0)) + px(k, SWITCH.0 + if frozen { SWITCH.2 } else { 0.0 }) + px(k, 2.0) + px(k, SWITCH.1)
 }
 
+/// What the header of a session says: the agent's name and its colour, where its desktop is, whether this
+/// window has control, the camera's switch (none: the desktop has no camera, or it is turned off), and
+/// whether the settings sheet is open.
+pub struct Head<'a> {
+    pub name: &'a str,
+    pub colour: Rgb,
+    pub place: &'a str,
+    pub control: bool,
+    pub camera: Option<Switch>,
+    pub open: bool,
+}
+
 /// The header of a session: the agent's name in its colour, where its desktop is, and at the right the button
-/// that takes or hands back control (lit while this window has it) and the camera's switch (`camera`; none:
-/// the desktop has no camera). Returns their places.
-pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, control: bool, camera: Option<Switch>) -> Header {
+/// that takes or hands back control (lit while this window has it), the camera's switch and the button of the
+/// settings. Returns their places.
+pub fn header(c: &Canvas, l: &Layout, head: &Head) -> Header {
+    let Head { name, colour, place, control, camera, open } = *head;
     let (k, y) = (l.k, mid(RECT { bottom: l.head.bottom - line(l.k, 1.0) as i32, ..l.head }));
-    let mut right = l.head.right - px(k, 12.0);
+    let more = boxed(l.head.right - px(k, 12.0) - px(k, 32.0), y, px(k, 32.0), px(k, 30.0));
+    c.text(more, "\u{E712}", Font::icon(16.0), if open { WHITE } else { (0xcf, 0xcf, 0xcc) }, true);
+    let mut right = more.left - px(k, 6.0);
     let (mut follow, mut all) = (None, None);
     if let Some(s) = camera {
         // [ (lock) follow | all ]
@@ -172,8 +190,167 @@ pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, cont
         c.text(row(chip, chip.left + px(k, 25.0), chip.right), name, BODY, mix(colour, WHITE, 0.45), false);
         c.text(row(l.head, chip.right + px(k, 10.0), room), place, BODY, MUT, false);
     }
-    Header { control: button, follow, all }
+    Header { control: button, follow, all, more }
 }
+
+/// `s` in lines no wider than `most`, broken only at its spaces (a word wider than that has a line to
+/// itself); `wide` says how wide a text is.
+pub fn wrapped(s: &str, most: i32, wide: impl Fn(&str) -> i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        match lines.last_mut() {
+            Some(last) if wide(&format!("{last} {word}")) <= most => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+/// The settings sheet that opens under the header's "..." button: where it is, and what can be pressed in it
+/// (the row that turns the camera on and off, and the eight backdrops).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetAt {
+    pub at: RECT,
+    pub camera: RECT,
+    pub tiles: [RECT; 8],
+}
+
+/// The sheet's small print, and how high a line of its note is.
+const PRINT: Font = Font::text(11.5, 400);
+const PRINT_LINE: f32 = 15.525;
+const NOTE_LINE: f32 = 17.25;
+/// The most lines the note under the backdrops has.
+const NOTE_LINES: usize = 3;
+
+/// The sheet's note in lines.
+pub fn note_lines(c: &Canvas, k: f32, note: &str) -> Vec<String> {
+    let mut lines = wrapped(note, px(k, 306.0), |s| c.width(s, PRINT));
+    lines.truncate(NOTE_LINES);
+    lines
+}
+
+/// Where the settings sheet is: its right edge under that of the button (`more`), as high as its note of
+/// `lines` lines needs; in a window narrower than it, from the window's left edge.
+pub fn sheet_rects(head: RECT, more: RECT, k: f32, lines: usize) -> SheetAt {
+    let (w, h) = (px(k, 340.0), px(k, 287.5 + NOTE_LINE * lines.clamp(1, NOTE_LINES) as f32 + 15.0));
+    let (left, top) = ((more.right - w).max(head.left), more.top + px(k, 36.0));
+    let at = RECT { left, top, right: left + w, bottom: top + h };
+    let camera = RECT { left: left + px(k, 7.0), top: top + px(k, 34.4), right: at.right - px(k, 7.0), bottom: top + px(k, 104.0) };
+    let tile = |i: usize| {
+        let (x, y) = (left + px(k, 17.0 + 78.0 * (i % 4) as f32), top + px(k, 181.5 + 51.0 * (i / 4) as f32));
+        RECT { left: x, top: y, right: x + px(k, 72.0), bottom: y + px(k, 45.0) }
+    };
+    SheetAt { at, camera, tiles: std::array::from_fn(tile) }
+}
+
+/// One backdrop of the sheet: its picture (`cover`ing the tile) or else its ground, a sign and words in its
+/// middle, a label along its bottom; `off`: not to be had (drawn faint).
+pub struct Tile<'a> {
+    pub picture: Option<Pixels<'a>>,
+    pub ground: Rgb,
+    pub sign: Option<char>,
+    pub words: &'a str,
+    pub label: &'a str,
+    pub off: bool,
+}
+
+/// What the settings sheet shows: whether the camera follows, the agent's colour, the backdrops and which of
+/// them is chosen, and the note under them (in lines).
+pub struct Sheet<'a> {
+    pub camera: bool,
+    pub colour: Rgb,
+    pub tiles: [Tile<'a>; 8],
+    pub chosen: usize,
+    pub note: &'a [String],
+}
+
+fn grown(r: RECT, by: i32) -> RECT {
+    RECT { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by }
+}
+
+/// Draw the settings sheet at `at`. The tiles' pictures are kept in the canvas' places from `slot` on.
+pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
+    let (r, x, y) = (at.at, at.at.left, at.at.top);
+    let line = |top: f32, h: f32, left: f32, right: f32| RECT { left: x + px(k, left), top: y + px(k, top), right: r.right - px(k, right), bottom: y + px(k, top + h) };
+    c.shadow(r, 10.0 * k, 32.0 * k, px(k, 14.0), 0.7);
+    c.fill_round(r, 10.0 * k, FLOAT, 1.0);
+    c.frame_round(r, 10.0 * k, self::line(k, 1.0), (0x3c, 0x3c, 0x40), 1.0);
+    c.clip(r);
+    c.text(line(13.0, 17.4, 17.0, 17.0), "보기 설정", Font::text(12.0, 600), MUT, false);
+    // The camera: what it does, and its switch.
+    c.text(line(42.0, 19.5, 17.0, 67.0), "자동 카메라", BODY, FG, false);
+    let small = |c: &Canvas, top: f32, right: f32, said: &str| {
+        for (i, words) in wrapped(said, px(k, 340.0 - 17.0 - right), |s| c.width(s, PRINT)).iter().take(2).enumerate() {
+            c.text(line(top + PRINT_LINE * i as f32, PRINT_LINE, 17.0, right), words, PRINT, DIM, false);
+        }
+    };
+    small(c, 63.9, 67.0, "동작하는 곳으로 확대해 따라감. 꺼도 휠로 직접 확대 가능");
+    let switch = boxed(r.right - px(k, 17.0) - px(k, 40.0), y + px(k, 69.2), px(k, 40.0), px(k, 20.0));
+    let knob = |left: f32| ((switch.left + px(k, left)) as f32, mid(switch) as f32);
+    if s.camera {
+        c.fill_round(switch, 10.0 * k, s.colour, 1.0);
+        c.disc(knob(30.0), 6.0 * k, WHITE, 1.0);
+    } else {
+        c.frame_round(switch, 10.0 * k, self::line(k, 1.0), (0x8a, 0x8a, 0x8f), 1.0);
+        c.disc(knob(10.0), 6.0 * k, (0xcf, 0xcf, 0xcf), 1.0);
+    }
+    c.fill(RECT { bottom: y + px(k, 108.0) + self::line(k, 1.0) as i32, ..line(108.0, 1.0, 13.0, 13.0) }, EDGE, 1.0);
+    // The backdrop: what it is, and the eight to choose from.
+    c.text(line(120.8, 19.5, 17.0, 17.0), "바탕", BODY, FG, false);
+    small(c, 142.45, 17.0, "내 바탕화면은 이 창에서만 그려지고 에이전트 스크린샷엔 안 들어감");
+    let round = 6.0 * k;
+    for (i, (tile, t)) in at.tiles.into_iter().zip(s.tiles).enumerate() {
+        if i == s.chosen {
+            // A ring in the agent's colour round the one that is chosen, a little off it.
+            c.frame_round(grown(tile, px(k, 4.0)), round + 4.0 * k, 2.0 * k, s.colour, 1.0);
+        }
+        c.fill_round(tile, round, t.ground, 1.0);
+        if let Some(p) = t.picture {
+            let (w, h) = ((tile.right - tile.left) as f64, (tile.bottom - tile.top) as f64);
+            let over = crate::watch_back::cover(p.w as f64, p.h as f64, w, h);
+            let over = [tile.left as f32 + over[0] as f32, tile.top as f32 + over[1] as f32, tile.left as f32 + over[2] as f32, tile.top as f32 + over[3] as f32];
+            c.picture(slot + i, p, tile, over, round, false);
+        }
+        c.frame_round(tile, round, self::line(k, 1.0), WHITE, 0.12);
+        // In its middle: a sign over lines of words.
+        let ink = (0xdd, 0xdd, 0xdd);
+        let words: Vec<&str> = t.words.split('\n').filter(|w| !w.is_empty()).collect();
+        let sign_h = if t.sign.is_some() { 20.0 } else { 0.0 };
+        let mut top = (tile.top + tile.bottom) as f32 / 2.0 - (sign_h + 13.2 * words.len() as f32) * k / 2.0;
+        if let Some(sign) = t.sign {
+            c.text(RECT { top: top as i32, bottom: (top + 18.0 * k) as i32, ..tile }, &sign.to_string(), Font::icon(15.0), ink, true);
+            top += sign_h * k;
+        }
+        for (n, w) in words.iter().enumerate() {
+            let from = top + 13.2 * k * n as f32;
+            c.text(RECT { top: from.round() as i32, bottom: (from + 13.2 * k).round() as i32, ..tile }, w, Font::text(11.0, 400), ink, true);
+        }
+        if !t.label.is_empty() {
+            let strip = RECT { top: tile.bottom - px(k, 16.6), ..tile };
+            c.clip(strip);
+            c.fill_round(tile, round, (0, 0, 0), 0.667);
+            c.unclip();
+            c.text(strip, t.label, Font::text(10.5, 400), ink, true);
+        }
+        if t.off {
+            c.fill_round(tile, round, FLOAT, 0.65);
+        }
+        if i == s.chosen {
+            let centre = ((tile.right - px(k, 3.0)) as f32, (tile.top + px(k, 3.0)) as f32);
+            c.disc(centre, 8.0 * k, s.colour, 1.0);
+            let (cx, cy, half) = (centre.0 as i32, centre.1 as i32, px(k, 8.0));
+            c.text(RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half }, "\u{E73E}", Font::icon(9.0), WHITE, true);
+        }
+    }
+    for (i, words) in s.note.iter().take(NOTE_LINES).enumerate() {
+        c.text(line(287.5 + NOTE_LINE * i as f32, NOTE_LINE, 17.0, 17.0), words, PRINT, DIM, false);
+    }
+    c.unclip();
+}
+
 
 /// The map of the agent desktop that shows while the picture is zoomed in, at the bottom right of the picture
 /// (`at`), and over it how much it is zoomed: the desktop (`desk`, its size) with its windows (left, top,
@@ -224,7 +401,7 @@ pub fn chrome(c: &Canvas, l: &Layout, colour: Rgb, ink: Rgb, word: &str, act: &s
     let k = l.k;
     let w = line(k, 1.0) as i32;
     c.fill(RECT { top: l.head.bottom - w, ..l.head }, LINE, 1.0);
-    c.fill(l.foot, BAR_BG, 1.0);
+    c.fill(l.foot, BAR_BG, if l.glass { 0.66 } else { 1.0 });
     c.fill(RECT { bottom: (l.foot.top + w).min(l.foot.bottom), ..l.foot }, LINE, 1.0);
     let text = RECT { top: (l.foot.top + w).min(l.foot.bottom), ..l.foot };
     let (y, mut x) = (mid(text), l.foot.left + px(k, 14.0));
@@ -375,7 +552,7 @@ pub fn side(c: &Canvas, l: &Layout, count: u64, rows: &[Row], foot: &str) {
         return;
     }
     c.clip(at);
-    c.fill(at, (0x19, 0x19, 0x1b), 1.0);
+    c.fill(at, (0x19, 0x19, 0x1b), if l.glass { 0.7 } else { 1.0 });
     let edge = line(k, 1.0) as i32;
     c.fill(RECT { right: at.left + edge, ..at }, LINE, 1.0);
     let (left, right) = (at.left + edge + px(k, 16.0), at.right - px(k, 16.0));
@@ -513,6 +690,37 @@ mod tests {
         // No room at all: nothing with a width to press outside the body.
         let (bar, done) = ask_rects(RECT { left: 0, top: 44, right: 10, bottom: 50 }, 1.0);
         assert!(bar.right == bar.left && done.right == done.left, "{bar:?} {done:?}");
+    }
+
+    #[test]
+    fn the_settings_sheet_hangs_under_its_button() {
+        let head = RECT { left: 0, top: 0, right: 1160, bottom: 44 };
+        let more = RECT { left: 1116, top: 7, right: 1148, bottom: 37 };
+        let s = sheet_rects(head, more, 1.0, 2);
+        assert_eq!((s.at.left, s.at.top, s.at.right, s.at.bottom), (808, 43, 1148, 43 + 337));
+        assert_eq!((s.camera.left, s.camera.top, s.camera.right, s.camera.bottom), (815, 77, 1141, 147));
+        // Two rows of four tiles of 72 x 45, 6 apart, inside the sheet.
+        assert_eq!((s.tiles[0].left, s.tiles[0].top, s.tiles[0].right, s.tiles[0].bottom), (825, 225, 897, 270));
+        assert_eq!((s.tiles[3].right, s.tiles[4].left, s.tiles[4].top, s.tiles[7].right, s.tiles[7].bottom), (1131, 825, 276, 1131, 321));
+        assert!(s.tiles.iter().all(|t| t.left > s.at.left && t.right < s.at.right && t.bottom < s.at.bottom));
+        // A note of one line, or of more than three, or of none: the sheet is as high as one to three need.
+        assert_eq!(sheet_rects(head, more, 1.0, 1).at.bottom - 43, 320);
+        assert_eq!(sheet_rects(head, more, 1.0, 0).at, sheet_rects(head, more, 1.0, 1).at);
+        assert_eq!(sheet_rects(head, more, 1.0, 9).at, sheet_rects(head, more, 1.0, 3).at);
+        // A window narrower than the sheet: from its left edge, never left of it.
+        let narrow = sheet_rects(RECT { left: 0, top: 0, right: 300, bottom: 44 }, RECT { left: 256, top: 7, right: 288, bottom: 37 }, 1.0, 2);
+        assert_eq!((narrow.at.left, narrow.at.right), (0, 340));
+    }
+
+    #[test]
+    fn words_are_wrapped_at_spaces_only() {
+        let wide = |s: &str| s.chars().count() as i32;
+        assert_eq!(wrapped("가나 다라마 바", 6, wide), ["가나 다라마", "바"]);
+        assert_eq!(wrapped("가나 다라마 바", 5, wide), ["가나", "다라마 바"]);
+        // A word wider than a line is not cut: it has a line to itself.
+        assert_eq!(wrapped("a verylongword b", 4, wide), ["a", "verylongword", "b"]);
+        assert_eq!(wrapped("  두   칸  ", 10, wide), ["두 칸"]);
+        assert!(wrapped("", 10, wide).is_empty() && wrapped("   ", 10, wide).is_empty());
     }
 
     #[test]

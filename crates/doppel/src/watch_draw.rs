@@ -9,11 +9,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -21,7 +21,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub type Rgb = (u8, u8, u8);
@@ -94,10 +94,10 @@ pub struct Canvas {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
-    /// The picture last shown, as a bitmap of the target, and which one it is (`Frame::n`); and the same
-    /// picture dimmed, when that was shown. Two of each: the picture, and the one that lies under it.
-    picture: [Option<(u64, ID2D1Bitmap)>; 2],
-    dim: [Option<(u64, ID2D1Bitmap)>; 2],
+    /// The pictures last shown, as bitmaps of the target, and which one each is (`Pixels::n`); and the same
+    /// pictures dimmed, when they were shown so. One of each for every place a picture is kept for (`SLOTS`).
+    picture: [Option<(u64, ID2D1Bitmap)>; SLOTS],
+    dim: [Option<(u64, ID2D1Bitmap)>; SLOTS],
     /// The family of each face that this PC has (`FAMILIES`), and the one for Hangul (`HANGUL`).
     families: [HSTRING; 3],
     hangul: HSTRING,
@@ -106,6 +106,10 @@ pub struct Canvas {
     /// Pixels to one pixel of a 96 DPI screen (the window's DPI / 96): text is drawn that much bigger.
     pub scale: f32,
 }
+
+/// How many pictures the canvas keeps a bitmap of at a time: each is drawn into a place of its own
+/// (`Canvas::picture`'s `slot`), and stays until another picture is drawn there.
+pub const SLOTS: usize = 12;
 
 fn rect(r: RECT) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }
@@ -116,6 +120,12 @@ fn rect(r: RECT) -> D2D_RECT_F {
 fn inner(r: RECT, width: f32) -> D2D_RECT_F {
     let h = width / 2.0;
     D2D_RECT_F { left: r.left as f32 + h, top: r.top as f32 + h, right: r.right as f32 - h, bottom: r.bottom as f32 - h }
+}
+
+/// How many boxes a shadow `spread` pixels wide is made of: one for every pixel and a half, some at least,
+/// and not more than is worth drawing.
+fn shadow_steps(spread: f32) -> i32 {
+    if spread.is_finite() { (spread / 1.5).ceil().clamp(6.0, 40.0) as i32 } else { 6 }
 }
 
 fn colour(c: Rgb, a: f32) -> D2D1_COLOR_F {
@@ -137,7 +147,7 @@ impl Canvas {
             let hangul = HSTRING::from(if has(HANGUL[0]) { HANGUL[0] } else { HANGUL[1] });
             let joins = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() };
             let round = d2d.CreateStrokeStyle(&joins, None).ok();
-            Ok(Canvas { d2d, dw, target: None, picture: [None, None], dim: [None, None], families, hangul, round, scale: 1.0 })
+            Ok(Canvas { d2d, dw, target: None, picture: Default::default(), dim: Default::default(), families, hangul, round, scale: 1.0 })
         }
     }
 
@@ -220,13 +230,19 @@ impl Canvas {
     }
 
     /// A soft shadow under the box `r` (corners `radius`), `spread` pixels wide and `down` pixels lower, at
-    /// most `a` dark: a few boxes one over the other, each a little bigger and fainter.
+    /// most `a` dark: boxes one over the other, each a little bigger and fainter, a pixel or two apart so that
+    /// no step shows.
     pub fn shadow(&self, r: RECT, radius: f32, spread: f32, down: i32, a: f32) {
-        const STEPS: i32 = 6;
-        for i in 1..=STEPS {
-            let grow = (spread * i as f32 / STEPS as f32) as i32;
-            let box_ = RECT { left: r.left - grow, top: r.top - grow + down, right: r.right + grow, bottom: r.bottom + grow + down };
-            self.fill_round(box_, radius + grow as f32, (0, 0, 0), a / STEPS as f32);
+        let Some(t) = &self.target else { return };
+        let steps = shadow_steps(spread);
+        for i in 1..=steps {
+            let grow = spread * i as f32 / steps as f32;
+            let box_ = D2D_RECT_F { left: r.left as f32 - grow, top: r.top as f32 - grow + down as f32, right: r.right as f32 + grow, bottom: r.bottom as f32 + grow + down as f32 };
+            // Fainter the farther out: it ends without an edge.
+            let part = 2.0 * (1.0 - (i as f32 - 0.5) / steps as f32) / steps as f32;
+            if let Ok(b) = unsafe { t.CreateSolidColorBrush(&colour((0, 0, 0), a * part), None) } {
+                unsafe { t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: box_, radiusX: radius + grow, radiusY: radius + grow }, &b) };
+            }
         }
     }
 
@@ -313,6 +329,32 @@ impl Canvas {
         }
     }
 
+    /// Draw only inside `r` with its corners rounded by `radius`, until `unround`.
+    pub fn round(&self, r: RECT, radius: f32) {
+        let Some(t) = &self.target else { return };
+        unsafe {
+            let shape: Option<ID2D1Geometry> =
+                self.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }).ok().and_then(|g| g.cast().ok());
+            let mut how = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect(r),
+                geometricMask: std::mem::ManuallyDrop::new(shape),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            t.PushLayer(&how, None);
+            std::mem::ManuallyDrop::drop(&mut how.geometricMask);
+        }
+    }
+
+    pub fn unround(&self) {
+        if let Some(t) = &self.target {
+            unsafe { t.PopLayer() };
+        }
+    }
+
     /// One line of text laid out in a box `w` x `h`: cut with an ellipsis when it is longer, centred up and
     /// down, and across too when `centre`.
     fn layout(&self, s: &str, font: Font, w: f32, h: f32, centre: bool) -> Option<IDWriteTextLayout> {
@@ -358,16 +400,15 @@ impl Canvas {
     /// The picture `of` in `at`, its corners rounded by `radius`: all of the picture lies on `over` (left, top,
     /// right, bottom; it may be larger than `at`, or cover only a part of it, and only that part is drawn).
     /// `dim`: as a session that is not heard from shows (`dimmed`). Its bitmap is made once and kept until
-    /// another picture is shown; `under`: the picture that lies under the other one, kept apart from it.
-    /// False when it could not be drawn.
-    pub fn picture(&mut self, under: bool, of: Pixels, at: RECT, over: [f32; 4], radius: f32, dim: bool) -> bool {
+    /// another picture is drawn into the same `slot` (one of `SLOTS`). False when it could not be drawn.
+    pub fn picture(&mut self, slot: usize, of: Pixels, at: RECT, over: [f32; 4], radius: f32, dim: bool) -> bool {
         let Pixels { n, w, h, bgra } = of;
         let Some(t) = &self.target else { return false };
         let sized = over.iter().all(|v| v.is_finite()) && over[2] > over[0] && over[3] > over[1];
         if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 || at.right <= at.left || at.bottom <= at.top || !sized {
             return false;
         }
-        let kept = &mut (if dim { &mut self.dim } else { &mut self.picture })[under as usize];
+        let Some(kept) = (if dim { &mut self.dim } else { &mut self.picture }).get_mut(slot) else { return false };
         if kept.as_ref().is_none_or(|(of, _)| *of != n) {
             let props = D2D1_BITMAP_PROPERTIES {
                 // The alpha byte of a decoded JPEG says nothing: the picture is opaque.
@@ -422,6 +463,18 @@ mod tests {
         assert_eq!((p.left, p.top, p.right, p.bottom), (12.0, 22.0, 108.0, 68.0));
         let p = inner(r, 1.0);
         assert_eq!((p.left, p.top, p.right, p.bottom), (10.5, 20.5, 109.5, 69.5));
+    }
+
+    #[test]
+    fn a_shadow_is_made_of_enough_boxes_and_not_too_many() {
+        assert_eq!((shadow_steps(0.0), shadow_steps(6.0), shadow_steps(9.0)), (6, 6, 6));
+        assert_eq!((shadow_steps(14.0), shadow_steps(45.0), shadow_steps(60.0), shadow_steps(5000.0)), (10, 30, 40, 40));
+        assert_eq!((shadow_steps(f32::NAN), shadow_steps(f32::INFINITY), shadow_steps(-3.0)), (6, 6, 6));
+        // The parts the boxes have of the darkness add up to all of it.
+        for steps in [6, 30, 40] {
+            let all: f32 = (1..=steps).map(|i| 2.0 * (1.0 - (i as f32 - 0.5) / steps as f32) / steps as f32).sum();
+            assert!((all - 1.0).abs() < 1e-4, "{steps}: {all}");
+        }
     }
 
     #[test]

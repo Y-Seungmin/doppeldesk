@@ -225,7 +225,7 @@ impl Viewer {
             let _ = std::fs::remove_file(dir.join(live_file(old, self.jpeg)));
         }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
-        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized, windows, crop };
+        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized, windows, crop, composed: hidden && v.jpeg };
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };

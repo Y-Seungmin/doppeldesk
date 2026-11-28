@@ -44,7 +44,7 @@ const BUSY: Duration = Duration::from_secs(15);
 const GUEST_GONE: Duration = Duration::from_secs(10);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("doppeldesk");
-const OWN_KEY: PCWSTR = w!("Software\\doppeldesk");
+pub(crate) const OWN_KEY: PCWSTR = w!("Software\\doppeldesk");
 const NOTIFY_VALUE: PCWSTR = w!("TrayNotify");
 const GREY: (u8, u8, u8) = (140, 140, 140);
 
@@ -630,7 +630,7 @@ fn run_command(exe: &Path) -> String {
     format!("\"{}\" tray", exe.display())
 }
 
-fn read_value(key: PCWSTR, value: PCWSTR) -> Option<Vec<u8>> {
+pub(crate) fn read_value(key: PCWSTR, value: PCWSTR) -> Option<Vec<u8>> {
     unsafe {
         let mut h = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, key, None, KEY_READ, &mut h).is_err() {
@@ -647,7 +647,7 @@ fn read_value(key: PCWSTR, value: PCWSTR) -> Option<Vec<u8>> {
     }
 }
 
-fn write_value(key: PCWSTR, value: PCWSTR, kind: windows::Win32::System::Registry::REG_VALUE_TYPE, data: Option<&[u8]>) {
+pub(crate) fn write_value(key: PCWSTR, value: PCWSTR, kind: windows::Win32::System::Registry::REG_VALUE_TYPE, data: Option<&[u8]>) {
     unsafe {
         let mut h = HKEY::default();
         if RegCreateKeyExW(HKEY_CURRENT_USER, key, None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut h, None).is_err() {

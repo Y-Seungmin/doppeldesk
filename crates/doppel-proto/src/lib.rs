@@ -324,6 +324,10 @@ pub struct Live {
     /// The part of the agent desktop the picture shows (x, y, w, h), when not all of it (`View::crop`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<[i32; 4]>,
+    /// The picture was put together of the windows told (`windows`), on a plain ground of the guest's own where
+    /// none of them is (the hidden desktop draws no wallpaper): there a window viewer may draw its own backdrop.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub composed: bool,
 }
 
 /// A window in the picture: the part of its frame that is on the screen (left, top, right, bottom), a number
@@ -998,11 +1002,13 @@ mod tests {
     fn windows_and_a_crop_are_left_out_when_there_are_none_and_older_files_still_read() {
         // What a guest and a viewer from before write: read as no windows, no crop.
         let old: Live = serde_json::from_str(r#"{"frame":3,"width":960,"height":600,"jpeg":true,"session":5}"#).unwrap();
-        assert!(old.windows.is_empty() && old.crop.is_none());
+        assert!(old.windows.is_empty() && old.crop.is_none() && !old.composed);
         assert_eq!(decode_view(br#"{"beat":4,"viewer":7,"width":960,"height":600,"jpeg":true}"#).unwrap().crop, None);
         // And what is written without them is what was written before.
         let json = serde_json::to_string(&old).unwrap();
-        assert!(!json.contains("windows") && !json.contains("crop"), "{json}");
+        assert!(!json.contains("windows") && !json.contains("crop") && !json.contains("composed"), "{json}");
+        let composed = Live { composed: true, ..old.clone() };
+        assert_eq!(serde_json::from_str::<Live>(&serde_json::to_string(&composed).unwrap()).unwrap(), composed);
         assert!(!serde_json::to_string(&View { beat: 1, ..Default::default() }).unwrap().contains("crop"));
         let menu = WinRect { rect: [10, 20, 110, 220], id: 0x1234, kind: WinKind::Menu };
         let live = Live { windows: vec![WinRect { rect: [0, 0, 800, 600], id: 9, kind: WinKind::Normal }, menu], crop: Some([100, 50, 640, 400]), ..old };

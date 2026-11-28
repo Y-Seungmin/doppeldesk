@@ -37,9 +37,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
+use crate::watch_back as back;
 use crate::watch_cam::{self as cam, Camera};
 use crate::watch_draw::{Canvas, Font, Pixels, Rgb, dimmed};
 use crate::watch_look::{self as look, Bar, Lead, layout, px};
+use crate::watch_set::{self as set, Backdrop};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED};
+use windows::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_SETTINGCHANGE};
 
 const GLIDE: Duration = Duration::from_millis(280);
 const RING: Duration = Duration::from_millis(500);
@@ -93,6 +95,211 @@ struct Frame {
 
 /// The pictures decoded so far (`Frame::n`).
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Frame {
+    /// A picture that was just read: it has a number of its own.
+    fn new(w: i32, h: i32, bgra: Vec<u8>) -> Frame {
+        Frame { w, h, bgra, n: FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+    }
+
+    fn pixels(&self) -> Pixels<'_> {
+        Pixels { n: self.n, w: self.w, h: self.h, bgra: &self.bgra }
+    }
+}
+
+/// The places the canvas keeps a picture in (`Canvas::picture`): the agent desktop's and the one that lies
+/// under it, the backdrop, the tint of the window, and from SLOT_TILE on the backdrops of the settings sheet.
+const SLOT_FRAME: usize = 0;
+const SLOT_UNDER: usize = 1;
+const SLOT_WALL: usize = 2;
+const SLOT_TINT: usize = 3;
+const SLOT_TILE: usize = 4;
+
+/// The longest side of the backdrop as it is kept, of its small copy that tints the window, and of a tile
+/// of the settings sheet.
+const WALL_MAX: u32 = 2560;
+const TINT_MAX: u32 = 160;
+const TILE_MAX: u32 = 192;
+
+/// What is drawn for the backdrop the person chose (`Backdrop`): behind the agent's windows, and as a tint
+/// of the window's own parts. Nothing of it: the agent desktop is shown as it is.
+#[derive(Default)]
+struct Wall {
+    /// A picture, and a small soft copy of it for the tint.
+    picture: Option<Frame>,
+    tint: Option<Frame>,
+    /// Or a colour, when it is no picture.
+    colour: Option<Rgb>,
+}
+
+/// What is drawn for `b`. A picture that cannot be read (it is gone, or no picture) is the wallpaper of this
+/// PC; no wallpaper that is a picture, the colour of this PC's desktop.
+fn wall_of(wic: &IWICImagingFactory, b: &Backdrop) -> Wall {
+    match b {
+        Backdrop::None => Wall::default(),
+        Backdrop::Colour(c) => Wall { colour: Some(*c), ..Default::default() },
+        _ => {
+            for path in back::files_of(b) {
+                if let Some((w, h, bgra)) = back::load(wic, &path, WALL_MAX) {
+                    let tint = back::load(wic, &path, TINT_MAX).map(|small| back::tint(&small, look::WIN)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
+                    return Wall { picture: Some(Frame::new(w, h, bgra)), tint, colour: None };
+                }
+            }
+            Wall { colour: Some(back::desk_colour()), ..Default::default() }
+        }
+    }
+}
+
+/// The pictures of the settings sheet's tiles: the wallpaper, Windows' own four, and the file that is chosen.
+/// None where there is no such picture on this PC.
+type Tiles = [Option<Frame>; 6];
+
+fn tiles_of(wic: &IWICImagingFactory, b: &Backdrop) -> Tiles {
+    let small = |path: Option<PathBuf>| path.and_then(|p| back::load(wic, &p, TILE_MAX)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
+    let file = match b {
+        Backdrop::File(p) => Some(p.clone()),
+        _ => None,
+    };
+    [small(back::wallpaper()), small(set::builtin_path(0)), small(set::builtin_path(1)), small(set::builtin_path(2)), small(set::builtin_path(3)), small(file)]
+}
+
+/// The title bar's colour (Windows 11; an older one keeps its own): the window's dark grey, tinted as the
+/// window is when it has a backdrop.
+fn caption(hwnd: HWND, wall: &Wall) {
+    let top = match (&wall.tint, wall.colour) {
+        // The tint's top line, as one colour (it has the window's colour in it already).
+        (Some(t), _) if t.w > 0 && t.bgra.len() >= t.w as usize * 4 => {
+            let sum = t.bgra[..t.w as usize * 4].as_chunks::<4>().0.iter().fold([0u32; 3], |s, p| [s[0] + p[2] as u32, s[1] + p[1] as u32, s[2] + p[0] as u32]);
+            Some(((sum[0] / t.w as u32) as u8, (sum[1] / t.w as u32) as u8, (sum[2] / t.w as u32) as u8))
+        }
+        (None, Some(c)) => Some(back::tinted(look::WIN, c)),
+        _ => None,
+    };
+    let title = (0x20, 0x20, 0x22);
+    let (r, g, b) = top.map_or(title, |t| look::mix(title, t, 0.4));
+    let value = r as u32 | (g as u32) << 8 | (b as u32) << 16; // 0x00bbggrr
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &value as *const _ as _, size_of_val(&value) as u32) };
+}
+
+/// What the note under the backdrops says of the one that is chosen.
+fn note_of(b: &Backdrop) -> &'static str {
+    match b {
+        Backdrop::Auto => "자동 = Windows 바탕화면. 고른 그림이 지워지면 자동으로 돌아감.",
+        Backdrop::Builtin(_) => "Windows 기본 배경 (C:\\Windows\\Web\\Wallpaper).",
+        Backdrop::File(_) => "고른 파일 경로를 기억함. 파일이 없어지면 자동으로 돌아감.",
+        Backdrop::Colour(_) => "색을 한 번 더 누르면 다른 색을 고를 수 있음.",
+        Backdrop::None => "에이전트 데스크탑의 실제 바탕(단색)을 그대로 보여 줌.",
+    }
+}
+
+/// A dialog of Windows to ask the person with, once the window's state is not in use: for a picture, or
+/// for another colour than this one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Want {
+    File,
+    Colour(Rgb),
+}
+
+/// Ask the person (the dialog runs until it is answered; the window goes on being drawn meanwhile). None:
+/// they chose nothing.
+fn ask_person(hwnd: HWND, want: Want) -> Option<Backdrop> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::Controls::Dialogs::{
+        CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    match want {
+        Want::File => {
+            let mut file = [0u16; 1024];
+            let filter: Vec<u16> = "그림\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic\0모든 파일\0*.*\0\0".encode_utf16().collect();
+            let mut asked = OPENFILENAMEW {
+                lStructSize: size_of::<OPENFILENAMEW>() as u32,
+                hwndOwner: hwnd,
+                lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+                lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
+                nMaxFile: file.len() as u32,
+                Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+                ..Default::default()
+            };
+            if !unsafe { GetOpenFileNameW(&mut asked) }.as_bool() {
+                return None;
+            }
+            let len = file.iter().position(|c| *c == 0)?;
+            let path: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&file[..len]);
+            (len > 0 && len <= set::PATH_MAX).then(|| Backdrop::File(PathBuf::from(path)))
+        }
+        Want::Colour((r, g, b)) => {
+            let mut own = [COLORREF(0x00ff_ffff); 16];
+            let mut asked = CHOOSECOLORW {
+                lStructSize: size_of::<CHOOSECOLORW>() as u32,
+                hwndOwner: hwnd,
+                rgbResult: COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16),
+                lpCustColors: own.as_mut_ptr(),
+                Flags: CC_RGBINIT | CC_FULLOPEN,
+                ..Default::default()
+            };
+            let c = unsafe { ChooseColorW(&mut asked) }.as_bool().then_some(asked.rgbResult.0)?;
+            Some(Backdrop::Colour((c as u8, (c >> 8) as u8, (c >> 16) as u8)))
+        }
+    }
+}
+
+/// The backdrop is `b` from now on: kept for the next time, and drawn.
+fn choose(s: &mut State, hwnd: HWND, b: Backdrop) {
+    if let Backdrop::Colour(c) = b {
+        s.plain = c;
+    }
+    set::set_backdrop(&b);
+    s.wall = wall_of(&s.wic, &b);
+    caption(hwnd, &s.wall);
+    if let (Some(tiles), Backdrop::File(_)) = (s.sheet.as_mut(), &b) {
+        *tiles = tiles_of(&s.wic, &b);
+    }
+    s.backdrop = b;
+}
+
+/// What a press on tile `i` of the settings sheet chooses: the wallpaper, one of Windows' pictures (when this
+/// PC has it), a file or another colour (asked for with a dialog, `State::want`), the colour, or nothing.
+fn pick(s: &mut State, hwnd: HWND, i: usize) {
+    let b = match i {
+        0 => Backdrop::Auto,
+        1..=4 if s.sheet.as_ref().is_some_and(|tiles| tiles[i].is_some()) => Backdrop::Builtin(i - 1),
+        5 => {
+            s.want = Some(Want::File);
+            return;
+        }
+        6 if matches!(s.backdrop, Backdrop::Colour(_)) => {
+            s.want = Some(Want::Colour(s.plain));
+            return;
+        }
+        6 => Backdrop::Colour(s.plain),
+        7 => Backdrop::None,
+        _ => return,
+    };
+    choose(s, hwnd, b);
+}
+
+/// The window in front on the agent desktop, and the camera's measure (`unit`), for a camera that is told
+/// to go in by the person.
+fn front_unit(s: &State, hwnd: HWND) -> (Option<(u64, cam::Part)>, f64) {
+    match (&s.shown, &s.frame) {
+        (Some((_, _, l)), Some(f)) => (cam::front(&l.windows).map(|w| (w.id, cam::part_of(w.rect))), unit(hwnd, desk_size(l, f))),
+        _ => (None, 0.0),
+    }
+}
+
+/// The camera follows the agent by itself, or not: kept for the next time. Turned on, it goes in on the
+/// window in front (unless the person has zoomed in themselves); turned off, out to all of the desktop.
+fn set_camera(s: &mut State, hwnd: HWND, on: bool) {
+    let now = Instant::now();
+    s.camera = on;
+    set::set_camera(on);
+    s.cam.set_follow(on, now);
+    if on && s.cam.zoom(now) <= cam::ZOOMED {
+        let (front, unit) = front_unit(s, hwnd);
+        s.cam.toggle(front, unit, now);
+    }
+}
 
 /// A control's rectangle or none, the point, and when the pointer gets there.
 type Lock = (Option<[i32; 4]>, (f64, f64), Instant);
@@ -147,6 +354,16 @@ struct State {
     asked: Option<[i32; 4]>,
     /// A part of a wheel notch turned over the picture, for the camera's zoom.
     turned: i32,
+    /// What the person chose (kept in the registry, `watch_set`): whether the camera follows the agent by
+    /// itself, and the backdrop; what is drawn for that backdrop; and the colour a plain one has.
+    camera: bool,
+    backdrop: Backdrop,
+    wall: Wall,
+    plain: Rgb,
+    /// The settings sheet, while it is open: the pictures of its tiles.
+    sheet: Option<Tiles>,
+    /// A dialog to ask the person with, as soon as this state is not in use.
+    want: Option<Want>,
     wic: IWICImagingFactory,
     /// What the window is drawn with (it keeps the drawing surface and the picture's bitmap between paints).
     canvas: std::cell::RefCell<Canvas>,
@@ -341,6 +558,9 @@ struct Buttons {
     /// The header's switch for the camera: follow the agent, or show all of the desktop.
     follow: Option<RECT>,
     all: Option<RECT>,
+    /// The header's button of the settings, and their sheet while it is open.
+    more: Option<RECT>,
+    sheet: Option<look::SheetAt>,
     /// The bar over the top of the picture that says where input goes, and "back to watching" in it.
     bar: Option<RECT>,
     back: Option<RECT>,
@@ -357,6 +577,13 @@ enum Pressed {
     Done(doppel_proto::Hold),
     /// The camera follows the agent (true), or shows all of the desktop.
     Follow(bool),
+    /// Open the settings sheet, or close it.
+    More,
+    /// In the settings sheet: turn the camera's following on or off, choose the backdrop of a tile, or
+    /// nothing (the sheet itself).
+    Camera,
+    Tile(usize),
+    Sheet,
     /// Nothing: a bar that only lies over the picture, or a button drawn for another session than the one on
     /// screen now.
     Nothing,
@@ -365,7 +592,12 @@ enum Pressed {
 /// What a press at (x, y) is to the buttons drawn; None: on none of them (it may be on the picture).
 fn button_pressed(drawn: &Buttons, session: u64, x: i32, y: i32) -> Option<Pressed> {
     let on = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    let what = if drawn.back.as_ref().is_some_and(on) || drawn.control.as_ref().is_some_and(on) {
+    // The settings sheet lies over everything else.
+    let what = if let Some(sheet) = drawn.sheet.as_ref().filter(|s| on(&s.at)) {
+        if on(&sheet.camera) { Pressed::Camera } else { sheet.tiles.iter().position(on).map_or(Pressed::Sheet, Pressed::Tile) }
+    } else if drawn.more.as_ref().is_some_and(on) {
+        Pressed::More
+    } else if drawn.back.as_ref().is_some_and(on) || drawn.control.as_ref().is_some_and(on) {
         Pressed::Control
     } else if let Some((_, asked)) = drawn.done.as_ref().filter(|(r, _)| on(r)) {
         Pressed::Done(asked.clone())
@@ -559,6 +791,12 @@ pub fn run() -> Result<(), String> {
         let now = Instant::now();
         let viewer = doppel_proto::fresh_id();
         let canvas = Canvas::new().map_err(|e| e.to_string())?;
+        let (camera, backdrop) = (set::camera(), set::backdrop());
+        let wall = wall_of(&wic, &backdrop);
+        let mut cam = Camera::new(now);
+        if !camera {
+            cam.mode = cam::Mode::All;
+        }
         STATE.with_borrow_mut(|s| {
             *s = Some(State {
                 local,
@@ -585,11 +823,20 @@ pub fn run() -> Result<(), String> {
                 known: known_agents(),
                 last: None,
                 log: Default::default(),
-                cam: Camera::new(Instant::now()),
+                cam,
                 front: 0,
                 under: None,
                 asked: None,
                 turned: 0,
+                camera,
+                plain: match backdrop {
+                    Backdrop::Colour(c) => c,
+                    _ => set::PLAIN,
+                },
+                backdrop,
+                wall,
+                sheet: None,
+                want: None,
                 wic,
                 canvas: canvas.into(),
             })
@@ -625,9 +872,7 @@ pub fn run() -> Result<(), String> {
         // know the attribute keeps its light one.)
         let dark = windows::core::BOOL::from(true);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of_val(&dark) as u32);
-        // The title bar in the window's own dark grey (0x00bbggrr; Windows 11, an older one keeps its own).
-        let caption = 0x0022_2020u32;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as _, size_of_val(&caption) as u32);
+        STATE.with_borrow(|s| s.as_ref().map(|s| caption(hwnd, &s.wall)));
         // As big as it was designed (a client area of 1160 x 688 on a 96 DPI screen), on the screen it opened on.
         let k = scale(hwnd);
         let mut outer = RECT { left: 0, top: 0, right: px(k, 1160.0), bottom: px(k, 688.0) };
@@ -739,6 +984,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE if wp.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+                // Another wallpaper on this PC: the backdrop may be drawn from it. (Not while the state is in
+                // use: then it is the old one until the next change.)
+                STATE.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut()
+                        && let Some(s) = s.as_mut()
+                    {
+                        s.wall = wall_of(&s.wic, &s.backdrop);
+                        caption(hwnd, &s.wall);
+                        if s.sheet.is_some() {
+                            s.sheet = Some(tiles_of(&s.wic, &s.backdrop));
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CAPTURECHANGED => {
                 // Not while this window's own handling of a press or a release takes or lets go of the mouse
                 // (the state is in use then, and that handling ends the drag itself).
@@ -755,16 +1017,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
-                let used = STATE.with_borrow_mut(|s| {
-                    s.as_mut().is_some_and(|s| {
+                let (used, want) = STATE.with_borrow_mut(|s| {
+                    s.as_mut().map_or((false, None), |s| {
                         let used = input(s, hwnd, msg, wp, lp);
                         // Also the hand-back ("done" without control): control is off then, the word still goes.
                         if used && (s.ctl.on || s.ctl.say.release) {
                             control_tick(s);
                         }
-                        used
+                        (used, s.want.take())
                     })
                 });
+                // A picture or a colour to ask the person for: with a dialog of Windows, which runs until it
+                // is answered, while the state is free for the timer and the painting.
+                if let Some(want) = want {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let got = ask_person(hwnd, want);
+                    STATE.with_borrow_mut(|s| {
+                        if let (Some(s), Some(b)) = (s.as_mut(), got) {
+                            // A file that is no picture is not a backdrop: what was chosen before stays.
+                            let picture = match &b {
+                                Backdrop::File(p) => back::load(&s.wic, p, 16).is_some(),
+                                _ => true,
+                            };
+                            if picture {
+                                choose(s, hwnd, b);
+                            }
+                        }
+                    });
+                }
                 if used {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     LRESULT(0)
@@ -854,6 +1134,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.log.clear();
             s.cam.clear(now);
             (s.front, s.under) = (0, None);
+            s.sheet = None;
             s.known = known_agents();
             changed = true;
         }
@@ -1145,18 +1426,34 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         toggle_control(s);
         return true;
     }
+    // The settings sheet is closed with Esc; while it is open the wheel turns nothing under it.
+    if s.sheet.is_some() && (msg == WM_MOUSEWHEEL || (msg == WM_KEYDOWN && wp.0 == 0x1B)) {
+        if msg == WM_KEYDOWN {
+            s.sheet = None;
+        }
+        return true;
+    }
     let point = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
     if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK) {
         let (x, y) = point();
         let session = s.shown.as_ref().map_or(0, |(_, _, l)| l.session);
         let pressed = button_pressed(&s.buttons.borrow(), session, x, y);
         let on_button = pressed.is_some();
+        let on_sheet = matches!(pressed, Some(Pressed::More | Pressed::Camera | Pressed::Tile(_) | Pressed::Sheet));
         // A button as it was drawn. Only a press of the left mouse button presses it (the second press of a
         // double click does not: one double click is one turn, not there and back); whichever button was
         // pressed on it, that is not a press on the picture under it.
         match pressed {
             Some(Pressed::Control) if msg == WM_LBUTTONDOWN => toggle_control(s),
             Some(Pressed::Follow(on)) if msg == WM_LBUTTONDOWN => s.cam.set_follow(on, Instant::now()),
+            Some(Pressed::More) if msg == WM_LBUTTONDOWN => {
+                s.sheet = match s.sheet.take() {
+                    Some(_) => None,
+                    None => Some(tiles_of(&s.wic, &s.backdrop)),
+                };
+            }
+            Some(Pressed::Camera) if msg == WM_LBUTTONDOWN => set_camera(s, hwnd, !s.camera),
+            Some(Pressed::Tile(i)) if msg == WM_LBUTTONDOWN => pick(s, hwnd, i),
             // "Done" without taking control: the person dealt with it some other way, or has nothing to do.
             Some(Pressed::Done(shown)) if msg == WM_LBUTTONDOWN && asked(s).is_some() => {
                 // The button was drawn for one request of one session. Look again now: when that is no longer what
@@ -1172,6 +1469,11 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 }
             }
             _ => {}
+        }
+        // A press anywhere but in the sheet or on its button closes the sheet, and does nothing else.
+        if s.sheet.is_some() && !on_sheet {
+            s.sheet = None;
+            return true;
         }
         if on_button {
             return true;
@@ -1195,12 +1497,12 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 return true;
             }
             WM_LBUTTONDBLCLK if on(point().0, point().1) => {
+                // A camera that is turned off only goes back out: it follows nothing.
                 let now = Instant::now();
-                let (front, unit) = match (&s.shown, &s.frame) {
-                    (Some((_, _, l)), Some(f)) => (cam::front(&l.windows).map(|w| (w.id, cam::part_of(w.rect))), unit(hwnd, desk_size(l, f))),
-                    _ => (None, 0.0),
-                };
-                s.cam.toggle(front, unit, now);
+                if s.camera || s.cam.zoom(now) > cam::ZOOMED {
+                    let (front, unit) = front_unit(s, hwnd);
+                    s.cam.toggle(front, unit, now);
+                }
                 return true;
             }
             _ => return false,
@@ -1426,7 +1728,7 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut bgra = vec![0u8; len];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
-        Some(Frame { w: w as i32, h: h as i32, bgra, n: FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 })
+        Some(Frame::new(w as i32, h as i32, bgra))
     }
 }
 
@@ -1503,13 +1805,20 @@ fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> (Rgb, Rgb, &'static
 /// Draw the window. True when it has to be drawn once more: its drawing surface was lost and is made anew.
 fn paint(s: &State, hwnd: HWND) -> bool {
     let area = client(hwnd);
-    let l = layout(area, scale(hwnd));
+    // The window's own parts take a tint of the backdrop: a soft copy of the picture over all of the window,
+    // or the colour.
+    let glass = s.wall.tint.is_some() || s.wall.colour.is_some();
+    let l = look::Layout { glass, ..layout(area, scale(hwnd)) };
     let k = l.k;
     let mut canvas = s.canvas.borrow_mut();
     if !canvas.begin(hwnd, area.right - area.left, area.bottom - area.top, k) {
         return false; // minimized: nothing to draw on
     }
-    canvas.clear(look::WIN);
+    canvas.clear(s.wall.colour.filter(|_| s.wall.tint.is_none()).map_or(look::WIN, |c| back::tinted(look::WIN, c)));
+    if let Some(t) = &s.wall.tint {
+        let over = back::cover(t.w as f64, t.h as f64, (area.right - area.left) as f64, (area.bottom - area.top) as f64).map(|v| v as f32);
+        canvas.picture(SLOT_TINT, t.pixels(), area, over, 0.0, false);
+    }
 
     let now = Instant::now();
     // The picture this paint draws, kept for the person's presses once it is on screen (below); and so what
@@ -1517,6 +1826,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     let mut pictured = None;
     let mut buttons = Buttons::default();
     let mut drawn = Chips::default();
+    let mut more = None;
     let in_control = s.ctl.on && s.ctl.say.acked;
     let asking = asked(s).filter(|_| s.shown.is_some());
     if let (Some(f), Some((name, _, live))) = (&s.frame, &s.shown) {
@@ -1527,9 +1837,12 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // The camera is of this desktop (a session from before the guest told its desktop's size has none).
         let desk_px = desk_size(live, f);
         let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
-        let switch = filmed.then(|| look::Switch { follow: s.cam.mode == cam::Mode::Follow, all: s.cam.mode == cam::Mode::All, frozen: s.cam.frozen() });
-        let head = look::header(&canvas, &l, &s.agent.0, s.agent.1, &desk(name, live), in_control, switch);
-        (buttons.control, buttons.follow, buttons.all) = (Some(head.control), head.follow, head.all);
+        // (And of a person who lets it follow: turned off in the settings, it has no switch.)
+        let switch = (filmed && s.camera).then(|| look::Switch { follow: s.cam.mode == cam::Mode::Follow, all: s.cam.mode == cam::Mode::All, frozen: s.cam.frozen() });
+        let head = look::Head { name: &s.agent.0, colour: s.agent.1, place: &desk(name, live), control: in_control, camera: switch, open: s.sheet.is_some() };
+        let head = look::header(&canvas, &l, &head);
+        (buttons.control, buttons.follow, buttons.all, buttons.more) = (Some(head.control), head.follow, head.all, Some(head.more));
+        more = Some(head.more);
         // The log: as many of its rows as show, each with how long ago it was.
         let rows: Vec<look::Row> = s
             .log
@@ -1557,22 +1870,63 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             let (a, z) = (spot((part[0] as f64, part[1] as f64)), spot((part[0] as f64 + part[2] as f64, part[1] as f64 + part[3] as f64)));
             [a.0 as f32, a.1 as f32, z.0 as f32, z.1 as f32]
         };
-        let on = over(part);
-        // Where the frame does not have all that shows (the camera goes out, and the guest's next picture is
-        // not here yet): the last picture of the whole desktop under it, on the desktop's own colour.
-        if on[0] > pr.left as f32 + 0.5 || on[1] > pr.top as f32 + 0.5 || on[2] < pr.right as f32 - 0.5 || on[3] < pr.bottom as f32 - 0.5 {
-            let ground = (0x26, 0x2a, 0x33);
-            canvas.fill_round(pr, look::CARD_RADIUS * k, if lost { dimmed(ground) } else { ground }, 1.0);
-            if let Some(u) = &s.under {
-                canvas.picture(true, Pixels { n: u.n, w: u.w, h: u.h, bgra: &u.bgra }, pr, over([0, 0, desk_px.0, desk_px.1]), look::CARD_RADIUS * k, lost);
-            }
-        }
-        let copied = canvas.picture(false, Pixels { n: f.n, w: f.w, h: f.h, bgra: &f.bgra }, pr, on, look::CARD_RADIUS * k, lost);
-        // A picture that could not be drawn is not there: no point of the window is a point of it.
-        pictured = copied.then_some((pr, view.map(|v| v.round() as i32), live.session));
+        let (on, whole) = (over(part), over([0, 0, desk_px.0, desk_px.1]));
         // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
         let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
         let map = |p: (f64, f64)| (near(spot(p).0), near(spot(p).1));
+        // Where the frame does not have all that shows (the camera goes out, and the guest's next picture is
+        // not here yet), the last picture of the whole desktop is drawn under it.
+        let short = on[0] > pr.left as f32 + 0.5 || on[1] > pr.top as f32 + 0.5 || on[2] < pr.right as f32 - 0.5 || on[3] < pr.bottom as f32 - 0.5;
+        let radius = look::CARD_RADIUS * k;
+        let copied = if live.composed && glass {
+            // A desktop whose picture is put together of its windows on a plain ground: instead of that
+            // ground this window's own backdrop, as large as the desktop, and on it each window where the
+            // guest says it is, the one at the back first, with a shadow under it.
+            canvas.round(pr, radius);
+            match (&s.wall.picture, s.wall.colour) {
+                (Some(p), _) => {
+                    let c = back::cover(p.w as f64, p.h as f64, (whole[2] - whole[0]) as f64, (whole[3] - whole[1]) as f64).map(|v| v as f32);
+                    canvas.picture(SLOT_WALL, p.pixels(), pr, [whole[0] + c[0], whole[1] + c[1], whole[0] + c[2], whole[1] + c[3]], 0.0, lost);
+                }
+                (None, Some(c)) => canvas.fill(pr, if lost { dimmed(c) } else { c }, 1.0),
+                _ => {}
+            }
+            // A unit of the window, as large as the camera shows the desktop now.
+            let zoom = k * s.cam.zoom(now) as f32;
+            // (As many as a guest tells at most, those in front: the list is the agent desktop's own.)
+            for w in live.windows[..live.windows.len().min(doppel_proto::WINDOWS_MAX)].iter().rev() {
+                // What lies wholly inside the window's frame: the picture's pixels at its edge are part ground.
+                let (a, z) = (spot((w.rect[0] as f64, w.rect[1] as f64)), spot((w.rect[2] as f64, w.rect[3] as f64)));
+                let at = RECT { left: near((a.0 + 0.5).ceil()), top: near((a.1 + 0.5).ceil()), right: near((z.0 - 0.5).floor()), bottom: near((z.1 - 0.5).floor()) };
+                if at.right <= at.left.max(pr.left) || at.bottom <= at.top.max(pr.top) || at.left >= pr.right || at.top >= pr.bottom {
+                    continue;
+                }
+                if w.kind == doppel_proto::WinKind::Normal {
+                    canvas.shadow(at, 0.0, 36.0 * zoom, (14.0 * zoom) as i32, 0.5);
+                }
+                canvas.shadow(at, 0.0, 6.0 * zoom, (2.0 * zoom) as i32, 0.3);
+                canvas.clip(at);
+                if let Some(u) = s.under.as_ref().filter(|_| short) {
+                    canvas.picture(SLOT_UNDER, u.pixels(), pr, whole, 0.0, lost);
+                }
+                canvas.picture(SLOT_FRAME, f.pixels(), pr, on, 0.0, lost);
+                canvas.unclip();
+            }
+            canvas.unround();
+            true
+        } else {
+            // The desktop as its picture has it; where that is short, on the desktop's own colour.
+            if short {
+                let ground = (0x26, 0x2a, 0x33);
+                canvas.fill_round(pr, radius, if lost { dimmed(ground) } else { ground }, 1.0);
+                if let Some(u) = &s.under {
+                    canvas.picture(SLOT_UNDER, u.pixels(), pr, whole, radius, lost);
+                }
+            }
+            canvas.picture(SLOT_FRAME, f.pixels(), pr, on, radius, lost)
+        };
+        // A picture that could not be drawn is not there: no point of the window is a point of it.
+        pictured = copied.then_some((pr, view.map(|v| v.round() as i32), live.session));
         // The line round the picture says whose turn it is: the agent's colour while what the person clicks and
         // types goes to the agent desktop, amber while the session is not heard from.
         match (lost, in_control) {
@@ -1681,6 +2035,35 @@ fn paint(s: &State, hwnd: HWND) -> bool {
 
     let (dot, ink, word, said) = status(s, asking);
     look::chrome(&canvas, &l, dot, ink, word, &said, if s.ctl.on { "Ctrl+] 돌려주기" } else { "Ctrl+] 조작" });
+    // The settings sheet, over everything else.
+    if let (Some(more), Some(tiles)) = (more, &s.sheet) {
+        let note = look::note_lines(&canvas, k, note_of(&s.backdrop));
+        let at = look::sheet_rects(l.head, more, k, note.len());
+        fn tile<'a>(picture: Option<&'a Frame>, ground: Rgb, sign: Option<char>, words: &'a str, label: &'a str, off: bool) -> look::Tile<'a> {
+            look::Tile { picture: picture.map(Frame::pixels), ground, sign, words, label, off }
+        }
+        let windows = |i: usize| tile(tiles[i].as_ref(), look::WIN, None, "", "", tiles[i].is_none());
+        let file = tiles[5].as_ref();
+        let shown = [
+            tile(tiles[0].as_ref(), back::desk_colour(), None, "", "자동", false),
+            windows(1),
+            windows(2),
+            windows(3),
+            windows(4),
+            tile(file, look::WIN, file.is_none().then_some('\u{E8E5}'), if file.is_none() { "파일에서\n고르기" } else { "" }, "", false),
+            tile(None, s.plain, None, "단색", "", false),
+            tile(None, (0x26, 0x2a, 0x33), None, "에이전트\n화면 그대로", "", false),
+        ];
+        let chosen = match &s.backdrop {
+            Backdrop::Auto => 0,
+            Backdrop::Builtin(i) => 1 + i,
+            Backdrop::File(_) => 5,
+            Backdrop::Colour(_) => 6,
+            Backdrop::None => 7,
+        };
+        look::sheet(&mut canvas, k, &at, look::Sheet { camera: s.camera, colour: s.agent.1, tiles: shown, chosen, note: &note }, SLOT_TILE);
+        buttons.sheet = Some(at);
+    }
     // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the
     // buttons of the paint before are still there, and presses are still judged by them.
     match canvas.end() {
@@ -2126,7 +2509,7 @@ mod tests {
     fn a_press_on_a_button_is_judged_by_what_was_drawn() {
         let r = |left, top| RECT { left, top, right: left + 100, bottom: top + 30 };
         let asked = doppel_proto::Hold { person: false, reason: Some("sign in".into()), since_ms: 5 };
-        let drawn = Buttons { session: 7, follow: None, all: None, control: Some(r(1000, 7)), bar: Some(RECT { left: 300, top: 68, right: 860, bottom: 105 }), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
+        let drawn = Buttons { session: 7, follow: None, all: None, more: None, sheet: None, control: Some(r(1000, 7)), bar: Some(RECT { left: 300, top: 68, right: 860, bottom: 105 }), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
         assert_eq!(button_pressed(&drawn, 7, 1000, 7), Some(Pressed::Control));
         assert_eq!(button_pressed(&drawn, 7, 1099, 36), Some(Pressed::Control));
         assert_eq!(button_pressed(&drawn, 7, 1100, 36), None, "beside it");
@@ -2143,6 +2526,26 @@ mod tests {
         }
         assert_eq!(button_pressed(&Buttons::default(), 0, 5, 5), None);
         // The camera's switch: its two sides.
+        // The settings sheet lies over what is under it: a press in it is its camera row, one of its tiles,
+        // or the sheet itself, never the button or the bar it covers; beside it, what is there.
+        let more = RECT { left: 1116, top: 7, right: 1148, bottom: 37 };
+        let sheet = look::sheet_rects(RECT { left: 0, top: 0, right: 1160, bottom: 44 }, more, 1.0, 2);
+        let drawn = Buttons { session: 7, more: Some(more), sheet: Some(sheet), control: Some(r(1100, 50)), bar: Some(sheet.at), ..Default::default() };
+        assert_eq!(button_pressed(&drawn, 7, 1130, 20), Some(Pressed::More));
+        assert_eq!(button_pressed(&drawn, 7, sheet.camera.left + 5, sheet.camera.top + 5), Some(Pressed::Camera));
+        assert_eq!(button_pressed(&drawn, 7, 1105, 55), Some(Pressed::Sheet), "the control button drawn under the sheet is not pressed");
+        for (i, t) in sheet.tiles.iter().enumerate() {
+            assert_eq!(button_pressed(&drawn, 7, t.left, t.top), Some(Pressed::Tile(i)));
+            assert_eq!(button_pressed(&drawn, 7, t.right - 1, t.bottom - 1), Some(Pressed::Tile(i)));
+        }
+        assert_eq!(button_pressed(&drawn, 7, sheet.tiles[0].right + 2, sheet.tiles[0].top + 5), Some(Pressed::Sheet), "between two tiles");
+        assert_eq!(button_pressed(&drawn, 7, sheet.at.left - 1, sheet.at.top + 50), None);
+        // Drawn for another session: nothing of it is pressed.
+        assert_eq!(button_pressed(&drawn, 8, sheet.tiles[3].left + 5, sheet.tiles[3].top + 5), Some(Pressed::Nothing));
+        // Without the sheet, what was under it is pressed again.
+        let closed = Buttons { sheet: None, bar: None, ..drawn };
+        assert_eq!(button_pressed(&closed, 7, 1105, 55), Some(Pressed::Control));
+        assert_eq!(button_pressed(&closed, 7, sheet.tiles[5].left + 5, sheet.tiles[5].top + 5), None);
         let drawn = Buttons { session: 7, follow: Some(r(800, 7)), all: Some(r(900, 7)), ..Default::default() };
         assert_eq!((button_pressed(&drawn, 7, 850, 20), button_pressed(&drawn, 7, 950, 20)), (Some(Pressed::Follow(true)), Some(Pressed::Follow(false))));
         assert_eq!(button_pressed(&drawn, 8, 850, 20), Some(Pressed::Nothing));
