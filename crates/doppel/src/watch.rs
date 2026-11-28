@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
+use crate::watch_cam::{self as cam, Camera};
 use crate::watch_draw::{Canvas, Font, Pixels, Rgb, dimmed};
 use crate::watch_look::{self as look, Bar, Lead, layout, px};
 use doppel_proto::{Action, Button, DragPart};
@@ -135,6 +136,17 @@ struct State {
     /// What happened in the session on screen since this window shows it, the newest first (at most LOG_MAX),
     /// and when this window saw it.
     log: std::collections::VecDeque<(Event, Instant)>,
+    /// Which part of the agent desktop the picture shows.
+    cam: Camera,
+    /// The window in front on the agent desktop (`WinRect::id`; 0: none), as the last frame told.
+    front: u64,
+    /// The last picture of all of the desktop, while the one on show is of a part of it: drawn under that one
+    /// where the camera shows more than it has (going back out, before the guest's next picture is here).
+    under: Option<Frame>,
+    /// The part asked of the guest of the session on screen (`View::crop`), as last told.
+    asked: Option<[i32; 4]>,
+    /// A part of a wheel notch turned over the picture, for the camera's zoom.
+    turned: i32,
     wic: IWICImagingFactory,
     /// What the window is drawn with (it keeps the drawing surface and the picture's bitmap between paints).
     canvas: std::cell::RefCell<Canvas>,
@@ -326,6 +338,9 @@ struct Buttons {
     session: u64,
     /// The header's button: take control, or hand it back.
     control: Option<RECT>,
+    /// The header's switch for the camera: follow the agent, or show all of the desktop.
+    follow: Option<RECT>,
+    all: Option<RECT>,
     /// The bar over the top of the picture that says where input goes, and "back to watching" in it.
     bar: Option<RECT>,
     back: Option<RECT>,
@@ -340,6 +355,8 @@ enum Pressed {
     Control,
     /// The agent's request (the one the button was drawn for) is done.
     Done(doppel_proto::Hold),
+    /// The camera follows the agent (true), or shows all of the desktop.
+    Follow(bool),
     /// Nothing: a bar that only lies over the picture, or a button drawn for another session than the one on
     /// screen now.
     Nothing,
@@ -352,6 +369,10 @@ fn button_pressed(drawn: &Buttons, session: u64, x: i32, y: i32) -> Option<Press
         Pressed::Control
     } else if let Some((_, asked)) = drawn.done.as_ref().filter(|(r, _)| on(r)) {
         Pressed::Done(asked.clone())
+    } else if drawn.follow.as_ref().is_some_and(on) {
+        Pressed::Follow(true)
+    } else if drawn.all.as_ref().is_some_and(on) {
+        Pressed::Follow(false)
     } else if drawn.bar.as_ref().is_some_and(on) {
         Pressed::Nothing
     } else {
@@ -564,6 +585,11 @@ pub fn run() -> Result<(), String> {
                 known: known_agents(),
                 last: None,
                 log: Default::default(),
+                cam: Camera::new(Instant::now()),
+                front: 0,
+                under: None,
+                asked: None,
+                turned: 0,
                 wic,
                 canvas: canvas.into(),
             })
@@ -826,6 +852,8 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             (s.shown, s.frame, s.lost, s.back) = (None, None, None, None);
             (s.from, s.to, s.ring, s.lock, s.action) = (None, None, None, None, None);
             s.log.clear();
+            s.cam.clear(now);
+            (s.front, s.under) = (0, None);
             s.known = known_agents();
             changed = true;
         }
@@ -843,11 +871,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         if quiet {
             s.sources.sort_by_key(|x| asking(&x.dir));
         }
-        let room = layout(client(hwnd), scale(hwnd)).room;
-        let v = View { beat: s.beat, viewer: s.viewer, width: (room.right - room.left).max(64) as u32, height: (room.bottom - room.top).max(64) as u32, jpeg: true, crop: None };
-        for src in &s.sources {
-            crate::view::beat_into(&src.dir, true, s.viewer, &encode_view(&v));
-        }
+        ask(s, hwnd, now);
     }
     // Stay on the session shown while it is alive; otherwise take whichever has news.
     let current = s.shown.as_ref().map(|(_, d, _)| d.clone());
@@ -888,12 +912,20 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
                     continue;
                 }
             };
-            s.frame = Some(f);
+            // The last picture of all of the desktop stays under those of a part of it (`State::under`).
+            let was = s.frame.replace(f);
+            match (&old, l.crop) {
+                (None, _) | (_, None) => s.under = None,
+                (Some(o), Some(_)) if o.crop.is_none() => s.under = was,
+                _ => {}
+            }
             s.sources[i].frame = l.key();
         }
         // The log is of the session on screen: it begins anew with another one (only now, when that one's
         // picture is taken: one that is refused leaves the screen and the log as they were).
         if began {
+            s.cam.clear(now);
+            s.front = 0;
             s.log.clear();
             let age = std::fs::metadata(dir.join(AGENT_NAME)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             let (started, at) = began_at(age, now);
@@ -914,10 +946,36 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             s.action = Some((a.clone(), now));
             logged(&mut s.log, Event::Did(a.clone()), now);
         }
+        // The camera: what the agent did just now, and the window that came to the front. Not what it had
+        // done before this window showed its session: that was some time ago.
+        s.cam.set_desk(l.screen_width, l.screen_height, now);
+        let unit = s.frame.as_ref().map_or(0.0, |f| unit(hwnd, desk_size(&l, f)));
+        if let Some((a, _)) = s.action.as_ref().filter(|(_, t)| *t == now && old.is_some()) {
+            let point = a.x.zip(a.y).map(|(x, y)| (x as f64, y as f64));
+            let act = match a.kind.as_str() {
+                // Typed: where the pointer went last is where it is written, in the control it went to.
+                "type" => cam::Act { writing: true, at: s.to, rect: s.lock.filter(|(_, at, _)| Some(*at) == s.to).and_then(|(r, _, _)| r).map(cam::part_of), window: None },
+                "set_value" => cam::Act { writing: true, at: point, rect: a.rect.map(cam::part_of), window: None },
+                _ => cam::Act { writing: false, at: point, rect: None, window: a.x.zip(a.y).and_then(|p| cam::window_at(&l.windows, p)).map(|w| (w.id, cam::part_of(w.rect))) },
+            };
+            s.cam.acted(act, unit, now);
+        }
+        let ahead = cam::front(&l.windows).map(|w| (w.id, cam::part_of(w.rect)));
+        if let Some((id, r)) = ahead.filter(|(id, _)| *id != s.front) {
+            s.cam.front_changed(id, r, unit, now);
+        }
+        s.front = ahead.map_or(0, |(id, _)| id);
         s.shown = Some((name, dir, l));
         changed = true;
     }
     changed |= control_tick(s);
+    // The camera stays where it is while the person is in control or the session is not heard from; what it
+    // looks at is asked of the guest as soon as that is another part.
+    s.cam.freeze(s.ctl.on || s.lost.is_some(), now);
+    s.cam.tick(now);
+    if s.shown.as_ref().and_then(|_| s.cam.wanted(now)) != s.asked {
+        ask(s, hwnd, now);
+    }
     if s.ctl.hold_read.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
         s.ctl.hold_read = Some(now);
         let hold = s.shown.as_ref().and_then(|(_, d, l)| read_hold(d, l.session));
@@ -971,7 +1029,35 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         || second(s.log.front().map(|(_, t)| *t))
         || second(s.back.filter(|t| t.elapsed() < BACK_SAID + Duration::from_secs(1)))
         || second(s.last.as_ref().filter(|_| s.shown.is_none()).map(|(_, t)| *t));
-    changed || gliding || ringing || locked || turning || said
+    changed || gliding || ringing || locked || turning || said || s.cam.moving(now)
+}
+
+/// Tell the guest of every session what this window wants to be sent: pictures as large as the picture's
+/// room, and of the session on screen only the part the camera looks at (`Camera::wanted`).
+fn ask(s: &mut State, hwnd: HWND, now: Instant) {
+    let room = layout(client(hwnd), scale(hwnd)).room;
+    let shown = s.shown.as_ref().map(|(_, d, _)| d.clone());
+    s.asked = shown.as_ref().and_then(|_| s.cam.wanted(now));
+    for src in &s.sources {
+        let crop = s.asked.filter(|_| Some(&src.dir) == shown.as_ref());
+        let v = View { beat: s.beat, viewer: s.viewer, width: (room.right - room.left).max(64) as u32, height: (room.bottom - room.top).max(64) as u32, jpeg: true, crop };
+        crate::view::beat_into(&src.dir, true, s.viewer, &encode_view(&v));
+    }
+}
+
+/// The size of the agent desktop a session's pictures are of; where its guest does not say (one from before
+/// it did), the picture's own.
+fn desk_size(live: &Live, f: &Frame) -> (i32, i32) {
+    let fit = |v: u32| v.min(i32::MAX as u32) as i32;
+    if live.screen_width > 0 && live.screen_height > 0 { (fit(live.screen_width), fit(live.screen_height)) } else { (f.w, f.h) }
+}
+
+/// How many pixels of an agent desktop of the size `desk` one unit of a 96 DPI window shows, the whole
+/// desktop in the picture's place: the camera's measure for room round what it goes in on.
+fn unit(hwnd: HWND, desk: (i32, i32)) -> f64 {
+    let k = scale(hwnd);
+    let pr = picture_rect(layout(client(hwnd), k).room, desk);
+    if pr.right > pr.left { desk.0 as f64 * k as f64 / (pr.right - pr.left) as f64 } else { 0.0 }
 }
 
 /// The part of the agent desktop a frame's picture shows (x, y, w, h): all of it, or the part the guest says it
@@ -1070,6 +1156,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         // pressed on it, that is not a press on the picture under it.
         match pressed {
             Some(Pressed::Control) if msg == WM_LBUTTONDOWN => toggle_control(s),
+            Some(Pressed::Follow(on)) if msg == WM_LBUTTONDOWN => s.cam.set_follow(on, Instant::now()),
             // "Done" without taking control: the person dealt with it some other way, or has nothing to do.
             Some(Pressed::Done(shown)) if msg == WM_LBUTTONDOWN && asked(s).is_some() => {
                 // The button was drawn for one request of one session. Look again now: when that is no longer what
@@ -1091,7 +1178,33 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         }
     }
     if !s.ctl.on {
-        return false;
+        // Watching: the wheel over the picture zooms, a double click goes between all of the desktop and
+        // following the agent. (In control both are the agent desktop's.)
+        let Some((pr, _)) = seen_now(s) else { return false };
+        let on = |x: i32, y: i32| x >= pr.left && x < pr.right && y >= pr.top && y < pr.bottom;
+        match msg {
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x: point().0, y: point().1 };
+                let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+                if !on(p.x, p.y) {
+                    return false;
+                }
+                let notches = wheel_notches(&mut s.turned, ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+                let at = ((p.x - pr.left) as f64 / (pr.right - pr.left) as f64, (p.y - pr.top) as f64 / (pr.bottom - pr.top) as f64);
+                s.cam.wheel(at, notches, Instant::now());
+                return true;
+            }
+            WM_LBUTTONDBLCLK if on(point().0, point().1) => {
+                let now = Instant::now();
+                let (front, unit) = match (&s.shown, &s.frame) {
+                    (Some((_, _, l)), Some(f)) => (cam::front(&l.windows).map(|w| (w.id, cam::part_of(w.rect))), unit(hwnd, desk_size(l, f))),
+                    _ => (None, 0.0),
+                };
+                s.cam.toggle(front, unit, now);
+                return true;
+            }
+            _ => return false,
+        }
     }
     let ctl = pass;
     match msg {
@@ -1317,8 +1430,10 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
     }
 }
 
-/// The picture's place in the window: in the middle of its room (`Layout::room`), its aspect kept.
-fn picture_rect(room: RECT, f: &Frame) -> RECT {
+/// The picture's place in the window: in the middle of its room (`Layout::room`), with the shape of the agent
+/// desktop (`desk`, its size).
+fn picture_rect(room: RECT, desk: (i32, i32)) -> RECT {
+    let f = Frame { w: desk.0.max(1), h: desk.1.max(1), bgra: Vec::new(), n: 0 };
     // Never less than nothing: a window too small for its header and status line has no room for the picture.
     let (aw, ah) = ((room.right - room.left).max(0) as f64, (room.bottom - room.top).max(0) as f64);
     let k = (aw / f.w as f64).min(ah / f.h as f64);
@@ -1409,7 +1524,12 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // A session that is not heard from: its picture, and what is drawn on it, is dimmed.
         let colour = if lost { dimmed(s.agent.1) } else { s.agent.1 };
         buttons.session = live.session;
-        buttons.control = Some(look::header(&canvas, &l, &s.agent.0, s.agent.1, &desk(name, live), in_control));
+        // The camera is of this desktop (a session from before the guest told its desktop's size has none).
+        let desk_px = desk_size(live, f);
+        let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
+        let switch = filmed.then(|| look::Switch { follow: s.cam.mode == cam::Mode::Follow, all: s.cam.mode == cam::Mode::All, frozen: s.cam.frozen() });
+        let head = look::header(&canvas, &l, &s.agent.0, s.agent.1, &desk(name, live), in_control, switch);
+        (buttons.control, buttons.follow, buttons.all) = (Some(head.control), head.follow, head.all);
         // The log: as many of its rows as show, each with how long ago it was.
         let rows: Vec<look::Row> = s
             .log
@@ -1425,16 +1545,34 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             None => (0, "아직 동작 없음".to_string()),
         };
         look::side(&canvas, &l, count, &rows, &foot);
-        let pr = picture_rect(l.room, f);
-        let copied = canvas.picture(Pixels { n: f.n, w: f.w, h: f.h, bgra: &f.bgra }, pr, look::CARD_RADIUS * k, lost);
-        // Agent desktop pixels -> window pixels.
+        let pr = picture_rect(l.room, desk_px);
+        // The part of the desktop the frame's picture is of, and the part the picture's place shows: what the
+        // camera looks at (whole pixels when it rests), or without a camera what the frame has.
         let part = part_shown(live);
+        let view = if filmed { s.cam.view(now) } else { part.map(f64::from) };
+        let (sx, sy) = ((pr.right - pr.left) as f64 / view[2].max(1.0), (pr.bottom - pr.top) as f64 / view[3].max(1.0));
+        // Agent desktop pixels -> window pixels.
+        let spot = |p: (f64, f64)| ((pr.left as f64 + (p.0 - view[0]) * sx), (pr.top as f64 + (p.1 - view[1]) * sy));
+        let over = |part: [i32; 4]| {
+            let (a, z) = (spot((part[0] as f64, part[1] as f64)), spot((part[0] as f64 + part[2] as f64, part[1] as f64 + part[3] as f64)));
+            [a.0 as f32, a.1 as f32, z.0 as f32, z.1 as f32]
+        };
+        let on = over(part);
+        // Where the frame does not have all that shows (the camera goes out, and the guest's next picture is
+        // not here yet): the last picture of the whole desktop under it, on the desktop's own colour.
+        if on[0] > pr.left as f32 + 0.5 || on[1] > pr.top as f32 + 0.5 || on[2] < pr.right as f32 - 0.5 || on[3] < pr.bottom as f32 - 0.5 {
+            let ground = (0x26, 0x2a, 0x33);
+            canvas.fill_round(pr, look::CARD_RADIUS * k, if lost { dimmed(ground) } else { ground }, 1.0);
+            if let Some(u) = &s.under {
+                canvas.picture(true, Pixels { n: u.n, w: u.w, h: u.h, bgra: &u.bgra }, pr, over([0, 0, desk_px.0, desk_px.1]), look::CARD_RADIUS * k, lost);
+            }
+        }
+        let copied = canvas.picture(false, Pixels { n: f.n, w: f.w, h: f.h, bgra: &f.bgra }, pr, on, look::CARD_RADIUS * k, lost);
         // A picture that could not be drawn is not there: no point of the window is a point of it.
-        pictured = copied.then_some((pr, part, live.session));
-        let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
+        pictured = copied.then_some((pr, view.map(|v| v.round() as i32), live.session));
         // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
         let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
-        let map = |p: (f64, f64)| (near(pr.left as f64 + (p.0 - part[0] as f64) * sx), near(pr.top as f64 + (p.1 - part[1] as f64) * sy));
+        let map = |p: (f64, f64)| (near(spot(p).0), near(spot(p).1));
         // The line round the picture says whose turn it is: the agent's colour while what the person clicks and
         // types goes to the agent desktop, amber while the session is not heard from.
         match (lost, in_control) {
@@ -1501,6 +1639,11 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             draw_tag(&canvas, k, x, y, &s.agent.0, colour, pr);
         }
         canvas.unclip();
+        // Zoomed in: where on the desktop that is, and how much.
+        if filmed && s.cam.zoom(now) > cam::ZOOMED {
+            let windows: Vec<[i32; 4]> = live.windows.iter().filter(|w| w.kind == doppel_proto::WinKind::Normal).map(|w| w.rect).collect();
+            look::minimap(&canvas, k, pr, (desk_px.0 as f64, desk_px.1 as f64), view, &windows, colour);
+        }
 
         // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
         // control (a click brings one back), dim otherwise, also while control is only asked for. What is drawn
@@ -1782,7 +1925,7 @@ mod tests {
         assert_eq!(on_picture(pr, screen, -40, -40, true), Some((0, 0)));
         assert_eq!(on_picture(pr, screen, 510, 9000, true), Some((1000, 998)));
         // A picture 1280 wide and 1 high in a narrower window still has a place, and its one row can be clicked.
-        let thin = picture_rect(RECT { left: 0, top: 0, right: 800, bottom: 600 }, &Frame { w: 1280, h: 1, bgra: Vec::new(), n: 0 });
+        let thin = picture_rect(RECT { left: 0, top: 0, right: 800, bottom: 600 }, (1280, 1));
         assert_eq!((thin.right - thin.left, thin.bottom - thin.top), (800, 1));
         assert_eq!(on_picture(thin, [0, 50, 1280, 1], 400, thin.top, false), Some((640, 50)));
         // No room for the picture: nowhere.
@@ -1871,10 +2014,10 @@ mod tests {
         let f = Frame { w: 1920, h: 1080, bgra: Vec::new(), n: 0 };
         // Minimized (no client area at all), and lower than its header and status line.
         for area in [RECT::default(), RECT { left: 0, top: 0, right: 400, bottom: 30 }, RECT { left: 0, top: 0, right: 400, bottom: 100 }] {
-            let r = picture_rect(layout(area, 1.0).room, &f);
+            let r = picture_rect(layout(area, 1.0).room, (f.w, f.h));
             assert!(r.right == r.left && r.bottom == r.top, "{area:?}: {r:?}");
         }
-        let r = picture_rect(RECT { left: 0, top: 0, right: 960, bottom: 540 }, &f);
+        let r = picture_rect(RECT { left: 0, top: 0, right: 960, bottom: 540 }, (f.w, f.h));
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 960, 540));
     }
 
@@ -1973,7 +2116,7 @@ mod tests {
         // A window 1270 x 708: the room is 950 x 600 at (15, 59) (the log takes 290 at the right), and the width
         // is what limits the picture.
         let l = layout(RECT { left: 0, top: 0, right: 1270, bottom: 708 }, 1.0);
-        let r = picture_rect(l.room, &f);
+        let r = picture_rect(l.room, (f.w, f.h));
         assert_eq!((r.right - r.left, r.bottom - r.top), (950, 593));
         assert_eq!((r.left, r.top), (15, 59 + (600 - 593) / 2));
         assert!(r.top >= l.head.bottom && r.bottom <= l.foot.top);
@@ -1983,7 +2126,7 @@ mod tests {
     fn a_press_on_a_button_is_judged_by_what_was_drawn() {
         let r = |left, top| RECT { left, top, right: left + 100, bottom: top + 30 };
         let asked = doppel_proto::Hold { person: false, reason: Some("sign in".into()), since_ms: 5 };
-        let drawn = Buttons { session: 7, control: Some(r(1000, 7)), bar: Some(RECT { left: 300, top: 68, right: 860, bottom: 105 }), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
+        let drawn = Buttons { session: 7, follow: None, all: None, control: Some(r(1000, 7)), bar: Some(RECT { left: 300, top: 68, right: 860, bottom: 105 }), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
         assert_eq!(button_pressed(&drawn, 7, 1000, 7), Some(Pressed::Control));
         assert_eq!(button_pressed(&drawn, 7, 1099, 36), Some(Pressed::Control));
         assert_eq!(button_pressed(&drawn, 7, 1100, 36), None, "beside it");
@@ -1999,6 +2142,10 @@ mod tests {
             assert_eq!(button_pressed(&drawn, 8, x, y), Some(Pressed::Nothing));
         }
         assert_eq!(button_pressed(&Buttons::default(), 0, 5, 5), None);
+        // The camera's switch: its two sides.
+        let drawn = Buttons { session: 7, follow: Some(r(800, 7)), all: Some(r(900, 7)), ..Default::default() };
+        assert_eq!((button_pressed(&drawn, 7, 850, 20), button_pressed(&drawn, 7, 950, 20)), (Some(Pressed::Follow(true)), Some(Pressed::Follow(false))));
+        assert_eq!(button_pressed(&drawn, 8, 850, 20), Some(Pressed::Nothing));
     }
 
     #[test]

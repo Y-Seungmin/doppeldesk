@@ -24,8 +24,12 @@ agent's colour, picked from the name its MCP client reports (Claude Code orange,
 corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
 bottom begins with one word for the state (working, waiting, in control, lost). At the right of the picture is a
 log of what the agent did since the window shows its session, the newest first, each with how long ago (a window
-narrower than 760 has no room for it). **Ctrl+]** (or the button at the
-top right) takes control: your clicks, drags, the wheel and your keys in the window go to the agent desktop (the
+narrower than 760 has no room for it). The picture follows the agent like a camera: it goes in on the window the
+agent works in (up to 2.4 times, closer on the place it types in), moves only when an action leaves the middle of
+the view, and shows the whole desktop again after 4 s without an action; a small map at the bottom right shows
+where on the desktop the picture is. The switch in the header chooses between following and the whole desktop;
+while you watch, the wheel over the picture zooms round the pointer and a double click goes between the two.
+**Ctrl+]** (or the button left of that switch) takes control (the camera then stays where it is): your clicks, drags, the wheel and your keys in the window go to the agent desktop (the
 line round the picture takes the agent's colour), until Ctrl+] again. A window
 you drag by its title bar or border follows your pointer; a drag inside a window is made when you let go. Use it for
 what the agent leaves to you, such as a sign-in or a "are you a robot" check.

@@ -88,16 +88,68 @@ fn boxed(left: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT { left, top: y - h / 2, right: left + w, bottom: y - h / 2 + h }
 }
 
+/// The header's switch for the camera: which of its two sides is lit, and whether the camera is held still.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Switch {
+    pub follow: bool,
+    pub all: bool,
+    pub frozen: bool,
+}
+
+/// What can be pressed in the header, where it was drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Header {
+    pub control: RECT,
+    pub follow: Option<RECT>,
+    pub all: Option<RECT>,
+}
+
+/// The widths of the camera switch's two sides, and of the lock that the first gets while the camera is held.
+const SWITCH: (f32, f32, f32) = (82.0, 59.0, 21.0);
+
+/// How wide the camera switch is: set widths, so that what stands left of it has a place that can be told.
+pub fn switch_width(k: f32, frozen: bool) -> i32 {
+    2 * (line(k, 1.0) as i32 + px(k, 2.0)) + px(k, SWITCH.0 + if frozen { SWITCH.2 } else { 0.0 }) + px(k, 2.0) + px(k, SWITCH.1)
+}
+
 /// The header of a session: the agent's name in its colour, where its desktop is, and at the right the button
-/// that takes or hands back control (lit while this window has it). Returns the button's place.
-pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, control: bool) -> RECT {
+/// that takes or hands back control (lit while this window has it) and the camera's switch (`camera`; none:
+/// the desktop has no camera). Returns their places.
+pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, control: bool, camera: Option<Switch>) -> Header {
     let (k, y) = (l.k, mid(RECT { bottom: l.head.bottom - line(l.k, 1.0) as i32, ..l.head }));
+    let mut right = l.head.right - px(k, 12.0);
+    let (mut follow, mut all) = (None, None);
+    if let Some(s) = camera {
+        // [ (lock) follow | all ]
+        let (edge, pad, gap) = (line(k, 1.0) as i32, px(k, 2.0), px(k, 2.0));
+        let outer = boxed(right - switch_width(k, s.frozen), y, switch_width(k, s.frozen), px(k, 30.0));
+        c.fill_round(outer, px(k, 7.0) as f32, (0x15, 0x15, 0x17), 1.0);
+        c.frame_round(outer, px(k, 7.0) as f32, line(k, 1.0), EDGE, 1.0);
+        let inner = RECT { left: outer.left + edge + pad, top: outer.top + edge + pad, right: outer.right - edge - pad, bottom: outer.bottom - edge - pad };
+        let first = RECT { right: inner.right - px(k, SWITCH.1) - gap, ..inner };
+        let second = RECT { left: first.right + gap, ..inner };
+        for (at, on, sign, word, lock) in [(first, s.follow, "\u{E8B3}", "따라가기", s.frozen), (second, s.all, "\u{E740}", "전체", false)] {
+            if on {
+                c.fill_round(at, px(k, 5.0) as f32, WIN3, 1.0);
+            }
+            let ink = if on && !s.frozen { FG } else { MUT };
+            let mut x = at.left + px(k, 9.0);
+            if lock {
+                c.text(RECT { left: x, right: x + px(k, 16.0), ..at }, "\u{E72E}", Font::icon(14.0), colour, true);
+                x += px(k, SWITCH.2);
+            }
+            c.text(RECT { left: x, right: x + px(k, 13.0), ..at }, sign, Font::icon(13.0), ink, true);
+            c.text(RECT { left: x + px(k, 18.0), ..at }, word, SMALL, ink, false);
+        }
+        (follow, all) = (Some(first), Some(second));
+        right = outer.left - px(k, 6.0);
+    }
     // The button, from the right: [keyboard] label [Ctrl+]]
     let label = if control { "조작 중" } else { "조작" };
     let (key, key_font) = ("Ctrl+]", Font::text(11.0, 400));
     let key_w = c.width(key, key_font) + px(k, 10.0) + 2;
     let w = px(k, 12.0) + px(k, 16.0) + px(k, 7.0) + c.width(label, BODY) + px(k, 7.0) + key_w + px(k, 12.0) + 2;
-    let button = boxed(l.head.right - px(k, 12.0) - w, y, w, px(k, 30.0));
+    let button = boxed(right - w, y, w, px(k, 30.0));
     let (ground, edge, ink, key_ink, key_edge) = if control { (colour, colour, WHITE, WHITE, (WHITE, 0.67)) } else { (WIN3, EDGE, FG, MUT, ((0x44, 0x44, 0x44), 1.0)) };
     c.fill_round(button, px(k, 6.0) as f32, ground, 1.0);
     c.frame_round(button, px(k, 6.0) as f32, line(k, 1.0), edge, 1.0);
@@ -120,7 +172,50 @@ pub fn header(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str, cont
         c.text(row(chip, chip.left + px(k, 25.0), chip.right), name, BODY, mix(colour, WHITE, 0.45), false);
         c.text(row(l.head, chip.right + px(k, 10.0), room), place, BODY, MUT, false);
     }
-    button
+    Header { control: button, follow, all }
+}
+
+/// The map of the agent desktop that shows while the picture is zoomed in, at the bottom right of the picture
+/// (`at`), and over it how much it is zoomed: the desktop (`desk`, its size) with its windows (left, top,
+/// right, bottom) and the part the picture shows (`view`: x, y, w, h). Not drawn where the picture has no room
+/// for it.
+pub fn minimap(c: &Canvas, k: f32, at: RECT, desk: (f64, f64), view: [f64; 4], windows: &[[i32; 4]], colour: Rgb) {
+    if !(desk.0 >= 1.0 && desk.1 >= 1.0) {
+        return;
+    }
+    // As large as fits in 168 x 126, the desktop's shape kept.
+    let s = (168.0 * k as f64 / desk.0).min(126.0 * k as f64 / desk.1);
+    let (w, h) = (((desk.0 * s) as i32).max(1), ((desk.1 * s) as i32).max(1));
+    let gap = px(k, 12.0) + line(k, 1.0) as i32;
+    let map = RECT { left: at.right - gap - w, top: at.bottom - gap - h, right: at.right - gap, bottom: at.bottom - gap };
+    let chip_h = px(k, 22.0);
+    if map.left < at.left + gap || map.top - px(k, 9.0) - chip_h < at.top + gap {
+        return;
+    }
+    let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
+    let place = |r: [f64; 4]| RECT { left: map.left + near(r[0] * s), top: map.top + near(r[1] * s), right: map.left + near(r[2] * s), bottom: map.top + near(r[3] * s) };
+    c.fill_round(map, px(k, 6.0) as f32, (0x0d, 0x15, 0x20), 0.8);
+    c.clip(map);
+    for r in windows {
+        c.fill_round(place(r.map(f64::from)), px(k, 2.0) as f32, WHITE, 0.11);
+    }
+    // What the picture shows stays as it is; the rest of the desktop is darker.
+    let v = place([view[0], view[1], view[0] + view[2], view[1] + view[3]]);
+    let v = RECT { left: v.left.clamp(map.left, map.right), top: v.top.clamp(map.top, map.bottom), right: v.right.clamp(map.left, map.right), bottom: v.bottom.clamp(map.top, map.bottom) };
+    for dark in [RECT { bottom: v.top, ..map }, RECT { top: v.bottom, ..map }, RECT { top: v.top, bottom: v.bottom, right: v.left, ..map }, RECT { top: v.top, bottom: v.bottom, left: v.right, ..map }] {
+        c.fill(dark, (0, 0, 0), 0.4);
+    }
+    c.frame_round(v, px(k, 3.0) as f32, 1.5 * k, colour, 1.0);
+    c.unclip();
+    c.frame_round(map, px(k, 6.0) as f32, line(k, 1.0), WHITE, 0.165);
+
+    let zoom = format!("{:.1}×", desk.0 / view[2].max(1.0));
+    let font = Font::text(11.5, 400);
+    let chip_w = c.width(&zoom, font) + 2 * px(k, 8.0) + 2;
+    let chip = RECT { left: map.right - chip_w, top: map.top - px(k, 9.0) - chip_h, right: map.right, bottom: map.top - px(k, 9.0) };
+    c.fill_round(chip, px(k, 5.0) as f32, (0x1e, 0x1e, 0x20), 0.9);
+    c.frame_round(chip, px(k, 5.0) as f32, line(k, 1.0), EDGE, 1.0);
+    c.text(chip, &zoom, font, (0xdd, 0xdd, 0xdd), true);
 }
 
 /// The line under the header, and the status line: a dot in `colour` and a word for the state in `ink`, what

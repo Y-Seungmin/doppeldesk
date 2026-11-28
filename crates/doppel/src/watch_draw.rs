@@ -95,9 +95,9 @@ pub struct Canvas {
     dw: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     /// The picture last shown, as a bitmap of the target, and which one it is (`Frame::n`); and the same
-    /// picture dimmed, when that was shown.
-    picture: Option<(u64, ID2D1Bitmap)>,
-    dim: Option<(u64, ID2D1Bitmap)>,
+    /// picture dimmed, when that was shown. Two of each: the picture, and the one that lies under it.
+    picture: [Option<(u64, ID2D1Bitmap)>; 2],
+    dim: [Option<(u64, ID2D1Bitmap)>; 2],
     /// The family of each face that this PC has (`FAMILIES`), and the one for Hangul (`HANGUL`).
     families: [HSTRING; 3],
     hangul: HSTRING,
@@ -137,7 +137,7 @@ impl Canvas {
             let hangul = HSTRING::from(if has(HANGUL[0]) { HANGUL[0] } else { HANGUL[1] });
             let joins = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() };
             let round = d2d.CreateStrokeStyle(&joins, None).ok();
-            Ok(Canvas { d2d, dw, target: None, picture: None, dim: None, families, hangul, round, scale: 1.0 })
+            Ok(Canvas { d2d, dw, target: None, picture: [None, None], dim: [None, None], families, hangul, round, scale: 1.0 })
         }
     }
 
@@ -155,13 +155,13 @@ impl Canvas {
                 let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
                 let of = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
                 self.target = self.d2d.CreateHwndRenderTarget(&props, &of).ok();
-                (self.picture, self.dim) = (None, None); // a bitmap belongs to the target it was made for
+                (self.picture, self.dim) = Default::default(); // a bitmap belongs to the target it was made for
             }
             let Some(t) = &self.target else { return false };
             let now = t.GetPixelSize();
             if (now.width, now.height) != (size.width, size.height) && t.Resize(&size).is_err() {
                 self.target = None;
-                (self.picture, self.dim) = (None, None);
+                (self.picture, self.dim) = Default::default();
                 return false;
             }
             t.BeginDraw();
@@ -176,7 +176,7 @@ impl Canvas {
         let Some(t) = &self.target else { return Err(false) };
         unsafe { t.EndDraw(None, None) }.map_err(|e| {
             self.target = None;
-            (self.picture, self.dim) = (None, None);
+            (self.picture, self.dim) = Default::default();
             e.code() == D2DERR_RECREATE_TARGET
         })
     }
@@ -355,16 +355,19 @@ impl Canvas {
         m.widthIncludingTrailingWhitespace.ceil() as i32
     }
 
-    /// The picture `of` in `at`, its corners rounded by `radius`; `dim`: as a session that is not heard from
-    /// shows (`dimmed`). Its bitmap is made once and kept until another picture is shown. False when it could
-    /// not be drawn.
-    pub fn picture(&mut self, of: Pixels, at: RECT, radius: f32, dim: bool) -> bool {
+    /// The picture `of` in `at`, its corners rounded by `radius`: all of the picture lies on `over` (left, top,
+    /// right, bottom; it may be larger than `at`, or cover only a part of it, and only that part is drawn).
+    /// `dim`: as a session that is not heard from shows (`dimmed`). Its bitmap is made once and kept until
+    /// another picture is shown; `under`: the picture that lies under the other one, kept apart from it.
+    /// False when it could not be drawn.
+    pub fn picture(&mut self, under: bool, of: Pixels, at: RECT, over: [f32; 4], radius: f32, dim: bool) -> bool {
         let Pixels { n, w, h, bgra } = of;
         let Some(t) = &self.target else { return false };
-        if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 || at.right <= at.left || at.bottom <= at.top {
+        let sized = over.iter().all(|v| v.is_finite()) && over[2] > over[0] && over[3] > over[1];
+        if w <= 0 || h <= 0 || bgra.len() < w as usize * h as usize * 4 || at.right <= at.left || at.bottom <= at.top || !sized {
             return false;
         }
-        let kept = if dim { &mut self.dim } else { &mut self.picture };
+        let kept = &mut (if dim { &mut self.dim } else { &mut self.picture })[under as usize];
         if kept.as_ref().is_none_or(|(of, _)| *of != n) {
             let props = D2D1_BITMAP_PROPERTIES {
                 // The alpha byte of a decoded JPEG says nothing: the picture is opaque.
@@ -393,11 +396,16 @@ impl Canvas {
         let Some((_, bitmap)) = kept.as_ref() else { return false };
         // Painted with the picture as the paint, so that its corners can be round: stretched from its own size
         // to the place it has.
-        let (sx, sy) = ((at.right - at.left) as f32 / w as f32, (at.bottom - at.top) as f32 / h as f32);
-        let stretch = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: at.left as f32, M32: at.top as f32 };
+        let (sx, sy) = ((over[2] - over[0]) / w as f32, (over[3] - over[1]) / h as f32);
+        let stretch = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: over[0], M32: over[1] };
         let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
         let Ok(paint) = (unsafe { t.CreateBitmapBrush(bitmap, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: stretch })) }) else { return false };
-        unsafe { t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at), radiusX: radius, radiusY: radius }, &paint) };
+        unsafe {
+            // Beside the picture its edge would be drawn on and on: nothing is drawn there.
+            t.PushAxisAlignedClip(&D2D_RECT_F { left: over[0], top: over[1], right: over[2], bottom: over[3] }, D2D1_ANTIALIAS_MODE_ALIASED);
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at), radiusX: radius, radiusY: radius }, &paint);
+            t.PopAxisAlignedClip();
+        }
         true
     }
 }

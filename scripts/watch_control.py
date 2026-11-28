@@ -65,6 +65,20 @@ def body(h):
     return 0, dip(h, 44), r.right - (dip(h, 290) if r.right >= dip(h, 760) else 0), r.bottom - dip(h, 34)
 
 
+def switch(h, follow):
+    """The middle of a side of the camera's switch in the header (`watch_look::header`): "follow", or "all"; and
+    how wide the switch is (while the camera is not held still)."""
+    r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
+    edge = max(int(u.GetDpiForWindow(h) / 96), 1) + dip(h, 2)
+    right = r.right - dip(h, 12) - edge
+    x = right - dip(h, 59) - dip(h, 2) - dip(h, 82) // 2 if follow else right - dip(h, 59) // 2
+    return (x, dip(h, 22)), 2 * edge + dip(h, 82) + dip(h, 2) + dip(h, 59)
+
+
+def press(h, x, y):
+    u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(x, y)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(x, y))
+
+
 def done_point(h):
     """The middle of the "done" button in the bar that shows while the agent asks (`watch_look::ask_rects`)."""
     left, top, right, _ = body(h)
@@ -73,9 +87,10 @@ def done_point(h):
     return (left + right - bar) // 2 + bar - inset - min(dip(h, 76), bar) // 2, top + dip(h, 24) + inset + dip(h, 26) // 2
 
 
-def window_point(h, mb, ax, ay):
+def window_point(h, mb, ax, ay, part=None):
     """Agent desktop pixel -> watch window client pixel, as the window lays out the picture: in the middle of
-    its room, the body less the margin round the picture."""
+    its room, the body less the margin round the picture. `part`: the part of the desktop (x, y, w, h) the
+    camera shows there, when not all of it."""
     for _ in range(50):  # the guest replaces the file with each picture: it may be gone or half there for a moment
         try:
             live = json.load(open(os.path.join(mb, "live-jpeg.json")))
@@ -85,9 +100,11 @@ def window_point(h, mb, ax, ay):
     left, top, right, bottom = body(h)
     pad = dip(h, 15)
     aw, ah = right - left - 2 * pad, bottom - top - 2 * pad
-    k = min(aw / live["width"], ah / live["height"])
-    pw, ph = int(live["width"] * k), int(live["height"] * k)
+    k = min(aw / live["screen_width"], ah / live["screen_height"])  # the picture's place has the desktop's shape
+    pw, ph = int(live["screen_width"] * k), int(live["screen_height"] * k)
     x0, y0 = left + pad + (aw - pw) // 2, top + pad + (ah - ph) // 2
+    if part:
+        return x0 + int((ax - part[0]) * pw / part[2]), y0 + int((ay - part[1]) * ph / part[3])
     return x0 + int(ax * pw / live["screen_width"]), y0 + int(ay * ph / live["screen_height"])
 
 
@@ -131,6 +148,9 @@ try:
     h = wait(lambda: find_watch(watch.pid), 10)
     wait(lambda: os.path.exists(os.path.join(mb, "live-jpeg.json")) and json.load(open(os.path.join(mb, "live-jpeg.json"))).get("jpeg") or None, 10)
     time.sleep(1)
+    # The camera would go in on what the agent does: the places below are those of a picture of the whole desktop.
+    press(h, *switch(h, False)[0])
+    time.sleep(0.8)
 
     # The window beats in a slot made before boot (a sandbox guest sees a file the host creates ~20 s late), not in a
     # file of its own. Exactly one slot beats: another doppel watch running on this PC would make this fail, not pass.
@@ -149,6 +169,18 @@ try:
     time.sleep(1)
     check("watching only: a click does not reach the agent desktop", form(c) and "doppel typing test" in form(c)[0]["title"])
 
+    # The camera: following, it goes in on the window the agent clicks in, and asks the guest for that part only;
+    # showing all, it asks for the whole desktop again.
+    ex, ey, ew, eh = map(int, re.search(r'Edit .*\[(-?\d+),(-?\d+),(\d+),(\d+)\]', tree).groups())
+    press(h, *switch(h, True)[0])
+    time.sleep(0.3)
+    c.call("click", x=ex + ew // 2, y=ey + eh // 2)
+    part = wait(lambda: slot(3).get("crop"), 4)
+    press(h, *switch(h, False)[0])
+    whole = wait(lambda: "crop" not in slot(3) or None, 4)
+    check("following, the window asks for the part the agent works in; showing all, for the whole desktop", part and whole, "part %s, whole %s" % (part, bool(whole)))
+    time.sleep(0.8)
+
     def titles():
         r = c.call("list_windows")[0]
         return [] if r.get("isError") else [x["title"] for x in json.loads(r["content"][0]["text"])]
@@ -166,9 +198,10 @@ try:
     note = " ".join(x["text"] for x in r["content"])
     check("ctrl+] again hands back, and the agent is told what changed", "the person had control" in note and "done clicked" in note, note[:160])
 
-    # The header's button does what ctrl+] does. Its right end is 12 from the window's, in the middle of the header.
+    # The header's button does what ctrl+] does. It stands left of the camera's switch, in the middle of the header
+    # (40 from its right end: on the button also while it is wider, the switch having a lock in it).
     cr = w.RECT(); u.GetClientRect(h, ctypes.byref(cr))
-    hx, hy = cr.right - dip(h, 12) - dip(h, 20), dip(h, 22)
+    hx, hy = cr.right - dip(h, 12) - switch(h, False)[1] - dip(h, 6) - dip(h, 40), dip(h, 22)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(hx, hy)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(hx, hy))
     time.sleep(1.0)
     r = c.call("list_windows")[0]
@@ -351,6 +384,29 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     c.call("hand_off")
     now = rect_of()
     check("... and the agent finds the window where the person left it", now and near((now["x"], now["y"], now["w"], now["h"]), [round(v * k) for v in at3]), str(now))
+    # Zoomed in: the agent clicks in the window and the camera goes in on it; in control the camera is held
+    # there, and what the person presses is what is under the pointer in the zoomed picture. The window writes
+    # down both presses: they are as far apart as the two points on the agent desktop.
+    press(h, *switch(h, True)[0])
+    time.sleep(0.3)
+    presses = len(said("down"))
+    ax, ay = now["x"] + now["w"] // 2, now["y"] + now["h"] // 2
+    c.call("click", x=ax, y=ay)
+    part = wait(lambda: slot(3).get("crop"), 4)
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.2)
+    if part:
+        press(h, *window_point(h, mb, ax - 60, ay + 80, part))
+    time.sleep(0.8)
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.0)
+    c.call("hand_off")
+    down = said("down")[presses:]
+    apart = (down[1][0] - down[0][0], down[1][1] - down[0][1]) if len(down) == 2 else None
+    check("zoomed in, a press in control lands on what is under the pointer", part and apart and all(abs(g - v) <= 3 for g, v in zip(apart, (-60 / k, 80 / k))),
+          "part %s, presses %s, apart %s (want %s)" % (part, down, apart, (-60 / k, 80 / k)))
+    press(h, *switch(h, False)[0])
+    time.sleep(0.8)
     c.call("window", action="close", window="dd pull")
 
     # The agent asks: the "done" button in the bar over the picture hands back without taking control.
