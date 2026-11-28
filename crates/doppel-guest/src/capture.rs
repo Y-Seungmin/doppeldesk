@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACKNESS, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDIBits,
+    CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, FillRect, GdiFlush, GetDC, GetDIBits, SetBkMode, SetTextColor, TRANSPARENT,
     HALFTONE, HBITMAP, HDC, HGDIOBJ, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
@@ -67,13 +68,14 @@ fn grab() -> windows::core::Result<(u32, u32, Vec<u8>)> {
 fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
     // Nothing here is shared with another thread: a window that hangs in PrintWindow holds up this picture only.
-    KEPT.with_borrow_mut(|Kept { canvas, scratch, blank }| unsafe {
+    KEPT.with_borrow_mut(|Kept { canvas, scratch, blank, silent }| unsafe {
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let system_dpi = GetDpiForSystem();
         let no_surface = || windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("no drawing surface of {w}x{h}"));
         let canvas = Surface::fit(canvas, w, h, true).ok_or_else(no_surface)?;
         let windows = crate::windows_list::visible(false);
         blank.retain(|b| windows.iter().any(|h| h.0 as usize == b.0));
+        silent.retain(|s| windows.iter().any(|h| h.0 as usize == s.0));
         // What will be drawn, front to back: the window, its rectangle, the visible frame inside it (the window
         // rect includes the invisible resize border; only the frame is copied), and whether it hides what is
         // behind it (a layered window may be see-through).
@@ -139,6 +141,32 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<(u32, u32, Vec<u8>)>
                     let_down |= hides;
                     continue;
                 };
+                // PrintWindow waits for the window to draw itself, as long as it takes: one that hangs held up the
+                // whole picture (measured 2026-11-28: 14.9 s for a window that hung 15 s). So its program is asked
+                // first whether it takes messages, and a window that does not is drawn as a grey box with its
+                // title, where it is: it still covers what is behind it, and the agent sees which window it is.
+                let heard = if still_silent(silent.iter().find(|s| s.0 == id).map(|s| s.1.elapsed())) {
+                    false
+                } else {
+                    let heard = crate::ui_tree::answers_all_within(*hwnd, SILENT_MS);
+                    silent.retain(|s| s.0 != id);
+                    if !heard {
+                        silent.push((id, Instant::now()));
+                    }
+                    heard
+                };
+                if !heard {
+                    let place = RECT { left: f.left, top: f.top, right: f.right, bottom: f.bottom };
+                    let grey = CreateSolidBrush(COLORREF(0x0080_8080));
+                    FillRect(canvas.dc, &place, grey);
+                    let _ = DeleteObject(grey.into());
+                    let mut words: Vec<u16> = format!("{} (not responding)", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
+                    SetBkMode(canvas.dc, TRANSPARENT);
+                    SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
+                    let mut at = place;
+                    DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    continue;
+                }
                 let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
                 let printed = PrintWindow(*hwnd, win.dc, PW_RENDERFULLCONTENT).as_bool();
                 let black = win.all_black(ww, wh);
@@ -243,6 +271,8 @@ struct Kept {
     scratch: Option<Surface>,
     /// Windows that came out all black in a picture for the viewers: the window, its rectangle then, and when.
     blank: Vec<(usize, [i32; 4], Instant)>,
+    /// Windows whose program did not answer when last asked, and when that was.
+    silent: Vec<(usize, Instant)>,
 }
 
 thread_local! {
@@ -343,6 +373,17 @@ fn not_pictured(class: &str) -> bool {
 /// How long a window that came out all black is not drawn again in the viewers' pictures. Drawing it costs as
 /// much as any window, every frame, for nothing.
 const BLANK_FOR: Duration = Duration::from_secs(1);
+
+/// How long a window's program has to answer before a picture goes on without it, and for how long it is then
+/// not asked again (each picture would wait that long anew: the viewers get several a second).
+const SILENT_MS: u32 = 200;
+const SILENT_FOR: Duration = Duration::from_secs(1);
+
+/// Whether a window is taken as still not answering without asking it: it did not answer `ago`, less than
+/// `SILENT_FOR`. Never for longer: a window that answers again is drawn within that time.
+fn still_silent(ago: Option<Duration>) -> bool {
+    ago.is_some_and(|ago| ago < SILENT_FOR)
+}
 
 /// Whether a window is left out without drawing it: it came out all black less than `BLANK_FOR` ago, in the same
 /// place and size. Never for longer: a window that starts to show something is back within that time, and at
@@ -673,6 +714,13 @@ mod crop_tests {
         assert!(!still_blank(Some((rect, BLANK_FOR)), rect), "looked at again after a second");
         assert!(!still_blank(Some((rect, Duration::ZERO)), [10, 10, 74, 73]), "resized: at once");
         assert!(!still_blank(Some((rect, Duration::ZERO)), [11, 11, 74, 74]), "moved: at once");
+    }
+
+    #[test]
+    fn a_window_that_did_not_answer_is_asked_again_within_a_second() {
+        assert!(!super::still_silent(None), "never asked: ask");
+        assert!(super::still_silent(Some(Duration::from_millis(0))) && super::still_silent(Some(Duration::from_millis(999))));
+        assert!(!super::still_silent(Some(Duration::from_millis(1000))));
     }
 
     #[test]

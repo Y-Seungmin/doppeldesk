@@ -81,6 +81,16 @@ def frames(c):
         t0 = time.time()
         r, _ = c.call("ui_tree", window="dd owner")
         check("frames: ... and another window is read meanwhile", not r.get("isError") and time.time() - t0 < 4, "%.1f s" % (time.time() - t0))
+        # A picture does not wait for it either (it did, for as long as the window hung): it is a grey box in it.
+        t0 = time.time()
+        r, img = c.call("screenshot")
+        took = time.time() - t0
+        if img:
+            open(os.path.join(OUT, "apps-frames-hung.jpg"), "wb").write(img[0])
+        t1 = time.time()
+        c.call("screenshot", window="dd owner")
+        check("frames: a screenshot does not wait for the window that hangs", not r.get("isError") and img and took < 1.5 and time.time() - t1 < 1.5 and find_window(c, "dd hung"),
+              "%.2f s, then another window alone %.2f s" % (took, time.time() - t1))
         # wait_for a control in it does not give up on "does not answer": it finds it when the window is back.
         t0 = time.time()
         r, _ = c.call("wait_for", window="dd", control="Still here", timeout_ms=25000)

@@ -82,11 +82,15 @@ const TRANSACTION_MS: u32 = 3000;
 const ANSWER_MS: u32 = 1000;
 
 /// Whether the thread of the window `h` takes messages now: WM_NULL, answered at once when Windows already knows
-/// the thread hangs (SMTO_ABORTIFHUNG), after `ANSWER_MS` at most otherwise.
-fn thread_answers(h: HWND) -> bool {
+/// the thread hangs (SMTO_ABORTIFHUNG), after `ms` at most otherwise.
+fn thread_answers_within(h: HWND, ms: u32) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
-    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ANSWER_MS, None).0 != 0 }
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ms, None).0 != 0 }
+}
+
+fn thread_answers(h: HWND) -> bool {
+    thread_answers_within(h, ANSWER_MS)
 }
 
 /// Of the windows `all` (each with its thread), the first of each thread, in their order: one question per
@@ -110,6 +114,11 @@ pub fn answers(h: HWND) -> bool {
 /// Whether the whole window `root` takes messages now: its own thread and every other thread that has a child
 /// window in it, each asked once.
 pub fn answers_all(root: HWND) -> bool {
+    answers_all_within(root, ANSWER_MS)
+}
+
+/// `answers_all` with each thread given `ms` at most.
+pub fn answers_all_within(root: HWND, ms: u32) -> bool {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowThreadProcessId};
     unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> windows::core::BOOL {
@@ -123,7 +132,7 @@ pub fn answers_all(root: HWND) -> bool {
     unsafe {
         let _ = EnumChildWindows(Some(root), Some(collect), LPARAM(&mut all as *mut _ as isize));
     }
-    one_of_each_thread(&all).into_iter().all(thread_answers)
+    one_of_each_thread(&all).into_iter().all(|h| thread_answers_within(h, ms))
 }
 
 /// The element of the window `h`. None also when its program does not answer (`answers`).
@@ -717,11 +726,10 @@ pub fn tree(window: Option<&str>, depth: u32, find: Option<&str>, offscreen: boo
     unsafe {
         let uia = UIA.with(|u| u.clone()).ok_or("UI Automation is not available")?;
         if !answers_all(hwnd) {
-            // No word of a screenshot: a window that hangs holds that up as well (measured 2026-11-28: 15 s,
-            // until the window answered again).
             return Err(format!(
                 "\"{}\" does not answer (its program is busy or hangs); nothing was read. Wait and try again \
-                 (wait_for with control= waits for it), or close it with the window tool; list_windows still works",
+                 (wait_for with control= waits for it), or close it with the window tool; a screenshot shows it \
+                 as a grey box until it answers",
                 crate::windows_list::title_of(hwnd)
             ));
         }
