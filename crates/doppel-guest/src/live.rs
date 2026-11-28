@@ -277,7 +277,8 @@ impl Viewer {
             }
         }
         // A viewer that moved (from its own file to a slot) beats in two files for a moment: count its latest only.
-        active.sort_by(|a, b| a.1.viewer.cmp(&b.1.viewer).then(b.0.cmp(&a.0)));
+        // Heard from at the same moment (both files changed between two looks): the higher beat is the later.
+        active.sort_by(|a, b| a.1.viewer.cmp(&b.1.viewer).then(b.0.cmp(&a.0)).then(b.1.beat.cmp(&a.1.beat)));
         active.dedup_by(|later, kept| later.1.viewer != 0 && later.1.viewer == kept.1.viewer);
         let active: Vec<View> = active.into_iter().map(|(_, v)| v).collect();
         let mut ids: Vec<u64> = active.iter().map(|v| v.viewer).collect();

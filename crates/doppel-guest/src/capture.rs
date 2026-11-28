@@ -160,6 +160,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
                     let mut at = place;
                     DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     drawn[i] = filled; // the box is what covers the windows behind
+                    let_down |= hides && !filled;
                     continue;
                 }
                 let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);

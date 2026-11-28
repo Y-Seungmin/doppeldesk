@@ -982,8 +982,13 @@ fn control_tick(s: &mut State) -> bool {
     if !s.ctl.on {
         s.ctl.pending.clear();
         // Nothing half done is carried into the next control (of this session or another): a part of a wheel
-        // notch, half a character, a click waiting for its second press.
+        // notch, half a character, a click waiting for its second press, a button still held down (its
+        // release would be a click at the place it was pressed, on whatever is controlled by then).
         (s.ctl.wheel, s.ctl.high, s.ctl.clicked) = (0, None, None);
+        if s.ctl.press.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        s.ctl.press_on = None;
     }
     if s.ctl.on && s.ctl.pending_for != here {
         s.ctl.pending_for = here.clone();
@@ -1112,10 +1117,11 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
                 },
                 ..Default::default()
             };
-            StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
+            let copied = StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY) != 0;
             // Agent desktop pixels -> window pixels.
             let part = part_shown(live);
-            pictured = Some((pr, part, live.session));
+            // A picture that could not be copied in is not there: no point of the window is a point of it.
+            pictured = copied.then_some((pr, part, live.session));
             let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
             // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
@@ -1235,7 +1241,6 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             let mut label = RECT { left: r.left + 10, right: r.right - 8, ..*r };
             text(dc, &mut label, &format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE)), COLORREF(if drawn.live { 0x00ff_ffff } else { 0x00a0_a0a0 }), false);
         }
-        *s.chips.borrow_mut() = drawn;
         bar.left += 14;
         bar.right -= 14;
         if s.shown.is_some() {
@@ -1275,10 +1280,11 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         };
         text(dc, &mut bar, &line, COLORREF(0x00f0_f0f0), false);
 
-        // Only what got onto the screen is what the person sees: when the copy fails, the picture of the paint
-        // before is still there, and presses are still placed by it.
+        // Only what got onto the screen is what the person sees: when the copy fails, the picture and the
+        // buttons of the paint before are still there, and presses are still judged by them.
         if BitBlt(target, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY).is_ok() {
             s.pictured.set(pictured);
+            *s.chips.borrow_mut() = drawn;
         }
         SelectObject(dc, old);
         let _ = DeleteObject(bmp.into());
