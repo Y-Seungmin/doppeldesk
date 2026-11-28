@@ -163,21 +163,21 @@ Copilot:
 Copilot's reference also asks for the tools a server may offer: add `"type": "local", "tools": ["*"]` to the entry
 there.
 
-Both ask before a server or a tool is used, and a run with nobody to ask has to be told beforehand:
+Both ask before a server or a tool is used, and a run with nobody to ask (`agent -p`, `copilot -p`) refuses what was
+not allowed beforehand; in Cursor the first call then ends with "Tool rejected: User rejected MCP:
+doppeldesk-session_start". How to allow it, and what each way opens besides doppeldesk and for how long, is theirs
+to say: [Cursor CLI permissions](https://cursor.com/docs/cli/reference/permissions) and
+[MCP](https://cursor.com/docs/cli/mcp), [Copilot CLI MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers).
 
-- Cursor CLI: approve the server once with `agent mcp enable doppeldesk` (until then it is "not loaded (needs
-  approval)"), and allow its tools in `.cursor/cli.json` of the project or `~/.cursor/cli-config.json`:
-  `{ "permissions": { "allow": ["Mcp(doppeldesk:*)"], "deny": [] } }` (without it the first call ends with "Tool
-  rejected: User rejected MCP: doppeldesk-session_start"). Then `agent -p "..." --trust` runs; `--trust` is for a
-  folder Cursor has not been told to trust, and trusts all of it for that run, its project hooks included: use it
-  on a folder whose `.cursor` files you know. `--approve-mcps --force` does it without either file, but reaches
-  further: every MCP server of the workspace is approved, and shell commands and file writes are not asked about.
-- Copilot CLI: `copilot -p "..." --allow-tool doppeldesk` allows every tool of the server.
+What was run on 28 November 2026 on the hidden desktop, the same task as for Codex, in an empty folder made for it:
 
-The same task as for Codex, run on 28 November 2026 on the hidden desktop: Cursor CLI 2026.11.22 (model "Auto"),
-9 tool calls, none failed, 43 s with the two flags and 50 s with the server enabled and its tools allowed; GitHub
-Copilot CLI 1.0.117 (the server given with `--additional-mcp-config`), 11 tool calls, none failed, 51 s. One short
-task each: it says the tools are reached and their pictures read, not how well each agent does longer work.
+- Cursor CLI 2026.11.22 (model "Auto"): 9 tool calls, none failed, 50 s, with `agent mcp enable doppeldesk`,
+  `Mcp(doppeldesk:*)` allowed in the folder's `.cursor/cli.json` and `--trust`; and 43 s with
+  `--approve-mcps --force --trust` instead.
+- GitHub Copilot CLI 1.0.117: 11 tool calls, none failed, 51 s, the server given with `--additional-mcp-config`
+  and its tools allowed with `--allow-tool doppeldesk`.
+
+One short task each: it says the tools are reached and their pictures read, not how well each agent does longer work.
 The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
