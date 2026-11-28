@@ -138,47 +138,70 @@ doppel skill install
 ```
 
 `doppel skill install --dir <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
+The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
-For Codex:
+### Other clients
 
-```
-codex mcp add doppeldesk -- "C:\path\to\doppel.exe" mcp
-```
+Any MCP client that starts a local (stdio) server can use it. Where each of these keeps its servers, and its own page
+on them:
 
-Codex asks before an MCP tool call that is not marked read-only, and `codex exec` (nobody to ask) refuses those: "MCP tool call requires
-approval, but approval policy is never". To let it use doppeldesk without asking, for one run add
-`-c mcp_servers.doppeldesk.default_tools_approval_mode="approve"`, or set `default_tools_approval_mode = "approve"`
-under `[mcp_servers.doppeldesk]` in `~/.codex/config.toml`. Run on 28 November 2026 with codex-cli 0.172.0 on the
-hidden desktop: `codex exec` started a session, opened Character Map, took a screenshot, read the controls, clicked a
-character and the Select button, read the field back and stopped the session; 9 tool calls, none failed, 36 s.
+| Client | The server is written | Their page |
+|---|---|---|
+| Codex | `codex mcp add doppeldesk -- "C:\path\to\doppel.exe" mcp` | [MCP](https://developers.openai.com/codex/mcp) |
+| Cursor (editor and CLI) | `.cursor/mcp.json` of a project or `~/.cursor/mcp.json`, form A | [MCP](https://cursor.com/docs/cli/mcp), [permissions](https://cursor.com/docs/cli/reference/permissions), [parameters](https://cursor.com/docs/cli/reference/parameters) |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json`, form A with `"type": "local", "tools": ["*"]` added | [MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
+| Antigravity CLI | `agy mcp add doppeldesk "C:\path\to\doppel.exe" mcp` | [MCP](https://antigravity.google/docs/mcp) |
+| Pi (0.99 or later) | `.pi/mcp.json` of a project or `~/.pi/agent/mcp.json`, form A | [mcp.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) |
+| OpenCode | `opencode.jsonc`, form B | [MCP servers](https://opencode.ai/docs/mcp-servers/) |
+| Hermes Agent | `config.yaml` (on Windows in `%LOCALAPPDATA%\hermes`), form C | [MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) |
+| Kiro CLI | `.kiro/settings/mcp.json` of a workspace, form A | [MCP](https://kiro.dev/docs/mcp/), [headless mode](https://kiro.dev/docs/cli/headless/) |
 
-For Cursor (the editor and its CLI, `agent`, read the same file) and for GitHub Copilot CLI, the server is written
-as JSON: in `.cursor/mcp.json` of a project or `~/.cursor/mcp.json` for Cursor, in `~/.copilot/mcp-config.json` for
-Copilot:
+Form A (JSON):
 
 ```json
 { "mcpServers": { "doppeldesk": { "command": "C:/path/to/doppel.exe", "args": ["mcp"] } } }
 ```
 
-Copilot's reference also asks for the tools a server may offer: add `"type": "local", "tools": ["*"]` to the entry
-there.
+Form B (OpenCode):
 
-Both ask before a server or a tool is used, and a run with nobody to ask (`agent -p`, `copilot -p`) refuses what was
-not allowed beforehand; in Cursor the first call then ends with "Tool rejected: User rejected MCP:
-doppeldesk-session_start". How to allow it, and what each way opens besides doppeldesk and for how long, is theirs
-to say: [Cursor CLI permissions](https://cursor.com/docs/cli/reference/permissions) and
-[MCP](https://cursor.com/docs/cli/mcp), [Copilot CLI MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers).
+```json
+{ "mcp": { "doppeldesk": { "type": "local", "command": ["C:/path/to/doppel.exe", "mcp"], "enabled": true } } }
+```
 
-What was run on 28 November 2026 on the hidden desktop, the same task as for Codex, in an empty folder made for it:
+Form C (Hermes, YAML):
 
-- Cursor CLI 2026.11.22 (model "Auto"): 9 tool calls, none failed, 50 s, with `agent mcp enable doppeldesk`,
-  `Mcp(doppeldesk:*)` allowed in the folder's `.cursor/cli.json` and `--trust`; and 43 s with
-  `--approve-mcps --force --trust` instead.
-- GitHub Copilot CLI 1.0.117: 11 tool calls, none failed, 51 s, the server given with `--additional-mcp-config`
-  and its tools allowed with `--allow-tool doppeldesk`.
+```yaml
+mcp_servers:
+  doppeldesk:
+    command: C:\path\to\doppel.exe
+    args: [mcp]
+```
 
-One short task each: it says the tools are reached and their pictures read, not how well each agent does longer work.
-The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
+Most of these ask before a tool of an MCP server is used, and when run with nobody to ask (`codex exec`, `agent -p`,
+`copilot -p`, `agy -p`, `kiro-cli chat --no-interactive`) refuse what was not allowed beforehand. What to allow, and
+what each way of allowing opens besides doppeldesk, is on their pages above.
+
+What was run, on 28 November 2026 on the hidden desktop: one task each, in an empty folder made for it. Start a
+session, open Character Map, list the windows, take a screenshot and say what is on it, read the controls, click a
+character and the Select button, read the field back, stop the session.
+
+| Client | Version | Model | Tool calls | Failed | Time | Run with |
+|---|---|---|---|---|---|---|
+| Codex | 0.172.0 | its default | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
+| Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`, `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, `agent -p --trust` |
+| GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --additional-mcp-config @file --allow-tool doppeldesk` |
+| Antigravity CLI | 1.5.18 | its default | 9 | 0 | 124 s | `agy -p --settings file`, the file allowing `mcp(doppeldesk/*)` |
+| Pi | 1.5.2 | claude-opus-4-8 | 11 | 1 | 65 s | `pi -p --approve` |
+| OpenCode | 2.3.0 | claude-opus-4-8 | 11 | 2 | 50 s | `opencode run --standalone -m anthropic/claude-opus-4-8` |
+| Hermes Agent | 0.23.5 | claude-opus-5-5 | 12 | 2 | 121 s | `hermes chat -Q -q` |
+| Kiro CLI | 3.7.0 | its default | 9 | 0 | 56 s | `kiro-cli chat --no-interactive --trust-tools=` the 18 tools as `@doppeldesk/<tool>` |
+
+The five failed calls were the agents' own and each was put right at the next call: four asked for the window by
+its English name, "Character Map", on a Korean Windows where it is "문자표" (the answer names the window that is
+there), and one gave `launch` a `path` where it takes `command`. The field was read back right in every run. The
+screenshot needs a model that takes pictures: OpenCode with the free model it started with ran the task by the
+controls alone and said "Cannot read image (this model does not support image input)". One short task each: it says
+the tools are reached and their pictures read, not how well each agent does longer work.
 
 Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
 
