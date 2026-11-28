@@ -142,10 +142,10 @@ doppel skill install
 For Codex:
 
 ```
-codex mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+codex mcp add doppeldesk -- "C:\path\to\doppel.exe" mcp
 ```
 
-Codex asks before each MCP tool call, and `codex exec` (nobody to ask) refuses them: "MCP tool call requires
+Codex asks before an MCP tool call that is not marked read-only, and `codex exec` (nobody to ask) refuses those: "MCP tool call requires
 approval, but approval policy is never". To let it use doppeldesk without asking, for one run add
 `-c mcp_servers.doppeldesk.default_tools_approval_mode="approve"`, or set `default_tools_approval_mode = "approve"`
 under `[mcp_servers.doppeldesk]` in `~/.codex/config.toml`. Run on 28 November 2026 with codex-cli 0.172.0 on the
