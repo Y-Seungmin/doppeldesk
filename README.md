@@ -50,11 +50,11 @@ registered (it looks for a doppeldesk entry in `~/.claude.json` and `~/.codex/co
 of them). When a session's desktop stops answering, its last picture stays, dimmed, until it answers again or
 the session is gone.
 
-The hidden desktop has no wallpaper of its own, so the window draws one behind the agent's windows: yours, unless
-you choose another. The "..." button at the right of the header opens the settings: whether the camera follows the
-agent by itself (turned off, the wheel still zooms), and the backdrop: your Windows wallpaper ("자동"), one of the
-pictures that come with Windows 11, a picture file you pick, a plain colour, or nothing (the agent desktop as it
-is). The window's own parts take a soft tint of that backdrop. It is drawn in this window only: the agent's
+The hidden desktop has no wallpaper of its own, so the window draws one behind the agent's windows: doppeldesk's
+own picture (Pel, its mascot), unless you choose another. The "..." button at the right of the header opens the
+settings: whether the camera follows the agent by itself (turned off, the wheel still zooms), and the backdrop:
+your Windows wallpaper ("자동"), Pel ("펠"), one of the pictures that come with Windows 11, a picture file you
+pick, a plain colour, or nothing (the agent desktop as it is). The window's own parts take a soft tint of that backdrop. It is drawn in this window only: the agent's
 screenshots never have it. Both choices are kept (HKCU\Software\doppeldesk, `WatchCamera` and `WatchBackdrop`).
 
 What comes and goes in the window does so over a moment: a session's picture opens from a line, its log slides

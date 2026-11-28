@@ -739,12 +739,24 @@ pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot:
     c.unclip();
 }
 
-/// Whether the picture behind the screen that waits (`w` x `h`, drawn as high as the body) has room beside
-/// what the screen says: in a body 900 wide or more, of which it takes no more than 85 in 100 (79 as the
-/// window opens), so that it is whole and its figure right of the screen's parts.
+/// Where the parts of the screen that waits stand beside a picture: their left edge and their width.
+fn waits_parts(l: &Layout) -> (i32, i32) {
+    let wide = l.body.right - l.body.left;
+    (l.body.left + ((wide as f32 * 0.07) as i32).max(px(l.k, 24.0)), px(l.k, 520.0).min((wide - 2 * px(l.k, 24.0)).max(0)))
+}
+
+/// Of the picture behind the screen that waits, the part at its left in which nothing is drawn (Pel begins
+/// at 46 in 100 of `pel-empty.png`).
+const WAITS_CLEAR: f32 = 0.46;
+
+/// Whether the picture behind the screen that waits (`w` x `h`, drawn as high as the body, at its right) has
+/// room beside what the screen says: in a body 900 wide or more, where the picture is whole and what is drawn
+/// in it begins right of the screen's parts.
 pub fn waits_art(l: &Layout, w: i32, h: i32) -> bool {
     let (wide, high) = ((l.body.right - l.body.left) as f32, (l.body.bottom - l.body.top) as f32);
-    wide >= px(l.k, 900.0) as f32 && high * w as f32 / h.max(1) as f32 <= wide * 0.85
+    let art = high * w as f32 / h.max(1) as f32;
+    let (x, parts) = waits_parts(l);
+    wide >= px(l.k, 900.0) as f32 && art <= wide && l.body.right as f32 - art * (1.0 - WAITS_CLEAR) >= (x + parts) as f32
 }
 
 /// An agent that may open a session, for the screen that shows while there is none: its name, its colour, and
@@ -766,12 +778,11 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
         let there = age.map_or(1.0, |age| came(age, 0.05 * n as f32, 0.34));
         faded(c, l.body, there, (0.0, 8.0 * k * (1.0 - there)), what);
     };
-    let w = px(k, 520.0).min((l.body.right - l.body.left - 2 * px(k, 24.0)).max(0));
+    let (beside, w) = waits_parts(l);
     let rows = agents.len() as f32;
     let card_h = rows * 37.5 + (rows - 1.0).max(0.0) + 2.0;
     let all = 52.0 + 52.0 + 39.0 + 24.0 + card_h + 40.0 + 41.0 + if last.is_empty() { 0.0 } else { 30.0 };
-    let wide = l.body.right - l.body.left;
-    let x = if art { l.body.left + ((wide as f32 * 0.07) as i32).max(px(k, 24.0)) } else { (l.body.left + l.body.right - w) / 2 };
+    let x = if art { beside } else { (l.body.left + l.body.right - w) / 2 };
     let top = (l.body.top + l.body.bottom - px(k, all)) / 2;
     let at = |y: f32, h: f32| RECT { left: x, top: top + px(k, y), right: x + w, bottom: top + px(k, y + h) };
     c.clip(l.body);
@@ -833,7 +844,8 @@ mod tests {
         assert!(of(1160, 688)); // as the window opens
         assert!(!of(899, 500)); // too narrow for both
         assert!(!of(900, 1578)); // higher than wide: the picture would be cut and under the parts
-        assert!(!of(1160, 780)); // 736 high: 1104 of 1160
+        assert!(!of(1160, 780)); // Pel would begin at 592, the parts end at 601
+        assert!(!of(900, 586)); // and here at 489, under the card that ends at 583
         assert!(of(1920, 1080));
     }
 
