@@ -786,6 +786,14 @@ enum Pressed {
     Nothing,
 }
 
+/// Whether a press on a button that was drawn to take control (`take`) or to hand it back turns the control
+/// now (`on`: this window has it or asks for it; `acked`: it is confirmed): "take" only while this window only
+/// watches, "hand back" only while its control is confirmed. So a button drawn before Ctrl+] came (once or
+/// twice) never does the opposite of what it said, and never gives up a control that is only asked for.
+fn control_pressed(take: bool, on: bool, acked: bool) -> bool {
+    if take { !on } else { on && acked }
+}
+
 /// What a press at (x, y) is to the buttons drawn; None: on none of them (it may be on the picture).
 fn button_pressed(drawn: &Buttons, session: u64, x: i32, y: i32) -> Option<Pressed> {
     let on = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -1478,7 +1486,6 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
             continue; // read before and refused (too big, not a JPEG): not read again
         }
-        s.sources[i].seen = Some(now);
         // Another session than the one on screen (or the same folder started again): its pointer, rings and last
         // action belong to the old one.
         let old = old.filter(|o| o.session == l.session);
@@ -1503,6 +1510,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             }
             s.sources[i].frame = l.key();
         }
+        // News of it only now, with its picture read: a frame that is announced and cannot be read does not
+        // keep the session on screen "alive" while another one shows what it does.
+        s.sources[i].seen = Some(now);
         // The log is of the session on screen: it begins anew with another one (only now, when that one's
         // picture is taken: one that is refused leaves the screen and the log as they were).
         let mut late = false;
@@ -1558,7 +1568,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         // done before this window showed its session: that was some time ago.
         s.cam.set_desk(l.screen_width, l.screen_height, now);
         let unit = s.frame.as_ref().map_or(0.0, |f| unit(hwnd, desk_size(&l, f)));
-        if let Some((a, _)) = s.action.as_ref().filter(|(_, t)| *t == Some(now) && old.is_some()) {
+        if let Some((a, _)) = s.action.as_ref().filter(|(_, t)| *t == Some(now)) {
             let point = a.x.zip(a.y).map(|(x, y)| (x as f64, y as f64));
             let act = match a.kind.as_str() {
                 // Typed: where the pointer went last is where it is written, in the control it went to.
@@ -1806,7 +1816,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         // double click does not: one double click is one turn, not there and back); whichever button was
         // pressed on it, that is not a press on the picture under it.
         match pressed {
-            Some(Pressed::Control(take)) if msg == WM_LBUTTONDOWN && take != s.ctl.on => toggle_control(s),
+            Some(Pressed::Control(take)) if msg == WM_LBUTTONDOWN && control_pressed(take, s.ctl.on, s.ctl.say.acked) => toggle_control(s),
             Some(Pressed::Follow(on)) if msg == WM_LBUTTONDOWN => s.cam.set_follow(on, Instant::now()),
             Some(Pressed::More) if msg == WM_LBUTTONDOWN => {
                 if s.sheet.is_some() {
@@ -1894,6 +1904,11 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Button::Middle,
                 _ => Button::Left,
             };
+            // Another button during a drag that is being passed on is not a new press, wherever it is: the
+            // drag goes on, and ends with its own button.
+            if matches!(s.ctl.press, Some((.., Some(_)))) {
+                return true;
+            }
             // A minimized window's button: bring it back (there is no taskbar on the agent desktop). The button
             // as it was drawn, while the guest has confirmed this window's control (the same as its input).
             let session = shown_id(&s.shown);
@@ -1906,10 +1921,6 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 }
                 let_go(&mut s.ctl);
                 s.ctl.clicked = None;
-                return true;
-            }
-            // Another button during a drag that is being passed on is not a new press: the drag goes on.
-            if matches!(s.ctl.press, Some((.., Some(_)))) {
                 return true;
             }
             let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
@@ -3128,6 +3139,16 @@ mod tests {
         assert_eq!(button_pressed(&drawn, shown_id(&b), 5, 5), Some(Pressed::Nothing));
         let pictured = Some((RECT { left: 0, top: 0, right: 10, bottom: 10 }, [0, 0, 10, 10], shown_id(&a)));
         assert!(seen(pictured, Some(shown_id(&a))).is_some() && seen(pictured, Some(shown_id(&b))).is_none());
+    }
+
+    #[test]
+    fn a_button_turns_the_control_only_as_it_said() {
+        // "Take": only while this window only watches.
+        assert!(control_pressed(true, false, false));
+        assert!(!control_pressed(true, true, false) && !control_pressed(true, true, true));
+        // "Hand back": only while its control is confirmed, not one that is only asked for (again).
+        assert!(control_pressed(false, true, true));
+        assert!(!control_pressed(false, true, false) && !control_pressed(false, false, false));
     }
 
     #[test]
