@@ -1523,7 +1523,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
             (s.lost, s.back) = (None, None);
             close_sheet(s, false);
             s.cam.clear(now);
-            s.front = 0;
+            // The window in front when its picture first comes was there already: it did not come to the
+            // front now, and is not gone in on in place of what the agent just did.
+            s.front = cam::front(&l.windows).map_or(0, |w| w.id);
             s.log.clear();
             let age = std::fs::metadata(dir.join(AGENT_NAME)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             let (started, at) = began_at(age, now);
@@ -2638,7 +2640,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // then a press on it is on the sheet, and does nothing.
         // (And a little higher than where it will be: that strip is the sheet's too, so that a press on
         // what shows of it does not close it.)
-        let parts = if sheet >= 1.0 { at } else { look::SheetAt { at: look::grown(at.at, px(k, 4.0)), camera: RECT::default(), tiles: [RECT::default(); 8] } };
+        let parts = if sheet >= 1.0 { at } else { look::SheetAt { at: RECT { top: at.at.top - px(k, 4.0), ..at.at }, camera: RECT::default(), tiles: [RECT::default(); 8] } };
         buttons.sheet = s.sheet.is_some().then_some(parts);
     }
     // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the

@@ -147,10 +147,12 @@ impl Camera {
         }
     }
 
-    /// Back to all of the desktop at once, with nothing planned: for another session.
+    /// Back to all of the desktop at once, with nothing planned: for another session. What held it (the
+    /// session before was not heard from) was of that session.
     pub fn clear(&mut self, now: Instant) {
         (self.from, self.to, self.began, self.takes) = (self.whole(), self.whole(), now, Duration::ZERO);
         (self.next, self.idle, self.acted, self.window) = (None, None, None, 0);
+        self.frozen = false;
     }
 
     fn on(&self) -> bool {
@@ -419,6 +421,16 @@ mod tests {
         c.tick(now + ms(1000) + OUT + BETWEEN);
         let v = c.view(now + ms(3000));
         assert!(v[2] < 1920.0 && v[0] <= 1750.0 && v[0] + v[2] > 1750.0, "{v:?}");
+    }
+
+    #[test]
+    fn what_held_it_for_one_session_does_not_hold_it_for_the_next() {
+        let (mut c, now) = camera();
+        let a = [100.0, 100.0, 600.0, 500.0];
+        c.freeze(true, now);
+        c.clear(now + ms(100));
+        c.acted(click(300.0, 300.0, Some((1, a))), UNIT, now + ms(100));
+        assert_eq!(c.view(now + ms(100) + FOCUS), c.fit(a, PAD * UNIT));
     }
 
     #[test]
