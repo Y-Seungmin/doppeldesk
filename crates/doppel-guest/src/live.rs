@@ -153,10 +153,11 @@ fn told_alone(moved: bool, differs: bool, frame: u64) -> bool {
 /// watches alone. Several get the whole screen: they share one stream of pictures, and each scales its own.
 /// `unread`: the viewers whose file could not be read this time though they were heard from within
 /// VIEWER_TIMEOUT (a file held by someone, or caught half written). They are still watching: one of them that
-/// is not the one viewer read means the whole screen.
+/// is not the one viewer read means the whole screen. A viewer that names itself with no id (0) is not known
+/// to be the same as any other.
 fn part_asked(active: &[View], unread: &[u64], jpeg: bool) -> Option<[i32; 4]> {
     match active {
-        [only] if jpeg && unread.iter().all(|id| *id == only.viewer) => only.crop,
+        [only] if jpeg && unread.iter().all(|id| *id != 0 && *id == only.viewer) => only.crop,
         _ => None,
     }
 }
@@ -357,6 +358,9 @@ mod told_tests {
         assert_eq!(part_asked(&[v(1, part)], &[2], true), None);
         // The viewer's own older file (it moved to a slot) is not another viewer.
         assert_eq!(part_asked(&[v(1, part)], &[1], true), part);
+        // Two viewers that name no id are not one viewer.
+        assert_eq!(part_asked(&[v(0, part)], &[0], true), None);
+        assert_eq!(part_asked(&[v(0, part)], &[], true), part);
         // The terminal viewer has no parts.
         assert_eq!(part_asked(&[v(1, part)], &[], false), None);
         assert_eq!(part_asked(&[], &[], true), None);

@@ -187,9 +187,11 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
             }
             behind.fill(false);
         }
-        // In the picture: on the canvas, and not wholly under solid windows that are on it too (when the canvas
-        // was composed a second time every window was drawn, also those nothing can be seen of).
-        let under = hidden_behind(&plan.iter().zip(&frames).zip(&drawn).map(|(((_, _, _, solid), frame), drawn)| (*frame, *solid && *drawn)).collect::<Vec<_>>());
+        // In the picture: on the canvas, and not wholly under windows in front that are on it too (when the
+        // canvas was composed a second time every window was drawn, also those nothing can be seen of). Every
+        // window on the canvas covers its frame there, layered or not: its picture, or the grey box, is copied
+        // over what was drawn before.
+        let under = hidden_behind(&frames.iter().zip(&drawn).map(|(frame, drawn)| (*frame, *drawn)).collect::<Vec<_>>());
         let shows = plan.iter().zip(&kinds).zip(drawn.iter().zip(&under)).filter(|(_, (drawn, under))| **drawn && !**under);
         let told = shows.filter_map(|(((hwnd, _, f, _), kind), _)| told(*hwnd, f, *kind, (w, h)));
         Ok((w as u32, h as u32, canvas.pixels().to_vec(), told.take(WINDOWS_MAX).collect()))

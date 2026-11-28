@@ -120,6 +120,8 @@ struct State {
     ctl: Ctl,
     /// The minimized windows' buttons as the last paint drew them.
     chips: std::cell::RefCell<Chips>,
+    /// The picture as the last paint drew it (`seen`): a press is placed by it.
+    pictured: std::cell::Cell<Option<Pictured>>,
     wic: IWICImagingFactory,
 }
 
@@ -386,6 +388,7 @@ pub fn run() -> Result<(), String> {
                 agent_dir: None,
                 ctl: Ctl { seq: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), say: Say::of(viewer), ..Default::default() },
                 chips: Default::default(),
+                pictured: Default::default(),
                 wic,
             })
         });
@@ -761,16 +764,27 @@ fn on_picture(pr: RECT, part: [i32; 4], x: i32, y: i32, near: bool) -> Option<(i
     Some((part[0].saturating_add(ax as i32), part[1].saturating_add(ay as i32)))
 }
 
+/// The picture as the last paint drew it: where in the window, which part of the agent desktop (x, y, w, h),
+/// and of which session.
+type Pictured = (RECT, [i32; 4], u64);
+
+/// Where the picture on screen is and what it shows, for a point the person presses: what the last paint drew
+/// (`drawn`), when that was of the session that is shown now (`session`). Never the frame that came since and
+/// is not painted yet: it may show another part of the desktop, and the person pressed what they saw.
+fn seen(drawn: Option<Pictured>, session: Option<u64>) -> Option<(RECT, [i32; 4])> {
+    drawn.filter(|d| Some(d.2) == session).map(|(pr, part, _)| (pr, part))
+}
+
 /// Window pixels -> agent desktop pixels, on the picture only.
-fn to_agent(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
-    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
-    on_picture(picture_rect(client(hwnd), f), part_shown(live), x, y, false)
+fn to_agent(s: &State, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (pr, part) = seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))?;
+    on_picture(pr, part, x, y, false)
 }
 
 /// The same for a drag that goes on off the picture: it stays at the picture's edge.
-fn to_agent_near(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
-    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
-    on_picture(picture_rect(client(hwnd), f), part_shown(live), x, y, true)
+fn to_agent_near(s: &State, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (pr, part) = seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))?;
+    on_picture(pr, part, x, y, true)
 }
 
 fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
@@ -860,7 +874,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
             let second = again && second_press(s.ctl.clicked.take(), button);
             s.ctl.clicked = None;
-            if let Some(at) = to_agent(s, hwnd, x, y) {
+            if let Some(at) = to_agent(s, x, y) {
                 s.ctl.press = Some((button, at, (x, y), second, None));
                 unsafe { SetCapture(hwnd) };
             }
@@ -879,10 +893,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let _ = unsafe { ReleaseCapture() };
             let (x, y) = point();
             if let Some((button, at, (x0, y0), double, passed)) = s.ctl.press.take() {
-                let action = match (passed, to_agent(s, hwnd, x, y)) {
+                let action = match (passed, to_agent(s, x, y)) {
                     // A drag that was passed on while it was made ends where the pointer is.
                     (Some(last), _) => {
-                        let to = to_agent_near(s, hwnd, x, y).unwrap_or(last);
+                        let to = to_agent_near(s, x, y).unwrap_or(last);
                         s.ctl.left = outline(s.ctl.say.held, at, to).map(|r| (r, Instant::now()));
                         Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part: DragPart::End }
                     }
@@ -906,7 +920,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // or border follows the pointer. Only a move with that button down is of the press.
             let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else { return false };
             let (x, y) = point();
-            let Some(to) = to_agent_near(s, hwnd, x, y).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
+            let Some(to) = to_agent_near(s, x, y).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
             let Some(part) = drag_part(passed, (x - x0).abs() + (y - y0).abs() > 4, to) else { return false };
             if let Some(press) = s.ctl.press.as_mut() {
                 press.4 = Some(to);
@@ -923,7 +937,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let _ = unsafe { ScreenToClient(hwnd, &mut p) };
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             // Only what is turned over the picture, while this window has control, counts.
-            if let Some((x, y)) = to_agent(s, hwnd, p.x, p.y).filter(|_| s.ctl.say.acked) {
+            if let Some((x, y)) = to_agent(s, p.x, p.y).filter(|_| s.ctl.say.acked) {
                 let notches = wheel_notches(&mut s.ctl.wheel, delta);
                 if notches != 0 {
                     ctl(s, Action::Scroll { x, y, dy: -notches });
@@ -1081,6 +1095,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
             // Agent desktop pixels -> window pixels.
             let part = part_shown(live);
+            s.pictured.set(Some((pr, part, live.session)));
             let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
             // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
@@ -1169,6 +1184,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             }
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, on_picture);
         } else {
+            s.pictured.set(None);
             let mut r = area;
             r.bottom -= BAR;
             text(dc, &mut r, "에이전트 화면을 기다리는 중 (에이전트가 세션을 시작하면 여기에 나타남)", COLORREF(0x00b0_b0b0), true);
@@ -1577,6 +1593,20 @@ mod tests {
         assert_eq!(on_picture(thin, [0, 50, 1280, 1], 400, thin.top, false), Some((640, 50)));
         // No room for the picture: nowhere.
         assert_eq!(on_picture(RECT { left: 10, top: 20, right: 10, bottom: 20 }, screen, 10, 20, true), None);
+    }
+
+    #[test]
+    fn a_press_is_placed_by_the_picture_that_was_painted() {
+        let pr = RECT { left: 0, top: 0, right: 800, bottom: 500 };
+        let drawn = Some((pr, [100, 100, 400, 250], 7));
+        // The session on screen is the one painted: by that picture, whatever frame came since.
+        assert_eq!(seen(drawn, Some(7)), Some((pr, [100, 100, 400, 250])));
+        let (at, part) = seen(drawn, Some(7)).unwrap();
+        assert_eq!(on_picture(at, part, 400, 250, false), Some((300, 225)), "the middle of the part that is seen");
+        // Another session's picture, or none painted yet: nowhere.
+        assert_eq!(seen(drawn, Some(8)), None);
+        assert_eq!(seen(drawn, None), None);
+        assert_eq!(seen(None, Some(7)), None);
     }
 
     #[test]
