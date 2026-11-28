@@ -1645,9 +1645,9 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     let changed = changed || outlined || bar_changed || toast_changed;
     settle(s, now);
     // What goes on and on, drawn with this timer: the ring that turns and the light that comes and goes
-    // while the session is not heard from, the rings of the screen that waits for a session, the ring from
-    // the dot of an agent at work.
-    let turning = s.lost.is_some() || (!mv::still() && (s.shown.is_none() || s.mv.status.get().word == WORKING));
+    // while the session is not heard from, the ring from the dot of an agent at work. (The screen that waits
+    // for a session is still once its parts have come.)
+    let turning = s.lost.is_some() || (!mv::still() && s.shown.is_some() && s.mv.status.get().word == WORKING);
     // Once a second, what says how long ago something was: the last action, the session that is heard from
     // again, the one that ended.
     let second = |t: Option<Instant>| t.is_some_and(|t| t.elapsed().as_millis() % 1000 < 40);
@@ -2525,16 +2525,6 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         }
         if opened < 1.0 {
             canvas.unround();
-        }
-        // With the opening picture a line of light across the picture's part: it grows from the middle, then fades.
-        if let Some(t) = s.mv.opened.map(|t| mv::share(t, now, OPENS)).filter(|t| *t < 1.0) {
-            let (wide, there) = if t < 0.4 { (0.2 + 0.8 * mv::IN_OUT.at(t / 0.4), 1.0) } else { (1.0, 1.0 - mv::IN_OUT.at((t - 0.4) / 0.6)) };
-            let (middle, half, y) = ((l.scr.left + l.scr.right) as f32 / 2.0, (l.scr.right - l.scr.left) as f32 / 2.0 * wide, (l.scr.top + l.scr.bottom) / 2);
-            let line = RECT { left: (middle - half) as i32, top: y, right: (middle + half) as i32, bottom: y + px(k, 2.0) };
-            canvas.clip(l.scr);
-            canvas.glow(look::grown(line, px(k, 4.0)), 3.0 * k, 16.0 * k, s.agent.1, 0.5 * there);
-            canvas.fill(line, s.agent.1, there);
-            canvas.unclip();
         }
 
         // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's

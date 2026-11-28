@@ -749,7 +749,7 @@ pub struct Known {
 
 /// The screen while no session shows: what will appear here, which agents are set up to open one, what to say
 /// to them, and `last` (the session that was here before, if any). `age`: for how many seconds it shows (its
-/// parts come up one after the other, and rings go out from its badge while it waits); none: nothing moves.
+/// parts come up one after the other; then it is still); none: nothing moves.
 pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f32>) {
     let k = l.k;
     // The parts, from the top: each a twentieth of a second after the one before, from a little lower.
@@ -771,14 +771,6 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
     part(0, &|| {
         c.fill_round(badge, 13.0 * k, WIN3, 1.0);
         c.text(badge, "\u{E7F4}", Font::icon(22.0), FG, true);
-        // Two rings go out from it, one half a turn after the other (the second not before that).
-        for (after, age) in [0.0, 1.2].into_iter().filter_map(|after| age.filter(|age| *age >= after).map(|age| (after, age))) {
-            let gone = OUT.at(((age - after) % 2.4) / 2.4);
-            let (size, middle) = (1.0 + 0.9 * gone, ((badge.left + badge.right) as f32 / 2.0, (badge.top + badge.bottom) as f32 / 2.0));
-            c.group(grown(badge, px(k, 30.0)), 0.55 * (1.0 - gone), size, middle, (0.0, 0.0));
-            c.frame_round(badge, 13.0 * k, 1.5 * k, (0x8a, 0x8a, 0x90), 1.0);
-            c.ungroup();
-        }
     });
     part(1, &|| c.text(at(68.0, 32.0), "에이전트 화면이 여기에 뜸", Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false));
     part(2, &|| c.text(at(104.0, 21.0), "아래 에이전트가 doppeldesk 세션을 열면 바로 보이고, 동작마다 포인터가 따라 움직임.", Font::text(14.0, 400), MUT, false));
