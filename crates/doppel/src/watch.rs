@@ -13,20 +13,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use doppel_proto::{AGENT_NAME, LastAction, Live, View, encode_view, live_file};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, DT_CALCRECT, FW_SEMIBOLD, NULL_PEN, Polyline, RoundRect, SetViewportOrgEx,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
-    FW_NORMAL, FillRect, GetStockObject, HALFTONE, HDC, HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, Polygon, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_VendorMicrosoftBuiltIn, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -39,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
+use crate::watch_draw::{Canvas, Font, Rgb};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -50,8 +45,8 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 const BAR: i32 = 34; // status line height, in window pixels
 const GLIDE: Duration = Duration::from_millis(280);
 const RING: Duration = Duration::from_millis(500);
-const BACKGROUND: COLORREF = COLORREF(0x0020_1a16); // BGR
-const BAR_BG: COLORREF = COLORREF(0x0030_2a24);
+const BACKGROUND: Rgb = (0x16, 0x1a, 0x20);
+const BAR_BG: Rgb = (0x24, 0x2a, 0x30);
 /// How far behind the pointer its two afterimages are.
 const GHOSTS: [(u64, f64); 2] = [(110, 0.22), (55, 0.42)];
 /// Corner brackets: they close in from LOCK_EARLY before the pointer arrives, stay for LOCK_HOLD, then fade.
@@ -80,10 +75,6 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
     }
 }
 
-fn rgb((r, g, b): (u8, u8, u8)) -> COLORREF {
-    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
-}
-
 fn darker((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     ((r as f64 * 0.45) as u8, (g as f64 * 0.45) as u8, (b as f64 * 0.45) as u8)
 }
@@ -92,7 +83,12 @@ struct Frame {
     w: i32,
     h: i32,
     bgra: Vec<u8>,
+    /// Which picture this is, counted from 1 as they are decoded: the canvas keeps the bitmap it made of it.
+    n: u64,
 }
+
+/// The pictures decoded so far (`Frame::n`).
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A control's rectangle or none, the point, and when the pointer gets there.
 type Lock = (Option<[i32; 4]>, (f64, f64), Instant);
@@ -123,6 +119,8 @@ struct State {
     /// The picture as the last paint drew it (`seen`): a press is placed by it.
     pictured: std::cell::Cell<Option<Pictured>>,
     wic: IWICImagingFactory,
+    /// What the window is drawn with (it keeps the drawing surface and the picture's bitmap between paints).
+    canvas: std::cell::RefCell<Canvas>,
 }
 
 /// The person's control of the agent desktop from this window (Ctrl+]).
@@ -375,6 +373,7 @@ pub fn run() -> Result<(), String> {
         refresh(&mut sources, &local, true);
         let now = Instant::now();
         let viewer = doppel_proto::fresh_id();
+        let canvas = Canvas::new().map_err(|e| e.to_string())?;
         STATE.with_borrow_mut(|s| {
             *s = Some(State {
                 local,
@@ -396,6 +395,7 @@ pub fn run() -> Result<(), String> {
                 chips: Default::default(),
                 pictured: Default::default(),
                 wic,
+                canvas: canvas.into(),
             })
         });
 
@@ -425,6 +425,10 @@ pub fn run() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
+        // A dark title bar, whatever the system's app mode: the window is dark. (An older Windows that does not
+        // know the attribute keeps its light one.)
+        let dark = windows::core::BOOL::from(true);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of_val(&dark) as u32);
         let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(Some(hwnd), 1, 33, None);
         let raw = hwnd.0 as isize;
@@ -561,13 +565,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                STATE.with_borrow(|s| {
-                    if let Some(s) = s.as_ref() {
-                        paint(s, hwnd, hdc);
-                    }
-                });
+                let _ = BeginPaint(hwnd, &mut ps);
+                let again = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| paint(s, hwnd)));
                 let _ = EndPaint(hwnd, &ps);
+                if again {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1067,7 +1070,7 @@ fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut bgra = vec![0u8; len];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
-        Some(Frame { w: w as i32, h: h as i32, bgra })
+        Some(Frame { w: w as i32, h: h as i32, bgra, n: FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 })
     }
 }
 
@@ -1084,243 +1087,162 @@ fn picture_rect(area: RECT, f: &Frame) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
-unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
-    unsafe {
-        let area = client(hwnd);
-        let (cw, ch) = (area.right - area.left, area.bottom - area.top);
-        if cw <= 0 || ch <= 0 {
-            return; // minimized: nothing to draw on
-        }
-        let dc = CreateCompatibleDC(Some(target));
-        let bmp = CreateCompatibleBitmap(target, cw, ch);
-        let old = SelectObject(dc, bmp.into());
-        let bg = CreateSolidBrush(BACKGROUND);
-        FillRect(dc, &area, bg);
-        let _ = DeleteObject(bg.into());
+/// The status line's text, and the name beside the pointer.
+const TEXT: Font = Font { size: 13.85, weight: 400 };
+const TAG: Font = Font { size: 11.3, weight: 700 };
+const WHITE: Rgb = (0xff, 0xff, 0xff);
 
-        let now = Instant::now();
-        // The picture this paint draws, kept for the person's presses once it is on screen (below).
-        let mut pictured = None;
-        if let (Some(f), Some((_, _, live))) = (&s.frame, &s.shown) {
-            let pr = picture_rect(area, f);
-            SetStretchBltMode(dc, HALFTONE);
-            let _ = SetBrushOrgEx(dc, 0, 0, None); // asked for after HALFTONE (SetStretchBltMode's documentation)
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: f.w,
-                    biHeight: -f.h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
+/// Draw the window. True when it has to be drawn once more: its drawing surface was lost and is made anew.
+fn paint(s: &State, hwnd: HWND) -> bool {
+    let area = client(hwnd);
+    let mut canvas = s.canvas.borrow_mut();
+    if !canvas.begin(hwnd, area.right - area.left, area.bottom - area.top) {
+        return false; // minimized: nothing to draw on
+    }
+    canvas.clear(BACKGROUND);
+
+    let now = Instant::now();
+    // The picture this paint draws, kept for the person's presses once it is on screen (below).
+    let mut pictured = None;
+    if let (Some(f), Some((_, _, live))) = (&s.frame, &s.shown) {
+        let pr = picture_rect(area, f);
+        let copied = canvas.picture(f.n, f.w, f.h, &f.bgra, pr);
+        // Agent desktop pixels -> window pixels.
+        let part = part_shown(live);
+        // A picture that could not be drawn is not there: no point of the window is a point of it.
+        pictured = copied.then_some((pr, part, live.session));
+        let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
+        // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
+        let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
+        let map = |p: (f64, f64)| (near(pr.left as f64 + (p.0 - part[0] as f64) * sx), near(pr.top as f64 + (p.1 - part[1] as f64) * sy));
+        let colour = s.agent.1;
+        if s.ctl.on && s.ctl.say.acked {
+            // A frame round the picture: what you click and type now goes to the agent desktop.
+            canvas.frame(RECT { left: pr.left - 5, top: pr.top - 5, right: pr.right + 5, bottom: pr.bottom + 5 }, 4.0, colour, 1.0);
+        }
+        // The window a drag holds, where it is going: the picture follows a moment later.
+        let going = match s.ctl.press {
+            Some((_, at, _, _, Some(to))) => outline(s.ctl.say.held, at, to),
+            _ => s.ctl.left.map(|(r, _)| r),
+        };
+        if let Some([l, tp, r, b]) = going {
+            let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
+            canvas.clip(pr);
+            canvas.frame(RECT { left: a.0 - 1, top: a.1 - 1, right: z.0, bottom: z.1 }, 2.0, colour, 1.0);
+            canvas.unclip();
+        }
+        // What marks the agent's action is drawn on the picture only: a point outside the part that shows is
+        // not marked in the margin beside it.
+        canvas.clip(pr);
+        if let Some((rect, at, t)) = s.lock {
+            let target = match rect {
+                Some([l, tp, r, b]) => {
+                    let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
+                    RECT { left: a.0, top: a.1, right: z.0, bottom: z.1 }
+                }
+                None => {
+                    let (cx, cy) = map(at);
+                    RECT { left: cx - 18, top: cy - 18, right: cx + 18, bottom: cy + 18 }
+                }
             };
-            let copied = StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY) != 0;
-            // Agent desktop pixels -> window pixels.
-            let part = part_shown(live);
-            // A picture that could not be copied in is not there: no point of the window is a point of it.
-            pictured = copied.then_some((pr, part, live.session));
-            let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
-            // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
-            let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
-            let map = |p: (f64, f64)| (near(pr.left as f64 + (p.0 - part[0] as f64) * sx), near(pr.top as f64 + (p.1 - part[1] as f64) * sy));
-            let colour = s.agent.1;
-            if s.ctl.on && s.ctl.say.acked {
-                // A frame round the picture: what you click and type now goes to the agent desktop.
-                let pen = CreatePen(PS_SOLID, 4, rgb(colour));
-                let op = SelectObject(dc, pen.into());
-                let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                let _ = windows::Win32::Graphics::Gdi::Rectangle(dc, pr.left - 3, pr.top - 3, pr.right + 3, pr.bottom + 3);
-                SelectObject(dc, ob);
-                SelectObject(dc, op);
-                let _ = DeleteObject(pen.into());
-            }
-            // The window a drag holds, where it is going: the picture follows a moment later.
-            let going = match s.ctl.press {
-                Some((_, at, _, _, Some(to))) => outline(s.ctl.say.held, at, to),
-                _ => s.ctl.left.map(|(r, _)| r),
+            // A control can be far larger than the picture (or off it): only the part near the picture counts.
+            let target = RECT {
+                left: target.left.max(pr.left - 24),
+                top: target.top.max(pr.top - 24),
+                right: target.right.min(pr.right + 24),
+                bottom: target.bottom.min(pr.bottom + 24),
             };
-            if let Some([l, tp, r, b]) = going {
-                let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
-                let pen = CreatePen(PS_SOLID, 2, rgb(colour));
-                let op = SelectObject(dc, pen.into());
-                let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                let clip = windows::Win32::Graphics::Gdi::SaveDC(dc);
-                windows::Win32::Graphics::Gdi::IntersectClipRect(dc, pr.left, pr.top, pr.right, pr.bottom);
-                let _ = windows::Win32::Graphics::Gdi::Rectangle(dc, a.0, a.1, z.0, z.1);
-                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, clip);
-                SelectObject(dc, ob);
-                SelectObject(dc, op);
-                let _ = DeleteObject(pen.into());
+            if target.right > target.left && target.bottom > target.top {
+                draw_lock(&canvas, target, colour, t, s.ring.is_some_and(|(_, rt)| rt == t), now);
             }
-            // What marks the agent's action is drawn on the picture only: a point outside the part that shows
-            // is not marked in the margin beside it.
-            let on_picture = windows::Win32::Graphics::Gdi::SaveDC(dc);
-            windows::Win32::Graphics::Gdi::IntersectClipRect(dc, pr.left, pr.top, pr.right, pr.bottom);
-            if let Some((rect, at, t)) = s.lock {
-                let target = match rect {
-                    Some([l, tp, r, b]) => {
-                        let (a, z) = (map((l as f64, tp as f64)), map((r as f64, b as f64)));
-                        RECT { left: a.0, top: a.1, right: z.0, bottom: z.1 }
-                    }
-                    None => {
-                        let (cx, cy) = map(at);
-                        RECT { left: cx - 18, top: cy - 18, right: cx + 18, bottom: cy + 18 }
-                    }
-                };
-                // A control can be far larger than the picture (or off it): only the part near the picture counts.
-                let target = RECT {
-                    left: target.left.max(pr.left - 24),
-                    top: target.top.max(pr.top - 24),
-                    right: target.right.min(pr.right + 24),
-                    bottom: target.bottom.min(pr.bottom + 24),
-                };
-                if target.right > target.left && target.bottom > target.top {
-                    draw_lock(dc, target, colour, t, s.ring.is_some_and(|(_, rt)| rt == t), now);
+        }
+        if let Some(((rx, ry), t)) = s.ring
+            && now >= t
+            && now < t + RING
+        {
+            let k = (now - t).as_secs_f64() / RING.as_secs_f64();
+            canvas.ring(map((rx, ry)), (8.0 + 30.0 * k) as f32, ((1.0 - k) * 5.0).max(1.0) as f32, colour, 1.0);
+        }
+        if s.to.is_some() {
+            let (px, py) = map(pointer_now(s, now));
+            for (back, alpha) in GHOSTS {
+                let (gx, gy) = map(pointer_now(s, now.checked_sub(Duration::from_millis(back)).unwrap_or(now)));
+                if (gx - px).abs() + (gy - py).abs() > 4 {
+                    draw_pointer(&canvas, gx, gy, colour, colour, alpha as f32);
                 }
             }
-            if let Some(((rx, ry), t)) = s.ring
-                && now >= t
-                && now < t + RING
-            {
-                let k = (now - t).as_secs_f64() / RING.as_secs_f64();
-                let (cx, cy) = map((rx, ry));
-                let r = (8.0 + 30.0 * k) as i32;
-                let pen = CreatePen(PS_SOLID, ((1.0 - k) * 5.0).max(1.0) as i32, rgb(colour));
-                let op = SelectObject(dc, pen.into());
-                let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
-                SelectObject(dc, ob);
-                SelectObject(dc, op);
-                let _ = DeleteObject(pen.into());
-            }
-            if s.to.is_some() {
-                let (px, py) = map(pointer_now(s, now));
-                for (back, alpha) in GHOSTS {
-                    let (gx, gy) = map(pointer_now(s, now.checked_sub(Duration::from_millis(back)).unwrap_or(now)));
-                    if (gx - px).abs() + (gy - py).abs() > 4 {
-                        let around = RECT { left: gx - 4, top: gy - 4, right: gx + 26, bottom: gy + 34 };
-                        blended(dc, around, alpha, |d| draw_pointer(d, gx, gy, colour, colour));
-                    }
-                }
-                draw_pointer(dc, px, py, colour, darker(colour));
-                draw_tag(dc, px, py, &s.agent.0, colour, pr);
-            }
-            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, on_picture);
-        } else {
-            let mut r = area;
-            r.bottom -= BAR;
-            text(dc, &mut r, "에이전트 화면을 기다리는 중 (에이전트가 세션을 시작하면 여기에 나타남)", COLORREF(0x00b0_b0b0), true);
+            draw_pointer(&canvas, px, py, colour, darker(colour), 1.0);
+            draw_tag(&canvas, px, py, &s.agent.0, colour, pr);
         }
+        canvas.unclip();
+    } else {
+        let r = RECT { bottom: area.bottom - BAR, ..area };
+        canvas.text(r, "에이전트 화면을 기다리는 중 (에이전트가 세션을 시작하면 여기에 나타남)", TEXT, (0xb0, 0xb0, 0xb0), true);
+    }
 
-        let mut bar = RECT { left: area.left, top: area.bottom - BAR, right: area.right, bottom: area.bottom };
-        // The agent asks for the person: the whole line takes its colour (darkened, so the text stays readable),
-        // with the reason and a "done" button at the right end.
-        let asking = asked(s).filter(|_| s.shown.is_some());
-        let bb = CreateSolidBrush(if asking.is_some() { rgb(darker(s.agent.1)) } else { BAR_BG });
-        FillRect(dc, &bar, bb);
-        let _ = DeleteObject(bb.into());
-        // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
-        // control (a click brings one back), dim otherwise, also while control is only asked for. What is drawn
-        // is kept: a press is judged by it (`chip_pressed`).
-        let drawn = Chips {
-            session: s.shown.as_ref().map_or(0, |(_, _, l)| l.session),
-            live: s.ctl.on && s.ctl.say.acked,
-            list: s.shown.as_ref().map(|(_, _, l)| chips(area, &l.minimized)).unwrap_or_default(),
-        };
-        for Chip { at: r, title, .. } in &drawn.list {
-            let brush = CreateSolidBrush(COLORREF(if drawn.live { 0x0050_4640 } else { 0x0038_322e }));
-            let ob = SelectObject(dc, HGDIOBJ(brush.0));
-            let op = SelectObject(dc, GetStockObject(NULL_PEN));
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
-            SelectObject(dc, op);
-            SelectObject(dc, ob);
-            let _ = DeleteObject(brush.into());
-            let mut label = RECT { left: r.left + 10, right: r.right - 8, ..*r };
-            text(dc, &mut label, &format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE)), COLORREF(if drawn.live { 0x00ff_ffff } else { 0x00a0_a0a0 }), false);
-        }
-        bar.left += 14;
-        bar.right -= 14;
-        if s.shown.is_some() {
-            let tag = format!("● {}", s.agent.0);
-            let mut m = bar;
-            text(dc, &mut m, &tag, if asking.is_some() { COLORREF(0x00ff_ffff) } else { rgb(s.agent.1) }, false);
-            bar.left += bar_width(dc, &tag) + 10;
-        }
-        if asking.is_some() {
-            let b = done_rect(area);
-            let brush = CreateSolidBrush(rgb(s.agent.1));
-            let ob = SelectObject(dc, HGDIOBJ(brush.0));
-            let op = SelectObject(dc, GetStockObject(NULL_PEN));
-            let _ = RoundRect(dc, b.left, b.top, b.right, b.bottom, 10, 10);
-            SelectObject(dc, op);
-            SelectObject(dc, ob);
-            let _ = DeleteObject(brush.into());
-            let mut label = b;
-            text(dc, &mut label, "다 했음", COLORREF(0x00ff_ffff), true);
-            bar.right = b.left - 10;
-        }
-        let line = match (&s.shown, &s.action) {
-            (None, _) => "연결된 에이전트 화면 없음".to_string(),
-            _ if s.ctl.on && !s.ctl.say.acked => "조작 넘겨받는 중… (에이전트 화면의 답을 기다림)".to_string(),
-            _ if s.ctl.on => "조작 중 · 에이전트는 멈춰 있음 · 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 조작 끝내고 에이전트에게 돌려주기".to_string(),
-            _ if asking.is_some() => format!(
-                "에이전트가 부름: {} · Ctrl+]: 조작 시작 (Ctrl+] 다시: 조작 끝내고 돌려주기)",
-                asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)")
-            ),
-            _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => "다른 보기 창에서 사람이 조작 중 · 에이전트는 멈춰 있음".to_string(),
-            (Some((name, ..)), None) => format!("{} · 아직 한 일 없음 · Ctrl+]: 조작", place(name)),
-            (Some((name, ..)), Some((a, t))) => format!("{} · {} · {} · Ctrl+]: 조작", place(name), describe(a), ago(t.elapsed())),
-        };
-        let line = match &s.ctl.problem {
-            Some(p) => format!("{line} · ({})", problem_ko(p)),
-            None => line,
-        };
-        text(dc, &mut bar, &line, COLORREF(0x00f0_f0f0), false);
-
-        // Only what got onto the screen is what the person sees: when the copy fails, the picture and the
-        // buttons of the paint before are still there, and presses are still judged by them.
-        if BitBlt(target, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY).is_ok() {
+    let mut bar = RECT { left: area.left, top: area.bottom - BAR, right: area.right, bottom: area.bottom };
+    // The agent asks for the person: the whole line takes its colour (darkened, so the text stays readable),
+    // with the reason and a "done" button at the right end.
+    let asking = asked(s).filter(|_| s.shown.is_some());
+    canvas.fill(bar, if asking.is_some() { darker(s.agent.1) } else { BAR_BG }, 1.0);
+    // Minimized windows, over the picture's bottom edge: bright while the guest has confirmed this window's
+    // control (a click brings one back), dim otherwise, also while control is only asked for. What is drawn
+    // is kept: a press is judged by it (`chip_pressed`).
+    let drawn = Chips {
+        session: s.shown.as_ref().map_or(0, |(_, _, l)| l.session),
+        live: s.ctl.on && s.ctl.say.acked,
+        list: s.shown.as_ref().map(|(_, _, l)| chips(area, &l.minimized)).unwrap_or_default(),
+    };
+    for Chip { at: r, title, .. } in &drawn.list {
+        canvas.fill_round(*r, 4.0, if drawn.live { (0x40, 0x46, 0x50) } else { (0x2e, 0x32, 0x38) }, 1.0);
+        let label = RECT { left: r.left + 10, right: r.right - 8, ..*r };
+        let words = format!("▁ {}", doppel_proto::plain(title, doppel_proto::MINIMIZED_TITLE));
+        canvas.text(label, &words, TEXT, if drawn.live { WHITE } else { (0xa0, 0xa0, 0xa0) }, false);
+    }
+    bar.left += 14;
+    bar.right -= 14;
+    if s.shown.is_some() {
+        let tag = format!("● {}", s.agent.0);
+        canvas.text(bar, &tag, TEXT, if asking.is_some() { WHITE } else { s.agent.1 }, false);
+        bar.left += canvas.width(&tag, TEXT) + 10;
+    }
+    if asking.is_some() {
+        let b = done_rect(area);
+        canvas.fill_round(b, 5.0, s.agent.1, 1.0);
+        canvas.text(b, "다 했음", TEXT, WHITE, true);
+        bar.right = b.left - 10;
+    }
+    let line = match (&s.shown, &s.action) {
+        (None, _) => "연결된 에이전트 화면 없음".to_string(),
+        _ if s.ctl.on && !s.ctl.say.acked => "조작 넘겨받는 중… (에이전트 화면의 답을 기다림)".to_string(),
+        _ if s.ctl.on => "조작 중 · 에이전트는 멈춰 있음 · 이 창의 클릭·휠·키가 에이전트 화면으로 감 · Ctrl+]: 조작 끝내고 에이전트에게 돌려주기".to_string(),
+        _ if asking.is_some() => format!(
+            "에이전트가 부름: {} · Ctrl+]: 조작 시작 (Ctrl+] 다시: 조작 끝내고 돌려주기)",
+            asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)")
+        ),
+        _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => "다른 보기 창에서 사람이 조작 중 · 에이전트는 멈춰 있음".to_string(),
+        (Some((name, ..)), None) => format!("{} · 아직 한 일 없음 · Ctrl+]: 조작", place(name)),
+        (Some((name, ..)), Some((a, t))) => format!("{} · {} · {} · Ctrl+]: 조작", place(name), describe(a), ago(t.elapsed())),
+    };
+    let line = match &s.ctl.problem {
+        Some(p) => format!("{line} · ({})", problem_ko(p)),
+        None => line,
+    };
+    canvas.text(bar, &line, TEXT, (0xf0, 0xf0, 0xf0), false);
+    // Only what got onto the screen is what the person sees: when the paint is lost, the picture and the
+    // buttons of the paint before are still there, and presses are still judged by them.
+    match canvas.end() {
+        Ok(()) => {
             s.pictured.set(pictured);
             *s.chips.borrow_mut() = drawn;
+            false
         }
-        SelectObject(dc, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(dc);
-    }
-}
-
-/// Draw with `draw` on a copy of `area`, then lay the copy back at `alpha` (0..1): see-through shapes with plain GDI.
-unsafe fn blended(dc: HDC, area: RECT, alpha: f64, draw: impl FnOnce(HDC)) {
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    if alpha <= 0.0 || w <= 0 || h <= 0 {
-        return;
-    }
-    unsafe {
-        let tmp = CreateCompatibleDC(Some(dc));
-        let bmp = CreateCompatibleBitmap(dc, w, h);
-        if tmp.is_invalid() || bmp.is_invalid() {
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(tmp);
-            return;
-        }
-        let old = SelectObject(tmp, bmp.into());
-        let _ = BitBlt(tmp, 0, 0, w, h, Some(dc), area.left, area.top, SRCCOPY);
-        let _ = SetViewportOrgEx(tmp, -area.left, -area.top, None);
-        draw(tmp);
-        let _ = SetViewportOrgEx(tmp, 0, 0, None);
-        let f = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha.min(1.0) * 255.0) as u8, AlphaFormat: 0 };
-        let _ = AlphaBlend(dc, area.left, area.top, w, h, tmp, 0, 0, w, h, f);
-        SelectObject(tmp, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(tmp);
+        Err(again) => again,
     }
 }
 
 /// Corner brackets closing in on `target` until the pointer arrives at `at`, a tint on the click, then a fade.
-unsafe fn draw_lock(dc: HDC, target: RECT, colour: (u8, u8, u8), at: Instant, click: bool, now: Instant) {
+fn draw_lock(canvas: &Canvas, target: RECT, colour: Rgb, at: Instant, click: bool, now: Instant) {
     let Some(since) = now.checked_duration_since(at.checked_sub(LOCK_EARLY).unwrap_or(at)) else { return };
     if since > LOCK_EARLY + LOCK_HOLD + LOCK_FADE {
         return;
@@ -1332,121 +1254,38 @@ unsafe fn draw_lock(dc: HDC, target: RECT, colour: (u8, u8, u8), at: Instant, cl
     let (l, t, r, b) = (target.left - pad, target.top - pad, target.right + pad, target.bottom + pad);
     let arm = ((r - l).min(b - t) / 3).clamp(6, 14);
     let pressed = click && now >= at && now < at + RING;
-    let width = if pressed { 4 } else { 3 };
-    let around = RECT { left: l - 4, top: t - 4, right: r + 5, bottom: b + 5 };
-    unsafe {
-        if pressed {
-            let k = (now - at).as_secs_f64() / RING.as_secs_f64();
-            blended(dc, around, 0.30 * (1.0 - k), |d| {
-                let brush = CreateSolidBrush(rgb(colour));
-                FillRect(d, &target, brush);
-                let _ = DeleteObject(brush.into());
-            });
-        }
-        blended(dc, around, fade, |d| {
-            let pen = CreatePen(PS_SOLID, width, rgb(colour));
-            let op = SelectObject(d, pen.into());
-            for (cx, cy, dx, dy) in [(l, t, 1, 1), (r, t, -1, 1), (l, b, 1, -1), (r, b, -1, -1)] {
-                let _ = Polyline(d, &[POINT { x: cx, y: cy + dy * arm }, POINT { x: cx, y: cy }, POINT { x: cx + dx * arm, y: cy }]);
-            }
-            SelectObject(d, op);
-            let _ = DeleteObject(pen.into());
-        });
+    if pressed {
+        let k = (now - at).as_secs_f64() / RING.as_secs_f64();
+        canvas.fill(target, colour, (0.30 * (1.0 - k)) as f32);
+    }
+    // A line of an odd width lies on the middle of its pixels.
+    let (width, on) = if pressed { (4.0, 0.0) } else { (3.0, 0.5) };
+    for (cx, cy, dx, dy) in [(l, t, 1, 1), (r, t, -1, 1), (l, b, 1, -1), (r, b, -1, -1)] {
+        let p = |x: i32, y: i32| (x as f32 + on, y as f32 + on);
+        canvas.lines(&[p(cx, cy + dy * arm), p(cx, cy), p(cx + dx * arm, cy)], width, colour, fade as f32);
     }
 }
 
 /// The agent's name in a small coloured tag below and right of the pointer, kept inside the picture.
-unsafe fn draw_tag(dc: HDC, x: i32, y: i32, name: &str, colour: (u8, u8, u8), inside: RECT) {
-    unsafe {
-        let font = CreateFontW(
-            15, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, &HSTRING::from("Malgun Gothic"),
-        );
-        let of = SelectObject(dc, font.into());
-        let w = measure(dc, name) + 14;
-        let h = 20;
-        let mut left = x + 14;
-        let mut top = y + 26;
-        if left + w > inside.right {
-            left = x - w - 4;
-        }
-        if top + h > inside.bottom {
-            top = y - h - 4;
-        }
-        let brush = CreateSolidBrush(rgb(colour));
-        let ob = SelectObject(dc, HGDIOBJ(brush.0));
-        let op = SelectObject(dc, GetStockObject(NULL_PEN));
-        let _ = RoundRect(dc, left, top, left + w, top + h, 10, 10);
-        SelectObject(dc, op);
-        SelectObject(dc, ob);
-        let _ = DeleteObject(brush.into());
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, COLORREF(0x00ff_ffff));
-        let mut wide: Vec<u16> = name.encode_utf16().collect();
-        let mut r = RECT { left, top, right: left + w, bottom: top + h };
-        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
-        SelectObject(dc, of);
-        let _ = DeleteObject(font.into());
+fn draw_tag(canvas: &Canvas, x: i32, y: i32, name: &str, colour: Rgb, inside: RECT) {
+    let (w, h) = (canvas.width(name, TAG) + 14, 20);
+    let (mut left, mut top) = (x + 14, y + 26);
+    if left + w > inside.right {
+        left = x - w - 4;
     }
+    if top + h > inside.bottom {
+        top = y - h - 4;
+    }
+    let r = RECT { left, top, right: left + w, bottom: top + h };
+    canvas.fill_round(r, 5.0, colour, 1.0);
+    canvas.text(r, name, TAG, WHITE, true);
 }
 
-/// Width of `s` in the font selected into `dc`.
-unsafe fn measure(dc: HDC, s: &str) -> i32 {
-    unsafe {
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        let mut r = RECT::default();
-        DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-        r.right - r.left
-    }
-}
-
-/// Width of `s` in the status line's font.
-unsafe fn bar_width(dc: HDC, s: &str) -> i32 {
-    unsafe {
-        let font = CreateFontW(
-            19, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, &HSTRING::from("Malgun Gothic"),
-        );
-        let of = SelectObject(dc, font.into());
-        let w = measure(dc, s);
-        SelectObject(dc, of);
-        let _ = DeleteObject(font.into());
-        w
-    }
-}
-
-unsafe fn draw_pointer(dc: HDC, x: i32, y: i32, fill: (u8, u8, u8), outline: (u8, u8, u8)) {
+fn draw_pointer(canvas: &Canvas, x: i32, y: i32, fill: Rgb, outline: Rgb, alpha: f32) {
     // A classic arrow, 1.4 times the usual size so it reads on a scaled-down picture.
     const SHAPE: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (4.0, 13.0), (7.0, 20.0), (10.0, 19.0), (7.0, 12.0), (12.0, 12.0)];
-    let pts: Vec<POINT> = SHAPE.iter().map(|&(dx, dy)| POINT { x: x + (dx * 1.4) as i32, y: y + (dy * 1.4) as i32 }).collect();
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 2, rgb(outline));
-        let brush = CreateSolidBrush(rgb(fill));
-        let op = SelectObject(dc, pen.into());
-        let ob = SelectObject(dc, HGDIOBJ(brush.0));
-        let _ = Polygon(dc, &pts);
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        let _ = DeleteObject(pen.into());
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-unsafe fn text(dc: HDC, r: &mut RECT, s: &str, color: COLORREF, center: bool) {
-    unsafe {
-        let font = CreateFontW(
-            19, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, FF_DONTCARE.0 as u32, &HSTRING::from("Malgun Gothic"),
-        );
-        let of = SelectObject(dc, font.into());
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, color);
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        let fmt = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS | if center { windows::Win32::Graphics::Gdi::DT_CENTER } else { DT_LEFT };
-        DrawTextW(dc, &mut wide, r, fmt);
-        SelectObject(dc, of);
-        let _ = DeleteObject(font.into());
-    }
+    let points: Vec<(f32, f32)> = SHAPE.iter().map(|&(dx, dy)| ((x + (dx * 1.4) as i32) as f32, (y + (dy * 1.4) as i32) as f32)).collect();
+    canvas.polygon(&points, fill, outline, 2.0, alpha);
 }
 
 fn place(source: &str) -> String {
@@ -1622,7 +1461,7 @@ mod tests {
         assert_eq!(on_picture(pr, screen, -40, -40, true), Some((0, 0)));
         assert_eq!(on_picture(pr, screen, 510, 9000, true), Some((1000, 998)));
         // A picture 1280 wide and 1 high in a narrower window still has a place, and its one row can be clicked.
-        let thin = picture_rect(RECT { left: 0, top: 0, right: 800, bottom: 600 }, &Frame { w: 1280, h: 1, bgra: Vec::new() });
+        let thin = picture_rect(RECT { left: 0, top: 0, right: 800, bottom: 600 }, &Frame { w: 1280, h: 1, bgra: Vec::new(), n: 0 });
         assert_eq!((thin.right - thin.left, thin.bottom - thin.top), (800, 1));
         assert_eq!(on_picture(thin, [0, 50, 1280, 1], 400, thin.top, false), Some((640, 50)));
         // No room for the picture: nowhere.
@@ -1705,7 +1544,7 @@ mod tests {
 
     #[test]
     fn the_picture_has_no_place_in_a_window_without_room() {
-        let f = Frame { w: 1920, h: 1080, bgra: Vec::new() };
+        let f = Frame { w: 1920, h: 1080, bgra: Vec::new(), n: 0 };
         // Minimized (no client area at all), and lower than the status line.
         for area in [RECT::default(), RECT { left: 0, top: 0, right: 400, bottom: BAR - 4 }] {
             let r = picture_rect(area, &f);
@@ -1806,7 +1645,7 @@ mod tests {
 
     #[test]
     fn picture_keeps_aspect_and_leaves_room_for_the_bar() {
-        let f = Frame { w: 1920, h: 1200, bgra: Vec::new() };
+        let f = Frame { w: 1920, h: 1200, bgra: Vec::new(), n: 0 };
         let r = picture_rect(RECT { left: 0, top: 0, right: 1000, bottom: 700 }, &f);
         assert_eq!((r.right - r.left, r.bottom - r.top), (1000, 625));
         assert!(r.bottom <= 700 - BAR);

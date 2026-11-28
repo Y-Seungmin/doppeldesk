@@ -12,6 +12,7 @@ mod tray;
 mod view;
 mod view_input;
 mod watch;
+mod watch_draw;
 mod watch_input;
 
 use rmcp::{ServiceExt, transport::stdio};
