@@ -151,7 +151,10 @@ struct Ctl {
     high: Option<u16>,
     /// The button of the click that was passed on last, until another press: only then is a double-click
     /// message the second press of a double click the agent desktop has the first click of.
-    clicked: Option<Button>,
+    clicked: Option<(Button, Mapping)>,
+    /// The picture the press that is held (or was held last) was made on: every place of that press, to its
+    /// release, is a place on that picture, whatever is painted meanwhile.
+    press_on: Option<Mapping>,
     /// Where the window of a drag that just ended was left (the frame that shows), and when: drawn a moment
     /// longer, until the picture shows the window there.
     left: Option<([i32; 4], Instant)>,
@@ -171,8 +174,11 @@ fn outline(held: Option<doppel_proto::Held>, at: (i32, i32), to: (i32, i32)) -> 
 /// Whether a double-click message of `button` is sent as the second press of a double click: only when the
 /// click before it, of the same button, was passed on (it was on the picture, and this window had control).
 /// Otherwise it is a click by itself: its first press never reached the agent desktop.
-fn second_press(clicked: Option<Button>, button: Button) -> bool {
-    clicked == Some(button)
+/// And only on the picture that click was made on (`on`: the one on screen now): the same place of the window
+/// on another picture (another part of the desktop, another size) is another place of the agent desktop,
+/// which never had the first click.
+fn second_press(clicked: Option<(Button, Mapping)>, button: Button, on: Option<Mapping>) -> bool {
+    clicked.is_some_and(|(b, m)| b == button && Some(m) == on)
 }
 
 /// Whole notches of the wheel (at most 10 at once) out of what was turned so far; the rest is kept in `rest`.
@@ -767,24 +773,34 @@ fn on_picture(pr: RECT, part: [i32; 4], x: i32, y: i32, near: bool) -> Option<(i
 /// The picture as the last paint drew it: where in the window, which part of the agent desktop (x, y, w, h),
 /// and of which session.
 type Pictured = (RECT, [i32; 4], u64);
+/// A picture's place in the window and the part of the agent desktop it shows: what turns a point of the
+/// window into a pixel of the desktop.
+type Mapping = (RECT, [i32; 4]);
 
 /// Where the picture on screen is and what it shows, for a point the person presses: what the last paint drew
 /// (`drawn`), when that was of the session that is shown now (`session`). Never the frame that came since and
 /// is not painted yet: it may show another part of the desktop, and the person pressed what they saw.
-fn seen(drawn: Option<Pictured>, session: Option<u64>) -> Option<(RECT, [i32; 4])> {
+fn seen(drawn: Option<Pictured>, session: Option<u64>) -> Option<Mapping> {
     drawn.filter(|d| Some(d.2) == session).map(|(pr, part, _)| (pr, part))
 }
 
-/// Window pixels -> agent desktop pixels, on the picture only.
+/// The picture on screen, for a new press or a turn of the wheel.
+fn seen_now(s: &State) -> Option<Mapping> {
+    seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))
+}
+
+/// Window pixels -> agent desktop pixels, on the picture on screen only.
 fn to_agent(s: &State, x: i32, y: i32) -> Option<(i32, i32)> {
-    let (pr, part) = seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))?;
+    let (pr, part) = seen_now(s)?;
     on_picture(pr, part, x, y, false)
 }
 
-/// The same for a drag that goes on off the picture: it stays at the picture's edge.
-fn to_agent_near(s: &State, x: i32, y: i32) -> Option<(i32, i32)> {
-    let (pr, part) = seen(s.pictured.get(), s.shown.as_ref().map(|(_, _, l)| l.session))?;
-    on_picture(pr, part, x, y, true)
+/// A place of the press that is held, on the picture it began on (`Ctl::press_on`): a drag whose picture is
+/// replaced by one of another part of the desktop goes on where it was, and does not jump. `near`: off that
+/// picture it stays at its edge.
+fn of_press(s: &State, x: i32, y: i32, near: bool) -> Option<(i32, i32)> {
+    let (pr, part) = s.ctl.press_on?;
+    on_picture(pr, part, x, y, near)
 }
 
 fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
@@ -872,10 +888,12 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 return true;
             }
             let again = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
-            let second = again && second_press(s.ctl.clicked.take(), button);
+            let on = seen_now(s);
+            let second = again && second_press(s.ctl.clicked.take(), button, on);
             s.ctl.clicked = None;
             if let Some(at) = to_agent(s, x, y) {
                 s.ctl.press = Some((button, at, (x, y), second, None));
+                s.ctl.press_on = on;
                 unsafe { SetCapture(hwnd) };
             }
             true
@@ -893,10 +911,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let _ = unsafe { ReleaseCapture() };
             let (x, y) = point();
             if let Some((button, at, (x0, y0), double, passed)) = s.ctl.press.take() {
-                let action = match (passed, to_agent(s, x, y)) {
+                let action = match (passed, of_press(s, x, y, false)) {
                     // A drag that was passed on while it was made ends where the pointer is.
                     (Some(last), _) => {
-                        let to = to_agent_near(s, x, y).unwrap_or(last);
+                        let to = of_press(s, x, y, true).unwrap_or(last);
                         s.ctl.left = outline(s.ctl.say.held, at, to).map(|r| (r, Instant::now()));
                         Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part: DragPart::End }
                     }
@@ -909,7 +927,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 };
                 // Passed on (this window has control): a double-click message after it is its second press.
                 if s.ctl.say.acked && matches!(action, Action::Click { .. }) {
-                    s.ctl.clicked = Some(button);
+                    s.ctl.clicked = s.ctl.press_on.map(|on| (button, on));
                 }
                 ctl(s, action);
             }
@@ -920,7 +938,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // or border follows the pointer. Only a move with that button down is of the press.
             let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else { return false };
             let (x, y) = point();
-            let Some(to) = to_agent_near(s, x, y).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
+            let Some(to) = of_press(s, x, y, true).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
             let Some(part) = drag_part(passed, (x - x0).abs() + (y - y0).abs() > 4, to) else { return false };
             if let Some(press) = s.ctl.press.as_mut() {
                 press.4 = Some(to);
@@ -1076,6 +1094,8 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         let _ = DeleteObject(bg.into());
 
         let now = Instant::now();
+        // The picture this paint draws, kept for the person's presses once it is on screen (below).
+        let mut pictured = None;
         if let (Some(f), Some((_, _, live))) = (&s.frame, &s.shown) {
             let pr = picture_rect(area, f);
             SetStretchBltMode(dc, HALFTONE);
@@ -1095,7 +1115,7 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             StretchDIBits(dc, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 0, 0, f.w, f.h, Some(f.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
             // Agent desktop pixels -> window pixels.
             let part = part_shown(live);
-            s.pictured.set(Some((pr, part, live.session)));
+            pictured = Some((pr, part, live.session));
             let (sx, sy) = ((pr.right - pr.left) as f64 / part[2].max(1) as f64, (pr.bottom - pr.top) as f64 / part[3].max(1) as f64);
             // f64 -> i32 saturates; adding then clamps to a range far outside any window, so nothing overflows later.
             let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
@@ -1184,7 +1204,6 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
             }
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, on_picture);
         } else {
-            s.pictured.set(None);
             let mut r = area;
             r.bottom -= BAR;
             text(dc, &mut r, "에이전트 화면을 기다리는 중 (에이전트가 세션을 시작하면 여기에 나타남)", COLORREF(0x00b0_b0b0), true);
@@ -1256,7 +1275,11 @@ unsafe fn paint(s: &State, hwnd: HWND, target: HDC) {
         };
         text(dc, &mut bar, &line, COLORREF(0x00f0_f0f0), false);
 
-        let _ = BitBlt(target, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
+        // Only what got onto the screen is what the person sees: when the copy fails, the picture of the paint
+        // before is still there, and presses are still placed by it.
+        if BitBlt(target, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY).is_ok() {
+            s.pictured.set(pictured);
+        }
         SelectObject(dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
@@ -1502,8 +1525,13 @@ mod tests {
         assert_eq!((wheel_notches(&mut rest, -1440), rest), (-10, -240));
         rest = 0;
         // A double-click message is a second press only after a click of the same button that was passed on.
-        assert!(second_press(Some(Button::Left), Button::Left) && second_press(Some(Button::Right), Button::Right));
-        assert!(!second_press(None, Button::Left) && !second_press(Some(Button::Left), Button::Right));
+        let on = (RECT { left: 0, top: 0, right: 800, bottom: 500 }, [0, 0, 1920, 1200]);
+        assert!(second_press(Some((Button::Left, on)), Button::Left, Some(on)) && second_press(Some((Button::Right, on)), Button::Right, Some(on)));
+        assert!(!second_press(None, Button::Left, Some(on)) && !second_press(Some((Button::Left, on)), Button::Right, Some(on)));
+        // The picture changed between the two presses (another part of the desktop, or another size of it):
+        // the same place of the window is another place there, which had no first click.
+        let other = (on.0, [1000, 600, 800, 500]);
+        assert!(!second_press(Some((Button::Left, on)), Button::Left, Some(other)) && !second_press(Some((Button::Left, on)), Button::Left, None));
         let _ = rest;
         // A character by itself, an emoji in two halves, a lone half dropped, control characters not typed.
         let mut high = None;
@@ -1603,6 +1631,11 @@ mod tests {
         assert_eq!(seen(drawn, Some(7)), Some((pr, [100, 100, 400, 250])));
         let (at, part) = seen(drawn, Some(7)).unwrap();
         assert_eq!(on_picture(at, part, 400, 250, false), Some((300, 225)), "the middle of the part that is seen");
+        // A drag that began on the part at (1000, 600) goes on by that part when the whole desktop is painted
+        // meanwhile: six pixels on in the window are six pixels on there, not a jump across the desktop.
+        let began = (pr, [1000, 600, 800, 500]);
+        assert_eq!(on_picture(began.0, began.1, 400, 250, true), Some((1400, 850)));
+        assert_eq!(on_picture(began.0, began.1, 406, 250, true), Some((1406, 850)));
         // Another session's picture, or none painted yet: nowhere.
         assert_eq!(seen(drawn, Some(8)), None);
         assert_eq!(seen(drawn, None), None);

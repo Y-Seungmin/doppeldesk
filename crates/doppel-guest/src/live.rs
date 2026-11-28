@@ -151,13 +151,12 @@ fn told_alone(moved: bool, differs: bool, frame: u64) -> bool {
 
 /// The part of the screen the window viewers get instead of all of it: what the one viewer asks for when it
 /// watches alone. Several get the whole screen: they share one stream of pictures, and each scales its own.
-/// `unread`: the viewers whose file could not be read this time though they were heard from within
-/// VIEWER_TIMEOUT (a file held by someone, or caught half written). They are still watching: one of them that
-/// is not the one viewer read means the whole screen. A viewer that names itself with no id (0) is not known
-/// to be the same as any other.
-fn part_asked(active: &[View], unread: &[u64], jpeg: bool) -> Option<[i32; 4]> {
+/// `unread`: a viewer's file could not be read this time though it was heard from within VIEWER_TIMEOUT (a
+/// file held by someone, or caught half written). That viewer is still watching, and what it asks for now is
+/// not known (it may be the one viewer's own newer file): the whole screen until it is read again or gone.
+fn part_asked(active: &[View], unread: bool, jpeg: bool) -> Option<[i32; 4]> {
     match active {
-        [only] if jpeg && unread.iter().all(|id| *id != 0 && *id == only.viewer) => only.crop,
+        [only] if jpeg && !unread => only.crop,
         _ => None,
     }
 }
@@ -249,15 +248,13 @@ impl Viewer {
             self.peers.retain(|name, _| self.files.contains(name));
         }
         let mut active: Vec<(Instant, View)> = Vec::new();
-        let mut unread: Vec<u64> = Vec::new();
+        let mut unread = false;
         for name in &self.files {
             let Some(v) = crate::read_shared(&dir.join(name)).and_then(|raw| decode_view(&raw)) else {
                 // Unreadable or emptied (or caught mid-write): it is not beating, so it still expires like a closed
                 // viewer's file instead of being read again every tick for ever.
                 let peer = self.peers.entry(name.clone()).or_insert((0, now, View::default()));
-                if peer.2.beat > 0 && now - peer.1 < VIEWER_TIMEOUT {
-                    unread.push(peer.2.viewer);
-                }
+                unread |= peer.2.beat > 0 && now - peer.1 < VIEWER_TIMEOUT;
                 if now - peer.1 > VIEWER_GONE && is_own_viewer_file(name, self.jpeg) {
                     let _ = std::fs::remove_file(dir.join(name));
                 }
@@ -295,7 +292,7 @@ impl Viewer {
         let pick = |a: u32, b: u32| if self.jpeg { a.max(b) } else { a.min(b) };
         let first = active.first()?;
         let (width, height) = active.iter().fold((first.width, first.height), |(w, h), v| (pick(w, v.width), pick(h, v.height)));
-        Some(View { beat: 0, viewer: 0, width, height, jpeg: self.jpeg, crop: part_asked(&active, &unread, self.jpeg) })
+        Some(View { beat: 0, viewer: 0, width, height, jpeg: self.jpeg, crop: part_asked(&active, unread, self.jpeg) })
     }
 
     fn write_meta(&self, dir: &Path) -> bool {
@@ -349,21 +346,17 @@ mod told_tests {
     fn a_part_is_sent_only_to_a_window_viewer_that_watches_alone() {
         let v = |viewer, crop| View { beat: 1, viewer, width: 800, height: 600, jpeg: true, crop };
         let part = Some([10, 20, 300, 200]);
-        assert_eq!(part_asked(&[v(1, part)], &[], true), part);
-        assert_eq!(part_asked(&[v(1, None)], &[], true), None);
+        assert_eq!(part_asked(&[v(1, part)], false, true), part);
+        assert_eq!(part_asked(&[v(1, None)], false, true), None);
         // Two window viewers share one stream: the whole screen, whoever asks for a part.
-        assert_eq!(part_asked(&[v(1, part), v(2, None)], &[], true), None);
-        assert_eq!(part_asked(&[v(1, part), v(2, part)], &[], true), None);
-        // Also while the other one's file cannot be read for a moment: it is still watching.
-        assert_eq!(part_asked(&[v(1, part)], &[2], true), None);
-        // The viewer's own older file (it moved to a slot) is not another viewer.
-        assert_eq!(part_asked(&[v(1, part)], &[1], true), part);
-        // Two viewers that name no id are not one viewer.
-        assert_eq!(part_asked(&[v(0, part)], &[0], true), None);
-        assert_eq!(part_asked(&[v(0, part)], &[], true), part);
+        assert_eq!(part_asked(&[v(1, part), v(2, None)], false, true), None);
+        assert_eq!(part_asked(&[v(1, part), v(2, part)], false, true), None);
+        // Also while a file cannot be read for a moment: another viewer still watching, or this one's own
+        // newer file, which may ask for another part than the older one that was read.
+        assert_eq!(part_asked(&[v(1, part)], true, true), None);
         // The terminal viewer has no parts.
-        assert_eq!(part_asked(&[v(1, part)], &[], false), None);
-        assert_eq!(part_asked(&[], &[], true), None);
+        assert_eq!(part_asked(&[v(1, part)], false, false), None);
+        assert_eq!(part_asked(&[], false, true), None);
     }
 
     #[test]

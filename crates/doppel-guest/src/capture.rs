@@ -152,14 +152,14 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
                 if !heard {
                     let place = RECT { left: f.left, top: f.top, right: f.right, bottom: f.bottom };
                     let grey = CreateSolidBrush(COLORREF(0x0080_8080));
-                    FillRect(canvas.dc, &place, grey);
+                    let filled = FillRect(canvas.dc, &place, grey) != 0;
                     let _ = DeleteObject(grey.into());
                     let mut words: Vec<u16> = format!("(not responding) {}", crate::windows_list::title_of(*hwnd)).encode_utf16().collect();
                     SetBkMode(canvas.dc, TRANSPARENT);
                     SetTextColor(canvas.dc, COLORREF(0x00FF_FFFF));
                     let mut at = place;
                     DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    drawn[i] = true;
+                    drawn[i] = filled; // the box is what covers the windows behind
                     continue;
                 }
                 let _ = PatBlt(win.dc, 0, 0, ww, wh, BLACKNESS);
