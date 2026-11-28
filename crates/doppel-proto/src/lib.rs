@@ -391,6 +391,17 @@ pub enum Action {
         #[serde(default)]
         button: Button,
     },
+    /// A left drag a person makes at a viewer, passed on while it is made, so that a window dragged by its title
+    /// bar or border follows the pointer: `begin` once the press has moved, `move` for each place after it,
+    /// `end` at the release. All carry where the press was (`from`: it names the drag) and where the pointer is
+    /// now. A drag that began anywhere else (a slider, a selection) is made whole at its `end`, like `Drag`.
+    DragLive {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        part: DragPart,
+    },
     Launch {
         command: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -495,6 +506,15 @@ pub enum Button {
     Left,
     Right,
     Middle,
+}
+
+/// Which part of a drag a `DragLive` is.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DragPart {
+    Begin,
+    Move,
+    End,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -809,6 +829,16 @@ mod tests {
         let json = serde_json::to_string(&second).unwrap();
         assert!(json.contains(r#""second":true"#) && serde_json::from_str::<Action>(&json).unwrap() == second);
         assert!(!serde_json::to_string(&r.action).unwrap().contains("second"));
+    }
+
+    #[test]
+    fn a_part_of_a_drag_names_itself() {
+        let part = Action::DragLive { from_x: 1, from_y: 2, to_x: 3, to_y: 4, part: DragPart::Begin };
+        assert_eq!(serde_json::to_string(&part).unwrap(), r#"{"action":"drag_live","from_x":1,"from_y":2,"to_x":3,"to_y":4,"part":"begin"}"#);
+        let end: Action = serde_json::from_str(r#"{"action":"drag_live","from_x":1,"from_y":2,"to_x":9,"to_y":8,"part":"end"}"#).unwrap();
+        assert_eq!(end, Action::DragLive { from_x: 1, from_y: 2, to_x: 9, to_y: 8, part: DragPart::End });
+        // Without its part it is no drag at all: never taken for a whole one.
+        assert!(serde_json::from_str::<Action>(r#"{"action":"drag_live","from_x":1,"from_y":2,"to_x":9,"to_y":8}"#).is_err());
     }
 
     #[test]

@@ -6,13 +6,14 @@
 use std::time::{Duration, Instant};
 
 use doppel_proto::WindowOp;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetWindow, GetWindowLongW,
-    GetWindowRect, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
-    MF_GRAYED, PostMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    CS_NOCLOSE, GCL_STYLE, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetMenuState, GetSystemMenu, GetSystemMetrics, GetWindow,
+    GetWindowLongW, GetWindowRect, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
+    MF_GRAYED, MINMAXINFO, PostMessageW, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK, SM_CYMINTRACK, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 const WM_SYSCOMMAND: u32 = 0x0112;
@@ -191,8 +192,9 @@ pub fn frame_click(h: HWND, part: isize, double: bool) -> Option<Result<(), Stri
 }
 
 /// Where a window at `at` (x, y, w, h) is after its frame's `part` was dragged by (dx, dy): the title bar moves
-/// it, a border or corner sizes it (never below 120 x 40). None for a part that is not dragged this way.
-fn dragged(at: [i32; 4], part: isize, dx: i32, dy: i32) -> Option<[i32; 4]> {
+/// it, a border or corner sizes it, never past `limits` (the least width and height, the most width and height).
+/// None for a part that is not dragged this way.
+fn dragged(at: [i32; 4], part: isize, dx: i32, dy: i32, limits: [i32; 4]) -> Option<[i32; 4]> {
     // Which of its edges go with the pointer: left, top, right, bottom.
     let (l, t, r, b) = match part {
         2 => (1, 1, 1, 1),  // HTCAPTION
@@ -207,30 +209,103 @@ fn dragged(at: [i32; 4], part: isize, dx: i32, dy: i32) -> Option<[i32; 4]> {
         _ => return None,
     };
     let [x, y, w, h] = at.map(i64::from);
+    let [min_w, min_h, max_w, max_h] = limits.map(i64::from);
     let (dx, dy) = (dx as i64, dy as i64);
     let (mut left, mut top, mut right, mut bottom) = (x + l * dx, y + t * dy, x + w + r * dx, y + h + b * dy);
-    // The edge that was dragged stops where the window would get too small; the other one stays.
-    if right - left < 120 {
-        if l == 1 && r == 0 { left = right - 120 } else { right = left + 120 }
+    // The edge that was dragged stops where the window would get too small or too big; the other one stays.
+    if l != r {
+        let w = (right - left).clamp(min_w, max_w.max(min_w));
+        if l == 1 { left = right - w } else { right = left + w }
     }
-    if bottom - top < 40 {
-        if t == 1 && b == 0 { top = bottom - 40 } else { bottom = top + 40 }
+    if t != b {
+        let h = (bottom - top).clamp(min_h, max_h.max(min_h));
+        if t == 1 { top = bottom - h } else { bottom = top + h }
     }
     let fit = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     Some([fit(left), fit(top), fit(right - left), fit(bottom - top)])
 }
 
-/// A left drag that began on the frame of the top-level window `h` (`dragged`), by (dx, dy): the window is
-/// moved or sized to where the drag ends, in one step (Windows' own moving reads the real mouse, which is the
-/// user's). A maximized window stays as it is. None: not the frame's, drag in the client area as usual.
-pub fn frame_drag(h: HWND, part: isize, dx: i32, dy: i32) -> Option<Result<(), String>> {
-    let [x, y, w, hgt] = dragged(rect(h), part, dx, dy)?;
-    raise(h);
-    if state(h) != "normal" {
-        return Some(Ok(()));
+/// The least and the most the borders of `h` may size it to (width, height, width, height), in screen pixels: what
+/// the window itself says (WM_GETMINMAXINFO, as Windows asks it while a person sizes it). A window asked to be
+/// smaller than its least keeps its size and takes only the new place: dragged by its left border past that, it
+/// was pushed along instead of stopping (measured 2026-11-28: a form with a least width, 280 pixels off).
+/// Windows' own limits for a window that does not answer.
+fn track(h: HWND) -> [i32; 4] {
+    const WM_GETMINMAXINFO: u32 = 0x24;
+    let metric = |m| unsafe { GetSystemMetrics(m) };
+    let most = POINT { x: metric(SM_CXMAXTRACK), y: metric(SM_CYMAXTRACK) };
+    let mut said = MINMAXINFO { ptMinTrackSize: POINT { x: metric(SM_CXMINTRACK), y: metric(SM_CYMINTRACK) }, ptMaxTrackSize: most, ptMaxSize: most, ..Default::default() };
+    let heard = unsafe { SendMessageTimeoutW(h, WM_GETMINMAXINFO, WPARAM(0), LPARAM(&mut said as *mut _ as isize), SMTO_ABORTIFHUNG, 200, None) }.0 != 0;
+    // A window that is drawn scaled (it does not know the screen's DPI) answers in its own, smaller pixels.
+    let (own, screen) = unsafe { (windows::Win32::UI::HiDpi::GetDpiForWindow(h), windows::Win32::UI::HiDpi::GetDpiForSystem()) };
+    let k = if heard && own > 0 { screen as f64 / own as f64 } else { 1.0 };
+    in_screen_pixels([said.ptMinTrackSize.x, said.ptMinTrackSize.y, said.ptMaxTrackSize.x, said.ptMaxTrackSize.y], k)
+}
+
+/// A window's limits (`track`) as it said them, times `k`: the least rounded up (one pixel under it and the
+/// window is pushed along again), and none where it named no sensible most.
+fn in_screen_pixels(said: [i32; 4], k: f64) -> [i32; 4] {
+    let scaled = |v: i32, up: bool| {
+        let v = v as f64 * k;
+        (if up { v.ceil() } else { v.floor() }).clamp(1.0, i32::MAX as f64) as i32
+    };
+    let most = |v: i32| if v > 0 { scaled(v, false) } else { i32::MAX };
+    [scaled(said[0], true), scaled(said[1], true), most(said[2]), most(said[3])]
+}
+
+/// No limits: for a part that only moves the window.
+const ANY_SIZE: [i32; 4] = [1, 1, i32::MAX, i32::MAX];
+
+/// How long a step of a drag waits for the window to have taken its new place. The request is posted to the
+/// window (it must not hold up the guest when its program hangs), so without the wait the picture for the
+/// viewers showed the window where it was, and the steps of a drag piled up at a window slow to lay itself
+/// out, which then went on moving after the release.
+const PULL_WAIT: Duration = Duration::from_millis(100);
+
+/// A window held by a part of its frame for a drag: where it was when the drag began, and how far its borders
+/// may size it. Each step puts it where the whole drag so far takes it from there, so a step left out or made
+/// twice changes nothing, and the pointer stays on the spot of the frame it pressed.
+pub struct Pull {
+    h: usize,
+    part: isize,
+    start: [i32; 4],
+    limits: [i32; 4],
+}
+
+impl Pull {
+    /// A drag begins on `part` of the frame of the top-level window `h`, which comes to the front, once. None:
+    /// not a part a window is dragged by (`dragged`); drag in the client area as usual.
+    pub fn begin(h: HWND, part: isize) -> Option<Pull> {
+        dragged([0; 4], part, 0, 0, ANY_SIZE)?;
+        raise(h);
+        Some(Pull { h: h.0 as usize, part, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) } })
     }
-    let moved = unsafe { SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
-    Some(moved.map_err(|e| format!("SetWindowPos: {e}")))
+
+    /// The pointer is (dx, dy) from where the drag began: the window is moved or sized to there (Windows' own
+    /// moving reads the real mouse, which is the user's). A maximized window stays as it is.
+    pub fn to(&self, dx: i32, dy: i32) -> Result<(), String> {
+        let h = HWND(self.h as *mut _);
+        if !unsafe { IsWindow(Some(h)) }.as_bool() {
+            return Err(format!("{}the window that was dragged is gone", crate::windows_list::NOTHING_DONE));
+        }
+        let (was, Some(want)) = (rect(h), dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
+        if state(h) != "normal" || want == was {
+            return Ok(());
+        }
+        let [x, y, w, hgt] = want;
+        unsafe { SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) }.map_err(|e| format!("SetWindowPos: {e}"))?;
+        let asked = Instant::now();
+        while rect(h) == was && asked.elapsed() < PULL_WAIT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+}
+
+/// A left drag that began on the frame of the top-level window `h` and ended (dx, dy) from there, in one step.
+/// None: not the frame's, drag in the client area as usual.
+pub fn frame_drag(h: HWND, part: isize, dx: i32, dy: i32) -> Option<Result<(), String>> {
+    Pull::begin(h, part).map(|held| held.to(dx, dy))
 }
 
 /// The windows in front of `h` that it has to pass to be in front of its own kind, front to back: shown, not
@@ -402,7 +477,7 @@ pub fn act(window: &str, hwnd: Option<u64>, owner: Option<(u32, u64)>, op: Windo
 
 #[cfg(test)]
 mod tests {
-    use super::{button_drawn, dragged, frame_command, near, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
+    use super::{button_drawn, frame_command, near, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
 
     #[test]
     fn a_title_bar_button_is_the_one_drawn_at_the_point() {
@@ -450,21 +525,39 @@ mod tests {
     #[test]
     fn a_drag_on_the_frame_moves_or_sizes_the_window() {
         let at = [100, 100, 800, 600];
+        let dragged = |at, part, dx, dy| super::dragged(at, part, dx, dy, [120, 40, 1000, 700]);
         assert_eq!(dragged(at, 2, 30, -40), Some([130, 60, 800, 600])); // the title bar: moved, same size
         assert_eq!(dragged(at, 11, 50, 99), Some([100, 100, 850, 600])); // right border: only wider
         assert_eq!(dragged(at, 10, 50, 99), Some([150, 100, 750, 600])); // left border: its right edge stays
         assert_eq!(dragged(at, 13, -10, -20), Some([90, 80, 810, 620])); // top-left corner
         assert_eq!(dragged(at, 17, -10, -20), Some([100, 100, 790, 580])); // bottom-right corner
-        // Never smaller than a window can be handled: the dragged edge stops, the other one stays.
+        // Never smaller than the window's least: the dragged edge stops, the other one stays.
         assert_eq!(dragged(at, 10, 5000, 0), Some([780, 100, 120, 600]));
         assert_eq!(dragged(at, 11, -5000, 0), Some([100, 100, 120, 600]));
         assert_eq!(dragged(at, 12, 0, 5000), Some([100, 660, 800, 40]));
         assert_eq!(dragged(at, 15, 0, -5000), Some([100, 100, 800, 40]));
+        // Nor bigger than its most.
+        assert_eq!(dragged(at, 10, -5000, 0), Some([-100, 100, 1000, 600]));
+        assert_eq!(dragged(at, 17, 5000, 5000), Some([100, 100, 1000, 700]));
+        // Moving does not size: a window that is outside its own limits keeps its size.
+        assert_eq!(super::dragged([0, 0, 50, 20], 2, 7, 7, [120, 40, 1000, 700]), Some([7, 7, 50, 20]));
+        assert_eq!(super::dragged([0, 0, 50, 20], 15, 0, 100, [120, 40, 1000, 700]), Some([0, 0, 50, 120]), "only the side that is sized");
         assert!(dragged(at, 2, i32::MAX, i32::MIN).is_some());
         // The client area and the buttons are not dragged this way.
         for part in [1, 8, 9, 20, 0, -1] {
             assert_eq!(dragged(at, part, 10, 10), None, "{part}");
         }
+    }
+
+    #[test]
+    fn a_windows_limits_are_in_screen_pixels() {
+        use super::in_screen_pixels;
+        assert_eq!(in_screen_pixels([320, 240, 2000, 1500], 1.0), [320, 240, 2000, 1500]);
+        // A window drawn scaled answers in its own pixels; its least is never rounded to under what it enforces.
+        assert_eq!(in_screen_pixels([320, 240, 2000, 1500], 1.25), [400, 300, 2500, 1875]);
+        assert_eq!(in_screen_pixels([301, 1, 301, 1], 1.5), [452, 2, 451, 1]);
+        // No sensible most: none. No sensible least: a pixel.
+        assert_eq!(in_screen_pixels([0, -5, 0, -1], 1.0), [1, 1, i32::MAX, i32::MAX]);
     }
 
     #[test]

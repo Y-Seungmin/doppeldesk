@@ -39,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
-use doppel_proto::{Action, Button};
+use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 
@@ -296,8 +296,47 @@ fn done_answers(shown: Option<&doppel_proto::Hold>, now: Option<&doppel_proto::H
     shown.is_some_and(|s| !s.person) && shown == now
 }
 
-/// Button, agent desktop point, window point, double click.
-type Press = (Button, (i32, i32), (i32, i32), bool);
+/// Button, agent desktop point, window point, double click, and for a drag that is passed on while it is made
+/// (`drag_part`) the agent desktop point passed on last.
+type Press = (Button, (i32, i32), (i32, i32), bool, Option<(i32, i32)>);
+
+/// What a pointer move during a left press is of the drag that is passed on while it is made (`DragLive`): its
+/// begin once the press has moved more than a few pixels (`far`: until then it may be a click), then a move for
+/// every new place (`passed`: the one passed on last).
+fn drag_part(passed: Option<(i32, i32)>, far: bool, to: (i32, i32)) -> Option<DragPart> {
+    match passed {
+        None => far.then_some(DragPart::Begin),
+        Some(last) => (to != last).then_some(DragPart::Move),
+    }
+}
+
+/// Add an input to those not sent yet. Typed characters in a row become one type_text. Of a drag that is passed
+/// on while it is made only the latest place waits: the guest takes one batch at a time, and a window taken
+/// through every place the pointer has been would fall behind it.
+fn queue(pending: &mut Vec<Action>, a: Action) {
+    match (&a, pending.last_mut()) {
+        (Action::TypeText { text }, Some(Action::TypeText { text: last })) => last.push_str(text),
+        (Action::DragLive { part: DragPart::Move | DragPart::End, .. }, Some(last @ Action::DragLive { part: DragPart::Move, .. })) => *last = a,
+        _ => pending.push(a),
+    }
+}
+
+/// Input for the agent desktop, sent with the next batch. Asked for control, not given it yet (the guest has not
+/// answered): nothing is passed on.
+fn pass(s: &mut State, a: Action) {
+    if s.ctl.say.acked {
+        queue(&mut s.ctl.pending, a);
+    }
+}
+
+/// The mouse was taken from this window (another one came to the front) while a drag was passed on: its release
+/// will not come here, so the drag ends where it was last. True when one did.
+fn capture_lost(s: &mut State) -> bool {
+    let Some((_, at, _, _, Some(last))) = s.ctl.press else { return false };
+    s.ctl.press = None;
+    pass(s, Action::DragLive { from_x: at.0, from_y: at.1, to_x: last.0, to_y: last.1, part: DragPart::End });
+    true
+}
 
 thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
@@ -459,7 +498,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            WM_CAPTURECHANGED => {
+                // Not while this window's own handling of a press or a release takes or lets go of the mouse
+                // (the state is in use then, and that handling ends the drag itself).
+                STATE.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut()
+                        && let Some(s) = s.as_mut()
+                        && capture_lost(s)
+                    {
+                        control_tick(s);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
                 let used = STATE.with_borrow_mut(|s| {
@@ -665,16 +717,31 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     changed || gliding || ringing || locked || s.action.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() % 1000 < 40)
 }
 
-/// Window pixels -> agent desktop pixels, on the picture only.
-fn to_agent(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
-    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
-    let pr = picture_rect(client(hwnd), f);
+/// A point of the window as a pixel of the agent desktop (`screen`: its size), whose picture is drawn in `pr`.
+/// Off the picture: none, or with `near` the pixel of the picture nearest to it.
+fn on_picture(pr: RECT, screen: (u32, u32), x: i32, y: i32, near: bool) -> Option<(i32, i32)> {
+    if pr.right <= pr.left || pr.bottom <= pr.top {
+        return None;
+    }
+    let (x, y) = if near { (x.clamp(pr.left, pr.right - 1), y.clamp(pr.top, pr.bottom - 1)) } else { (x, y) };
     if x < pr.left || x >= pr.right || y < pr.top || y >= pr.bottom {
         return None;
     }
-    let ax = (x - pr.left) as f64 * live.screen_width as f64 / (pr.right - pr.left).max(1) as f64;
-    let ay = (y - pr.top) as f64 * live.screen_height as f64 / (pr.bottom - pr.top).max(1) as f64;
+    let ax = (x - pr.left) as f64 * screen.0 as f64 / (pr.right - pr.left) as f64;
+    let ay = (y - pr.top) as f64 * screen.1 as f64 / (pr.bottom - pr.top) as f64;
     Some((ax as i32, ay as i32))
+}
+
+/// Window pixels -> agent desktop pixels, on the picture only.
+fn to_agent(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
+    on_picture(picture_rect(client(hwnd), f), (live.screen_width, live.screen_height), x, y, false)
+}
+
+/// The same for a drag that goes on off the picture: it stays at the picture's edge.
+fn to_agent_near(s: &State, hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (f, (_, _, live)) = (s.frame.as_ref()?, s.shown.as_ref()?);
+    on_picture(picture_rect(client(hwnd), f), (live.screen_width, live.screen_height), x, y, true)
 }
 
 fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
@@ -721,18 +788,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     if !s.ctl.on {
         return false;
     }
-    let ctl = |s: &mut State, a: Action| {
-        // Asked for control, not given it yet (the guest has not answered): nothing is passed on.
-        if !s.ctl.say.acked {
-            return;
-        }
-        // Typed characters in a row become one type_text.
-        if let (Action::TypeText { text }, Some(Action::TypeText { text: last })) = (&a, s.ctl.pending.last_mut()) {
-            last.push_str(text);
-        } else {
-            s.ctl.pending.push(a);
-        }
-    };
+    let ctl = pass;
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Some(c) = crate::watch_input::chord(wp.0 as u16, ctrl, shift, alt) {
@@ -772,7 +828,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             let second = again && second_press(s.ctl.clicked.take(), button);
             s.ctl.clicked = None;
             if let Some(at) = to_agent(s, hwnd, x, y) {
-                s.ctl.press = Some((button, at, (x, y), second));
+                s.ctl.press = Some((button, at, (x, y), second, None));
                 unsafe { SetCapture(hwnd) };
             }
             true
@@ -780,10 +836,15 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let _ = unsafe { ReleaseCapture() };
             let (x, y) = point();
-            if let Some((button, at, (x0, y0), double)) = s.ctl.press.take() {
-                // A click is sent on release; a press that moved more than a few pixels is a drag.
-                let action = match to_agent(s, hwnd, x, y) {
-                    Some(to) if (x - x0).abs() + (y - y0).abs() > 4 => {
+            if let Some((button, at, (x0, y0), double, passed)) = s.ctl.press.take() {
+                let action = match (passed, to_agent(s, hwnd, x, y)) {
+                    // A drag that was passed on while it was made ends where the pointer is.
+                    (Some(last), _) => {
+                        let to = to_agent_near(s, hwnd, x, y).unwrap_or(last);
+                        Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part: DragPart::End }
+                    }
+                    // A click is sent on release; a press that moved more than a few pixels is a drag.
+                    (None, Some(to)) if (x - x0).abs() + (y - y0).abs() > 4 => {
                         Action::Drag { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, button }
                     }
                     // The second press of a double click: its first click went out when that was released.
@@ -795,6 +856,19 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 }
                 ctl(s, action);
             }
+            true
+        }
+        WM_MOUSEMOVE => {
+            // A left press that has moved is passed on while it moves, so that a window dragged by its title bar
+            // or border follows the pointer. Only a move with that button down is of the press.
+            let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else { return false };
+            let (x, y) = point();
+            let Some(to) = to_agent_near(s, hwnd, x, y).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
+            let Some(part) = drag_part(passed, (x - x0).abs() + (y - y0).abs() > 4, to) else { return false };
+            if let Some(press) = s.ctl.press.as_mut() {
+                press.4 = Some(to);
+            }
+            ctl(s, Action::DragLive { from_x: at.0, from_y: at.1, to_x: to.0, to_y: to.1, part });
             true
         }
         WM_MOUSEWHEEL => {
@@ -1362,6 +1436,57 @@ mod tests {
         for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
             assert_eq!(frame_len(w, h), None, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn a_drag_is_passed_on_while_it_is_made() {
+        // Until the press has moved more than a few pixels it may be a click: nothing is passed on.
+        assert_eq!(drag_part(None, false, (10, 10)), None);
+        assert_eq!(drag_part(None, true, (10, 10)), Some(DragPart::Begin));
+        // Then every new place, and no place twice.
+        assert_eq!(drag_part(Some((10, 10)), true, (11, 10)), Some(DragPart::Move));
+        assert_eq!(drag_part(Some((10, 10)), false, (10, 10)), None);
+        // Back near where it began it is still that drag.
+        assert_eq!(drag_part(Some((10, 10)), false, (3, 3)), Some(DragPart::Move));
+    }
+
+    #[test]
+    fn only_the_latest_place_of_a_drag_waits_to_be_sent() {
+        let part = |part, to| Action::DragLive { from_x: 5, from_y: 5, to_x: to, to_y: 0, part };
+        let mut pending = vec![];
+        for a in [part(DragPart::Begin, 10), part(DragPart::Move, 11), part(DragPart::Move, 12), part(DragPart::Move, 13)] {
+            queue(&mut pending, a);
+        }
+        // The begin is never dropped: without it the guest holds no window.
+        assert_eq!(pending, [part(DragPart::Begin, 10), part(DragPart::Move, 13)]);
+        // The end stands for a place before it that was not sent; then the drag is over.
+        queue(&mut pending, part(DragPart::End, 14));
+        assert_eq!(pending, [part(DragPart::Begin, 10), part(DragPart::End, 14)]);
+        queue(&mut pending, part(DragPart::Begin, 20));
+        queue(&mut pending, part(DragPart::End, 21));
+        assert_eq!(pending.len(), 4, "an end and a begin are each sent");
+        // Other input between is kept in its place, and typed characters still join.
+        let mut pending = vec![part(DragPart::Move, 1)];
+        for a in [Action::Key { keys: "esc".into() }, part(DragPart::Move, 2), Action::TypeText { text: "a".into() }, Action::TypeText { text: "b".into() }] {
+            queue(&mut pending, a);
+        }
+        assert_eq!(pending, [part(DragPart::Move, 1), Action::Key { keys: "esc".into() }, part(DragPart::Move, 2), Action::TypeText { text: "ab".into() }]);
+    }
+
+    #[test]
+    fn a_drag_off_the_picture_stays_at_its_edge() {
+        // The picture of a 2000 x 1000 desktop, drawn at half its size from (10, 20).
+        let (pr, screen) = (RECT { left: 10, top: 20, right: 1010, bottom: 520 }, (2000, 1000));
+        assert_eq!(on_picture(pr, screen, 10, 20, false), Some((0, 0)));
+        assert_eq!(on_picture(pr, screen, 510, 270, false), Some((1000, 500)));
+        assert_eq!(on_picture(pr, screen, 1010, 270, false), None);
+        assert_eq!(on_picture(pr, screen, 9, 270, false), None);
+        // A drag that leaves the picture: the last pixel of the desktop on that side, never one outside it.
+        assert_eq!(on_picture(pr, screen, 5000, 270, true), Some((1998, 500)));
+        assert_eq!(on_picture(pr, screen, -40, -40, true), Some((0, 0)));
+        assert_eq!(on_picture(pr, screen, 510, 9000, true), Some((1000, 998)));
+        // No room for the picture: nowhere.
+        assert_eq!(on_picture(RECT { left: 10, top: 20, right: 10, bottom: 20 }, screen, 10, 20, true), None);
     }
 
     #[test]

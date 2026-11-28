@@ -333,6 +333,50 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
     Ok(note)
 }
 
+/// A drag that is passed on while it is made (`Action::DragLive`): where its press was, and the window it holds
+/// by its frame; none for a drag anywhere else, which is made whole when it ends.
+type Pulled = ((i32, i32), Option<crate::window_ctl::Pull>);
+static PULL: Mutex<Option<Pulled>> = Mutex::new(None);
+
+/// No drag is being made any more: other input came.
+pub fn forget_pull() {
+    *PULL.lock().unwrap() = None;
+}
+
+/// One part of a left drag a person makes at a viewer (`Action::DragLive`). Begun on a window's title bar or
+/// border, the window follows each part (`window_ctl::Pull`): one step when the drag is over looked like the
+/// window had not moved, then jumped (said in the second test together, 2026-11-28). Begun anywhere else, the
+/// drag is made at its end, as `drag` makes it: a control gets its press and moves at once there.
+/// A part of a drag that was not begun (its begin found no window, other input came between) does nothing.
+pub fn drag_live(from: (i32, i32), to: (i32, i32), part: doppel_proto::DragPart) -> Result<(), String> {
+    use doppel_proto::DragPart;
+    let mut pull = PULL.lock().unwrap();
+    if part == DragPart::Begin {
+        *pull = None;
+        let (target, _) = at_point(from.0, from.1).ok_or_else(|| format!("no window at {},{}", from.0, from.1))?;
+        // As in `drag`: a window that a modal dialog blocks is not dragged by its frame either.
+        if let Some(why) = crate::windows_list::click_blocked(target) {
+            return Err(why.replacen("nothing was clicked", "nothing was dragged", 1));
+        }
+        *LAST_CLICK.lock().unwrap() = target.0 as usize;
+        *pull = Some((from, crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1))));
+    }
+    let Some((_, window)) = pull.as_ref().filter(|(began, _)| *began == from) else {
+        *pull = None;
+        return Err(format!("{}no drag from {},{} is being made", crate::windows_list::NOTHING_DONE, from.0, from.1));
+    };
+    let stepped = window.as_ref().map(|held| held.to(to.0 - from.0, to.1 - from.1));
+    if part == DragPart::End || matches!(stepped, Some(Err(_))) {
+        *pull = None;
+    }
+    drop(pull);
+    match stepped {
+        Some(done) => done,
+        None if part == DragPart::End => drag(from, to, Button::Left),
+        None => Ok(()),
+    }
+}
+
 /// Press on the control under the start point, then moves and the release all to that control, in its client
 /// coordinates (which may leave it), as a real drag does once the control holds the mouse capture. Pointer drags
 /// work this way (sliders, canvases, selection); OLE drag and drop between windows reads the real mouse and does not.

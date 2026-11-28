@@ -56,7 +56,12 @@ def key(h, vk):
 
 def window_point(h, mb, ax, ay):
     """Agent desktop pixel -> watch window client pixel, as the window lays out the picture."""
-    live = json.load(open(os.path.join(mb, "live-jpeg.json")))
+    for _ in range(50):  # the guest replaces the file with each picture: it may be gone or half there for a moment
+        try:
+            live = json.load(open(os.path.join(mb, "live-jpeg.json")))
+            break
+        except (OSError, ValueError):
+            time.sleep(0.01)
     r = w.RECT(); u.GetClientRect(h, ctypes.byref(r))
     aw, ah = r.right, r.bottom - BAR
     k = min(aw / live["width"], ah / live["height"])
@@ -79,6 +84,17 @@ foreach ($kind in 'plain', 'password', 'readonly') {
   if ($kind -eq 'password') { $t.UseSystemPasswordChar = $true }
   if ($kind -eq 'readonly') { $t.ReadOnly = $true }
   $f.Controls.Add($t) }
+[void]$f.ShowDialog()"""
+# A window that writes down where it is each time it is moved or sized, and each press and release in it.
+PULL_FORM = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'dd pull'; $f.StartPosition = 'Manual'
+$f.Location = New-Object Drawing.Point(700, 300); $f.Size = New-Object Drawing.Size(600, 400)
+$f.MinimumSize = New-Object Drawing.Size(320, 240)
+$log = '%s'
+$say = { param($what, $a, $b, $c, $d) [IO.File]::AppendAllText($log, "$what $a $b $c $d`n") }
+$at = { & $say at $f.Left $f.Top $f.Width $f.Height }
+$f.Add_Move($at); $f.Add_Resize($at); $f.Add_Shown($at)
+$f.Add_MouseDown({ & $say down $_.X $_.Y 0 0 }); $f.Add_MouseUp({ & $say up $_.X $_.Y 0 0 })
 [void]$f.ShowDialog()"""
 
 c = Client("watch-control")
@@ -245,6 +261,64 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     check("small wheel steps add up to a scroll", re.search(r" y([1-9]\d*) ", got), got[:80])
     check("an emoji typed as two units arrives whole", "v[a\U0001F600b]" in got, got[:80])
     c.call("window", action="close", window="in page")
+
+    # A window dragged by its title bar or border follows the pointer while the drag is made, not in one jump at
+    # the release (said in the second test together, 2026-11-28). The window writes down each place it is put
+    # in, in its own pixels (it is drawn scaled: `k` screen pixels to one of its own).
+    log = os.path.join(work, "pull.log")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", PULL_FORM % log])
+    rect_of = lambda: next((x for x in json.loads(c.call("list_windows")[0]["content"][0]["text"]) if x["title"] == "dd pull"), None)
+    wait(rect_of, 30)
+    c.call("window", action="front", window="dd pull")
+    time.sleep(0.5)
+    pw = rect_of()
+    said = lambda kind: [tuple(map(int, l.split()[1:])) for l in open(log).read().splitlines() if l.split()[:1] == [kind]]
+    k = pw["w"] / said("at")[-1][2]
+
+    def pull(a, d, steps=10):
+        """A person's drag on the agent desktop from a by d, as the window gets it: a press, moves with the
+        button down, a rest, the release. How many places the dragged window had been put in before the release."""
+        x, y = window_point(h, mb, *a)
+        before = len(said("at"))
+        u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(x, y))
+        for i in range(1, steps + 1):
+            x, y = window_point(h, mb, a[0] + d[0] * i // steps, a[1] + d[1] * i // steps)
+            u.PostMessageW(h, 0x200, 1, lparam(x, y)); time.sleep(0.06)  # WM_MOUSEMOVE, MK_LBUTTON
+        time.sleep(0.6)
+        held = len(set(said("at")[before:]))
+        u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(x, y))
+        time.sleep(0.6)
+        return held
+
+    near = lambda got, want: all(abs(g - w) <= 6 for g, w in zip(got, want))
+    x0, y0, w0, h0 = said("at")[-1]
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.2)
+    held = pull((pw["x"] + pw["w"] // 3, pw["y"] + 20), (200, 120))
+    x1, y1, w1, h1 = at1 = said("at")[-1]
+    check("a window dragged by its title bar follows while the button is held", held >= 3 and near(at1, (x0 + 200 / k, y0 + 120 / k, w0, h0)),
+          "%d places before the release, then %s (was %s)" % (held, at1, (x0, y0, w0, h0)))
+    held = pull((pw["x"] + 200 + pw["w"] - 3, pw["y"] + 120 + pw["h"] // 2), (80, 0))
+    x2, y2, w2, h2 = at2 = said("at")[-1]
+    check("... and one dragged by its right border is sized while the button is held", held >= 3 and near(at2, (x1, y1, w1 + 80 / k, h1)), "%d sizes before the release, then %s" % (held, at2))
+    # By its left border past the least it can be: it stops there, and its right edge stays where it was.
+    pull((pw["x"] + 200 + 3, pw["y"] + 120 + pw["h"] // 2), (600, 0))
+    x3, y3, w3, h3 = at3 = said("at")[-1]
+    check("... and one sized past its least width stops there, its other edge in place", w3 == 320 and abs(x3 + w3 - x2 - w2) <= 2 and (y3, h3) == (y2, h2), "%s after %s" % (at3, at2))
+    # A drag that begins inside a window is made when it ends, as before: one press, one release, the window stays.
+    presses = len(said("down"))
+    cx, cy = round(x3 * k) + 100, round(y3 * k) + 250
+    pull((cx, cy), (150, 80))
+    down, up = said("down")[presses:], said("up")
+    check("... and a drag inside a window is a press there and a release where it ends, the window in place",
+          len(down) == 1 and up and near((up[-1][0] - down[0][0], up[-1][1] - down[0][1]), (150 / k, 80 / k)) and said("at")[-1] == at3,
+          "down %s up %s, window %s" % (down, up[-1:], said("at")[-1]))
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.0)
+    c.call("hand_off")
+    now = rect_of()
+    check("... and the agent finds the window where the person left it", now and near((now["x"], now["y"], now["w"], now["h"]), [round(v * k) for v in at3]), str(now))
+    c.call("window", action="close", window="dd pull")
 
     # The agent asks: the window's "done" button (right end of the status line) hands back without taking control.
     c.call("key", keys="shift")  # the agent acted: the note about the person's turn is used up

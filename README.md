@@ -22,7 +22,8 @@ frames a second), a pointer that glides to wherever the agent clicks, with a rin
 bottom saying what it just did ("clicked "Save"", "typed ..."). The pointer and the agent's name tag take the
 agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
 corner brackets close in on what it is about to click. **Ctrl+]** takes control: your clicks, drags, the wheel and
-your keys in the window go to the agent desktop (a frame round the picture shows it), until Ctrl+] again. Use it for
+your keys in the window go to the agent desktop (a frame round the picture shows it), until Ctrl+] again. A window
+you drag by its title bar or border follows your pointer; a drag inside a window is made when you let go. Use it for
 what the agent leaves to you, such as a sign-in or a "are you a robot" check.
 
 The agent and you take turns. While you are in control the agent is stopped: every tool of its is refused and it
