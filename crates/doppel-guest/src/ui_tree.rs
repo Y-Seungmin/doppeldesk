@@ -255,8 +255,7 @@ struct Node {
     name: String,
     id: String,
     value: Option<String>,
-    /// A box that hides what it holds (`refs::keeps_secret`, or `refs::masked`): its value is not told, the line
-    /// says why.
+    /// A box that hides what it holds (`refs::keeps_secret`): its value is not told, the line says why.
     password: bool,
     disabled: bool,
     offscreen: bool,
@@ -286,7 +285,6 @@ impl Node {
                 {
                     n.value = Some(v.to_string());
                 }
-                n.hide_masked();
                 n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
                 n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
                 n.rect = el.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
@@ -325,7 +323,7 @@ impl Node {
                 .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
                 .and_then(|v| windows::core::BSTR::try_from(&v).ok())
                 .map(|b| b.to_string());
-            let mut n = Node {
+            Node {
                 role: role.unwrap_or("Unknown"),
                 name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
                 id: el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default(),
@@ -334,21 +332,12 @@ impl Node {
                 disabled: el.CachedIsEnabled().is_ok_and(|b| !b.as_bool()),
                 offscreen: el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
                 rect: el.CachedBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
-            };
-            n.hide_masked();
-            n
+            }
         }
     }
 
     fn is_empty_container(&self) -> bool {
         matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none() && !self.password
-    }
-
-    /// An edit box whose value is mask characters only is shown as a password box (`refs::masked`).
-    fn hide_masked(&mut self) {
-        if self.role == "Edit" && self.value.as_deref().is_some_and(crate::refs::masked) {
-            (self.value, self.password) = (None, true);
-        }
     }
 
     /// `needle` is already lower case.
@@ -1089,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn a_password_box_is_a_line_that_says_so_and_a_value_of_mask_characters_is_one() {
+    fn a_password_box_is_a_line_that_says_so() {
         let mut f = Fake::new(node("Window", "W", ""));
         f.add(0, Node { value: Some("plain".into()), ..node("Edit", "user", "") });
         // A password box: marked, no value. One with no name is still a line (it does not fold away).
@@ -1097,16 +1086,6 @@ mod tests {
         f.add(0, Node { password: true, ..node("Custom", "", "") });
         let t = walk(&f, 6, false);
         assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"plain\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n");
-        // An edit box that reads as dots is shown as a password box; other text, or another kind of control, stays.
-        let mut dots = Node { value: Some("\u{2022}\u{2022}\u{2022}".into()), ..node("Edit", "pin", "") };
-        dots.hide_masked();
-        assert_eq!(dots.line(), "Edit \"pin\" password");
-        let mut mixed = Node { value: Some("a\u{2022}".into()), ..node("Edit", "x", "") };
-        mixed.hide_masked();
-        assert_eq!(mixed.value.as_deref(), Some("a\u{2022}"));
-        let mut text = Node { value: Some("***".into()), ..node("Text", "stars", "") };
-        text.hide_masked();
-        assert_eq!(text.value.as_deref(), Some("***"));
     }
 
     /// Visible group A, offscreen group B, onscreen button C inside B.

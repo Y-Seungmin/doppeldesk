@@ -52,9 +52,10 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
   GitHub build provenance attestation, which says the zip was built by this repository's workflow:
   `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
-  custom-drawn programs) may ignore the agent's clicks and keys; dragging something from one window into another
-  (OLE drag and drop); Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on
-  Windows 11 Pro only, not yet on Windows Home.
+  custom-drawn programs) may ignore the agent's clicks and keys, and a game that draws with OpenGL may come out
+  black in screenshots (seen with one); dragging something from one window into another (OLE drag and drop);
+  Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro only,
+  not yet on Windows Home.
 
 ## Watching the agent
 
@@ -174,9 +175,11 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
 
 `session_start`, `session_stop`, `screenshot`, `click` (at a point, or by `ref` from `ui_tree`), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
 
-A password box's value is never read: `ui_tree` shows such a box as `password` with no `value=` (not whether it is
+A password box's value is never told: `ui_tree` shows such a box as `password` with no `value=` (not whether it is
 empty, not how long it is), and no reply says what it reads after `type_text` or `set_value`. A `screenshot` shows
-what the screen shows (the dots).
+what the screen shows (the dots). A box whose program does not say it is a password box (UI Automation's
+IsPassword, or a Win32 edit box's ES_PASSWORD style) is not known as one: what it gives, such as one dot per
+character, shows as its value.
 
 ## Layout
 

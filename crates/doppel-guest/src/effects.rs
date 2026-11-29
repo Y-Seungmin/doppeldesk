@@ -218,8 +218,7 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
                 .ok()
                 .filter(|_| !secret)
                 .and_then(|p| p.CurrentValue().ok())
-                .map(|v| v.to_string())
-                .filter(|v| !crate::refs::masked(v)),
+                .map(|v| v.to_string()),
             // A number a password box holds (a PIN given as a range) is not told either.
             range: {
                 use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};

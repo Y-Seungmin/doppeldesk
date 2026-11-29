@@ -307,11 +307,6 @@ pub(crate) fn secret(el: &IUIAutomationElement, has_value: bool) -> bool {
     keeps_secret(edit, by_style, by_uia.or((!has_value).then_some(false)))
 }
 
-/// A value made of mask characters only (what a page's password field gives: one dot per character). An edit box
-/// that reads so is taken for a password box whatever it says of itself: neither the dots nor their number is told.
-pub(crate) fn masked(v: &str) -> bool {
-    !v.is_empty() && v.chars().all(|c| matches!(c, '\u{2022}' | '\u{25CF}' | '*'))
-}
 
 /// A window that is a standard edit box with ES_PASSWORD (the bit means something else in another class).
 pub(crate) fn password_edit(h: HWND) -> bool {
@@ -540,10 +535,6 @@ mod tests {
         assert!(!keeps_secret(true, false, Some(false)));
         assert!(keeps_secret(false, false, Some(true)));
         assert!(!keeps_secret(false, false, None) && !keeps_secret(false, false, Some(false)));
-        // Mask characters only: taken for a password box's value. Anything else in it, or nothing: not.
-        use super::masked;
-        assert!(masked("\u{2022}\u{2022}\u{2022}") && masked("\u{25CF}") && masked("****"));
-        assert!(!masked("") && !masked("a\u{2022}") && !masked("** note"));
     }
 
     #[test]
