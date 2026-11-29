@@ -307,14 +307,10 @@ pub(crate) fn secret(el: &IUIAutomationElement, has_value: bool) -> bool {
     keeps_secret(edit, by_style, by_uia.or((!has_value).then_some(false)))
 }
 
-/// What `read` gives of `el`, kept only when `el` was no password box before it was read and is none after (it may
-/// become one at any time): Err when it was one at either moment.
-pub(crate) fn unless_secret(el: &IUIAutomationElement, read: impl FnOnce() -> Option<String>) -> Result<Option<String>, ()> {
-    if secret(el, true) {
-        return Err(());
-    }
-    let v = read();
-    if secret(el, true) { Err(()) } else { Ok(v) }
+/// A value made of mask characters only (what a page's password field gives: one dot per character). An edit box
+/// that reads so is taken for a password box whatever it says of itself: neither the dots nor their number is told.
+pub(crate) fn masked(v: &str) -> bool {
+    !v.is_empty() && v.chars().all(|c| matches!(c, '\u{2022}' | '\u{25CF}' | '*'))
 }
 
 /// A window that is a standard edit box with ES_PASSWORD (the bit means something else in another class).
@@ -343,21 +339,18 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
-        // What a password box holds is not read back, here or by ui_tree: asked before anything is written.
-        // Asked before anything is written, and again after (the write may have made it one).
-        let was = secret(el, true);
-        let secret_now = || was || secret(el, true);
+        // Whether it is a password box is asked once, for the words of the reply. No reply of set_value says what
+        // a box holds, of any box: what is read back is only compared with the value given.
+        let secret = secret(el, true);
         if let Some(edit) = win32_edit(el) {
-            return replace_text(r, edit, value, &secret_now);
+            return replace_text(r, edit, value, secret);
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
-        // Chromium and others report the new value a moment later, so an old read-back is not a failure.
-        let read = if secret_now() { Err(()) } else { unless_secret(el, || p.CurrentValue().ok().map(|b| b.to_string())) };
-        let Ok(now) = read else {
+        if secret {
             return Ok("value set (a password box cannot be read back)".into());
-        };
-        // Not read (the control did not answer) is not read back.
-        Ok(if now.as_deref() == Some(value) {
+        }
+        // Chromium and others report the new value a moment later, so an old read-back is not a failure.
+        Ok(if p.CurrentValue().is_ok_and(|now| now == value) {
             "value set and read back".into()
         } else {
             "value set (the control had not reported it yet; ui_tree shows it once the app updates)".into()
@@ -404,7 +397,7 @@ fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
 /// What it promises: what is refused is refused before the box is touched (disabled, behind a modal, NUL, longer than
 /// the box takes), and the reply quotes the last read of the box. It does not put an old text back when the result
 /// differs: a put-back can itself time out or be changed again by the app, so the reply says what the box holds.
-fn replace_text(r: &str, edit: HWND, value: &str, secret: &dyn Fn() -> bool) -> Result<String, String> {
+fn replace_text(r: &str, edit: HWND, value: &str, secret: bool) -> Result<String, String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
     const EM_SETSEL: u32 = 0x00B1;
@@ -471,42 +464,22 @@ fn replace_text(r: &str, edit: HWND, value: &str, secret: &dyn Fn() -> bool) -> 
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can
     // A password box does not give its text to another program, and one that would (`secret`: it is one by
     // what UI Automation says of it, not by its style) is not asked: nothing is read back.
-    let hidden = || secret() || unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0;
-    if hidden() {
+    if secret || unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {
         return Ok("value set (a password box cannot be read back)".into());
     }
+    // Read back to compare, never to be told: nothing of what the box holds (not its length) is in the reply.
     let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(after)?;
-    if len > MAX_READ {
-        // Its length is told only of a box that is no password box (it may have become one when asked).
-        if hidden() {
-            return Ok("value set (a password box cannot be read back)".into());
-        }
-        return Err(format!("{r}: the box reports {len} characters after the change, too many to read back; check it"));
-    }
-    // Asked again before the text is asked for, and before anything is said of how the reading went.
-    if hidden() {
-        return Ok("value set (a password box cannot be read back)".into());
-    }
-    let mut buf = vec![0u16; len + 1];
+    let mut buf = vec![0u16; len.min(MAX_READ) + 1];
     let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(after)?;
-    let held = n == len && send(WM_GETTEXTLENGTH, 0, 0) == Some(len);
-    if hidden() {
-        return Ok("value set (a password box cannot be read back)".into());
-    }
     // The whole text only if the length held while it was read (an app may still be changing it).
-    if !held {
-        return Err(format!("{r}: the box's text kept changing while it was read back; check it with ui_tree before going on"));
+    if len > MAX_READ || n != len || send(WM_GETTEXTLENGTH, 0, 0) != Some(len) {
+        return Err(format!("{r}: the box could not be read back whole; check it with ui_tree before going on"));
     }
-    let now = String::from_utf16_lossy(&buf[..len]);
-    // What was read is told only of a box that was no password box all the while.
-    if hidden() {
-        return Ok("value set (a password box cannot be read back)".into());
-    }
-    if now == value {
+    if String::from_utf16_lossy(&buf[..len]) == value {
         Ok("value set and read back".into())
     } else {
-        // Not what was asked (the box or its app changed it, e.g. to capitals): say what it holds; nothing is undone.
-        Err(format!("{r}: the box now holds {now:?}, not the value given; it was not changed back"))
+        // Not what was asked (the box or its app changed it, e.g. to capitals); nothing is undone.
+        Err(format!("{r}: the box now holds something else than the value given (ui_tree shows it); it was not changed back"))
     }
 }
 
@@ -567,6 +540,10 @@ mod tests {
         assert!(!keeps_secret(true, false, Some(false)));
         assert!(keeps_secret(false, false, Some(true)));
         assert!(!keeps_secret(false, false, None) && !keeps_secret(false, false, Some(false)));
+        // Mask characters only: taken for a password box's value. Anything else in it, or nothing: not.
+        use super::masked;
+        assert!(masked("\u{2022}\u{2022}\u{2022}") && masked("\u{25CF}") && masked("****"));
+        assert!(!masked("") && !masked("a\u{2022}") && !masked("** note"));
     }
 
     #[test]

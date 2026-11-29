@@ -255,11 +255,9 @@ struct Node {
     name: String,
     id: String,
     value: Option<String>,
-    /// A box that hides what it holds (`refs::keeps_secret`): its value is not read, the line says why.
+    /// A box that hides what it holds (`refs::keeps_secret`, or `refs::masked`): its value is not told, the line
+    /// says why.
     password: bool,
-    /// It has a value that was not asked for yet (a copy of a window is made without the values, so that no
-    /// password box is asked for its own): `TreeSource::value` reads it for a line that is written.
-    value_later: bool,
     disabled: bool,
     offscreen: bool,
     rect: Option<(i32, i32, i32, i32)>,
@@ -277,12 +275,18 @@ impl Node {
                 ..Default::default()
             };
             if full {
-                // Whether it hides what it holds is asked first: a password box says "password" with or without
-                // anything in it, and nothing of what is in it.
-                // The value itself is read for a line that is written (`value_later`), as from a cached copy.
-                let has_value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok();
-                n.password = crate::refs::secret(el, has_value);
-                n.value_later = has_value && !n.password;
+                // Judged once, before the value is read: a password box says "password" with or without anything
+                // in it, and nothing of what is in it.
+                let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
+                n.password = crate::refs::secret(el, p.is_some());
+                if !n.password
+                    && let Some(p) = p
+                    && let Ok(v) = p.CurrentValue()
+                    && !v.is_empty()
+                {
+                    n.value = Some(v.to_string());
+                }
+                n.hide_masked();
                 n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
                 n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
                 n.rect = el.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
@@ -292,7 +296,8 @@ impl Node {
     }
 
     /// The same as read(el, true), from the element's cached properties (see `cache_request`): no cross-process
-    /// call. The value is not among them: `value_later`.
+    /// call. The value comes in the same copy as what the control says of itself, and is judged with it: a password
+    /// box's is dropped here, before anything is made of it.
     unsafe fn read_cached(el: &IUIAutomationElement) -> Node {
         unsafe {
             use windows::Win32::System::Variant::VT_BOOL;
@@ -314,22 +319,36 @@ impl Node {
                 let by_style = own.is_some_and(|h| crate::refs::password_edit(HWND(h.0)));
                 crate::refs::keeps_secret(edit, by_style, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
             };
-            Node {
+            let value = el
+                .GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true)
+                .ok()
+                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
+                .and_then(|v| windows::core::BSTR::try_from(&v).ok())
+                .map(|b| b.to_string());
+            let mut n = Node {
                 role: role.unwrap_or("Unknown"),
                 name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
                 id: el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default(),
-                value: None,
+                value: value.filter(|v| !password && !v.is_empty()),
                 password,
-                value_later: has_value && !password,
                 disabled: el.CachedIsEnabled().is_ok_and(|b| !b.as_bool()),
                 offscreen: el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
                 rect: el.CachedBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
-            }
+            };
+            n.hide_masked();
+            n
         }
     }
 
     fn is_empty_container(&self) -> bool {
-        matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none() && !self.value_later && !self.password
+        matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none() && !self.password
+    }
+
+    /// An edit box whose value is mask characters only is shown as a password box (`refs::masked`).
+    fn hide_masked(&mut self) {
+        if self.role == "Edit" && self.value.as_deref().is_some_and(crate::refs::masked) {
+            (self.value, self.password) = (None, true);
+        }
     }
 
     /// `needle` is already lower case.
@@ -378,11 +397,6 @@ trait TreeSource {
     /// Role, name and id at least (what `find` matches and paths show); read() when that costs nothing more.
     fn brief(&self, el: &Self::El) -> Node {
         self.read(el)
-    }
-    /// The value of a control that read() left for later (`Node::value_later`); None: it has none, or an empty one.
-    /// Err: it turned out to be a password box (nothing of it is told; its line says so).
-    fn value(&self, _el: &Self::El) -> Result<Option<String>, ()> {
-        Ok(None)
     }
     fn first_child(&self, el: &Self::El) -> Option<Self::El>;
     fn next_sibling(&self, el: &Self::El) -> Option<Self::El>;
@@ -470,8 +484,8 @@ fn cache_request(uia: &IUIAutomation, view: &IUIAutomationCondition) -> Option<I
             UIA_ControlTypePropertyId,
             UIA_NamePropertyId,
             UIA_AutomationIdPropertyId,
-            // Not the values: asking for them would ask every password box for its own before it is known to
-            // be one. Whether there is one to ask for, and whether the control is a password box.
+            // The value, and in the same copy what decides whether it may be told (`Node::read_cached`).
+            UIA_ValueValuePropertyId,
             UIA_IsValuePatternAvailablePropertyId,
             UIA_IsPasswordPropertyId,
             UIA_NativeWindowHandlePropertyId,
@@ -495,19 +509,6 @@ impl TreeSource for UiaSource {
             UEl::Cached(e, _) => unsafe { Node::read_cached(e) },
             UEl::Live(e, _) => unsafe { Node::read(e, true) },
         }
-    }
-
-    fn value(&self, el: &UEl) -> Result<Option<String>, ()> {
-        let (UEl::Cached(e, _) | UEl::Live(e, _)) = el;
-        // Asked of the control as it is now, not of the copy: it may have become a password box since.
-        crate::refs::unless_secret(e, || {
-            unsafe { e.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true) }
-                .ok()
-                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
-                .and_then(|v| windows::core::BSTR::try_from(&v).ok())
-                .map(|b| b.to_string())
-        })
-        .map(|v| v.filter(|v| !v.is_empty()))
     }
 
     fn brief(&self, el: &UEl) -> Node {
@@ -713,18 +714,7 @@ impl TreeWalk {
         self.saw_document |= n.role == "Document";
         // A link's value is its URL: long, and rarely what the agent needs from a whole tree (find still shows it).
         if n.role == "Hyperlink" {
-            (n.value, n.value_later) = (None, false);
-        }
-        // A value left for later is read now, unless the control gets no line whatever it holds (offscreen and
-        // not asked for). A nameless container is asked all the same: whether it has a value decides whether it
-        // folds away (its children take its place) or is left out (they go one level down).
-        let nameless_box = matches!(n.role, "Pane" | "Group" | "Custom") && n.name.is_empty() && n.id.is_empty();
-        let unseen = real > 0 && n.offscreen && !self.offscreen && !nameless_box;
-        if std::mem::take(&mut n.value_later) && !unseen {
-            match s.value(el) {
-                Ok(v) => n.value = v,
-                Err(()) => n.password = true,
-            }
+            n.value = None;
         }
         // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
         // window itself always shows.
@@ -963,13 +953,7 @@ impl FindWalk {
                 self.truncated = true;
                 return;
             }
-            let mut full = s.read(el);
-            if std::mem::take(&mut full.value_later) {
-                match s.value(el) {
-                    Ok(v) => full.value = v,
-                    Err(()) => full.password = true,
-                }
-            }
+            let full = s.read(el);
             let r = s.add_ref(el);
             let _ = write!(self.out, "{r} {}", full.line());
             if !self.path.is_empty() {
@@ -1051,13 +1035,11 @@ mod tests {
     struct Fake {
         nodes: Vec<(Node, Option<usize>, Vec<usize>)>,
         siblings: std::cell::Cell<usize>,
-        /// Values asked for after read().
-        asked: std::cell::Cell<usize>,
     }
 
     impl Fake {
         fn new(root: Node) -> Fake {
-            Fake { nodes: vec![(root, None, Vec::new())], siblings: std::cell::Cell::new(0), asked: std::cell::Cell::new(0) }
+            Fake { nodes: vec![(root, None, Vec::new())], siblings: std::cell::Cell::new(0) }
         }
         fn add(&mut self, parent: usize, n: Node) -> usize {
             self.nodes.push((n, Some(parent), Vec::new()));
@@ -1074,15 +1056,7 @@ mod tests {
         type El = usize;
         fn read(&self, el: &usize) -> Node {
             let n = &self.nodes[*el].0;
-            Node { role: n.role, name: n.name.clone(), id: n.id.clone(), value: n.value.clone(), offscreen: n.offscreen, password: n.password, value_later: n.value_later, ..Default::default() }
-        }
-        fn value(&self, el: &usize) -> Result<Option<String>, ()> {
-            self.asked.set(self.asked.get() + 1);
-            match self.nodes[*el].0.name.as_str() {
-                "turns secret" => Err(()),
-                "" => Ok(Some("box value".into())),
-                _ => Ok(Some("read late".into())),
-            }
+            Node { role: n.role, name: n.name.clone(), id: n.id.clone(), value: n.value.clone(), offscreen: n.offscreen, password: n.password, ..Default::default() }
         }
         fn first_child(&self, el: &usize) -> Option<usize> {
             self.nodes[*el].2.first().copied()
@@ -1115,30 +1089,24 @@ mod tests {
     }
 
     #[test]
-    fn a_value_left_for_later_is_asked_for_a_line_that_is_written_and_never_of_a_password_box() {
+    fn a_password_box_is_a_line_that_says_so_and_a_value_of_mask_characters_is_one() {
         let mut f = Fake::new(node("Window", "W", ""));
-        f.add(0, Node { value_later: true, ..node("Edit", "user", "") });
-        // A password box: marked, not asked. One with no name is still a line (it does not fold away).
+        f.add(0, Node { value: Some("plain".into()), ..node("Edit", "user", "") });
+        // A password box: marked, no value. One with no name is still a line (it does not fold away).
         f.add(0, Node { password: true, ..node("Edit", "secret", "") });
         f.add(0, Node { password: true, ..node("Custom", "", "") });
-        // Offscreen and left out: not asked, a named container either. A link: its value is not shown in a tree.
-        f.add(0, Node { value_later: true, ..Fake::off("Edit", "far") });
-        f.add(0, Node { value_later: true, ..Fake::off("Custom", "far box") });
-        f.add(0, Node { value_later: true, ..node("Hyperlink", "more", "") });
-        // One that became a password box when its value was asked: marked so.
-        f.add(0, Node { value_later: true, ..node("Edit", "turns secret", "") });
-        // A nameless container offscreen with a value: asked (it is left out, not folded), its child a level down.
-        let boxed = f.add(0, Node { value_later: true, ..Fake::off("Custom", "") });
-        f.add(boxed, node("Button", "inside", ""));
         let t = walk(&f, 6, false);
-        assert_eq!(
-            t.out,
-            "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"read late\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n  @1.6 Hyperlink \"more\"\n  @1.7 Edit \"turns secret\" password\n  @1.9 Button \"inside\"\n"
-        );
-        assert_eq!((f.asked.get(), t.left_out), (3, 3));
-        // At depth 1 the child of the left-out box is past the depth either way.
-        let t = walk(&f, 1, false);
-        assert!(!t.out.contains("inside") && t.out.contains("..."), "{}", t.out);
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"plain\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n");
+        // An edit box that reads as dots is shown as a password box; other text, or another kind of control, stays.
+        let mut dots = Node { value: Some("\u{2022}\u{2022}\u{2022}".into()), ..node("Edit", "pin", "") };
+        dots.hide_masked();
+        assert_eq!(dots.line(), "Edit \"pin\" password");
+        let mut mixed = Node { value: Some("a\u{2022}".into()), ..node("Edit", "x", "") };
+        mixed.hide_masked();
+        assert_eq!(mixed.value.as_deref(), Some("a\u{2022}"));
+        let mut text = Node { value: Some("***".into()), ..node("Text", "stars", "") };
+        text.hide_masked();
+        assert_eq!(text.value.as_deref(), Some("***"));
     }
 
     /// Visible group A, offscreen group B, onscreen button C inside B.

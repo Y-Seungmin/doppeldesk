@@ -208,19 +208,26 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
         // UI Automation's default (false, ""), which must not read as a change.
         let name = given(UIA_NamePropertyId).filter(|v| v.vt() == VT_BSTR).and_then(|v| windows::core::BSTR::try_from(&v).ok()).map(|b| b.to_string());
         let enabled = given(UIA_IsEnabledPropertyId).filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
+        // Asked once: whether it is a password box (its value and range are not told then).
+        let secret = crate::refs::secret(el, true);
         Some(State {
             name,
             // Not of a box that hides what it holds: no line says what it reads now, nor that it changed.
             value: el
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok()
-                .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).ok().flatten()),
+                .filter(|_| !secret)
+                .and_then(|p| p.CurrentValue().ok())
+                .map(|v| v.to_string())
+                .filter(|v| !crate::refs::masked(v)),
             // A number a password box holds (a PIN given as a range) is not told either.
             range: {
                 use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
                 el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
                     .ok()
-                    .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).ok().flatten())
+                    .filter(|_| !secret)
+                    .and_then(|p| p.CurrentValue().ok())
+                    .map(|v| v.to_string())
             },
             toggle: el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok().and_then(|p| p.CurrentToggleState().ok()).map(|t| t.0),
             selected: el
