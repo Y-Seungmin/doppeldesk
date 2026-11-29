@@ -88,6 +88,7 @@ if ($Zip) {
         'Move-InstallFile' = '$script:moves++; Add-Content -LiteralPath $env:DOPPEL_TEST_LOG -Value "$script:moves $(Split-Path $path -Leaf) -> $name"; if (@("$env:DOPPEL_TEST_MOVES" -split ",") -contains "$script:moves") { throw "injected: rename $script:moves" }'
         'Copy-InstallFile' = 'if ($env:DOPPEL_TEST_COPY -and $to -like $env:DOPPEL_TEST_COPY) { throw "injected: copy to $to" }'
         'Remove-InstallDir' = 'if ($env:DOPPEL_TEST_DIR -and $path -eq $env:DOPPEL_TEST_DIR) { throw "injected: remove $path" }'
+        'Remove-InstallFile' = 'if ($env:DOPPEL_TEST_REMOVE -and $path -like $env:DOPPEL_TEST_REMOVE) { throw "injected: remove $path" }'
         'Set-UserPath' = 'if ($env:DOPPEL_TEST_PATH) { throw "injected: PATH" }'
     }
     $src = [IO.File]::ReadAllText($script)
@@ -106,7 +107,7 @@ if ($Zip) {
     [IO.File]::WriteAllText($faulty, $src, (New-Object Text.UTF8Encoding $true))
     $env:DOPPEL_TEST_LOG = Join-Path $work 'moves.log'
     $setFaults = { param([hashtable]$on)
-        foreach ($n in 'MOVES', 'COPY', 'DIR', 'PATH') { Remove-Item "Env:DOPPEL_TEST_$n" -ErrorAction SilentlyContinue }
+        foreach ($n in 'MOVES', 'COPY', 'DIR', 'PATH', 'REMOVE') { Remove-Item "Env:DOPPEL_TEST_$n" -ErrorAction SilentlyContinue }
         foreach ($k in $on.Keys) { Set-Item "Env:DOPPEL_TEST_$k" $on[$k] }
         Remove-Item -LiteralPath $env:DOPPEL_TEST_LOG -ErrorAction SilentlyContinue
     }
@@ -296,6 +297,18 @@ if ($Zip) {
         Set-Content -LiteralPath "$dotted.sha256" ((Get-FileHash -LiteralPath $dotted).Hash.ToLowerInvariant() + '  dotted.zip')
         $out = & $run @('-Zip', $dotted, '-Dir', (Join-Path $work 'no'), '-NoPath')
         Check 'a zip entry top/./README.md is not taken for README.md' ($out -match 'missing: README.md' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        # A name twice in the zip is refused (unpacking would keep one of the two).
+        $twice = Join-Path $work 'twice.zip'
+        Copy-Item -LiteralPath $zipPath -Destination $twice
+        $za = [IO.Compression.ZipFile]::Open($twice, 'Update')
+        try {
+            $readmeEntry = @($za.Entries | Where-Object { $_.FullName -like '*/README.md' -or $_.FullName -like '*\README.md' })[0]
+            $second = $za.CreateEntry($readmeEntry.FullName)
+            $w = New-Object IO.StreamWriter $second.Open(); $w.Write('another README'); $w.Dispose()
+        } finally { $za.Dispose() }
+        Set-Content -LiteralPath "$twice.sha256" ((Get-FileHash -LiteralPath $twice).Hash.ToLowerInvariant() + '  twice.zip')
+        $out = & $run @('-Zip', $twice, '-Dir', (Join-Path $work 'no'), '-NoPath')
+        Check 'a zip with a name twice in it is not installed' ($out -match 'README.md \(twice\)' -and -not (Test-Path (Join-Path $work 'no'))) $true
         # A .doppeldesk with something in it is not doppeldesk's mark: a folder with it and a README.md is the person's.
         $notMark = Join-Path $work 'notmark'
         New-Item -ItemType Directory -Path $notMark | Out-Null
@@ -314,6 +327,16 @@ if ($Zip) {
         $env:PATH = "$fake;$env:PATH"
         try { $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work 'reg'), '-NoPath', '-Codex') } finally { $env:PATH = $pathBefore }
         Check 'a registration that writes an error and sets no exit code is told as failed' ($out -match 'this did not work: codex' -and (Test-Path (Join-Path $work 'reg\doppel.exe'))) $true
+        $native = Join-Path $work 'nativebin'
+        New-Item -ItemType Directory -Path $native | Out-Null
+        Set-Content -LiteralPath (Join-Path $native 'codex.cmd') "@echo a line on stderr 1>&2`r`n@exit /b 0"
+        $env:DOPPEL_TEST_NATIVE = $native
+        $env:DOPPEL_TEST_REGDIR = Join-Path $work 'reg2'
+        # Run as `irm | iex` would, its output taken with 2>&1 (piped: only then does PowerShell 5.1 make a program's
+        # stderr lines errors).
+        $sb = '$env:PATH = $env:DOPPEL_TEST_NATIVE + [IO.Path]::PathSeparator + $env:PATH; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:DOPPEL_TEST_SCRIPT))) -Zip $env:DOPPEL_TEST_ZIP -Dir $env:DOPPEL_TEST_REGDIR -NoPath -Codex 2>&1 | Out-String'
+        $out = (& { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }) -replace "`r?`n", ''
+        Check 'a program that writes a line on stderr and ends with 0, the output redirected: not a failure' ($out -match 'Installed to' -and $out -notmatch 'did not work') $true
         # A skill folder marked read-only is removed too.
         $ro = Join-Path $work 'ro'
         $null = & $run @('-Zip', $zipPath, '-Dir', $ro, '-NoPath')
@@ -387,13 +410,25 @@ if ($Zip) {
         & $setFaults @{}
         $lock = [IO.File]::Open((Join-Path $up 'doppel.old.exe'), 'Open', 'Read', 'Read')
         try { $out = & $run @('-Zip', $zipPath, '-Dir', $up, '-NoPath') } finally { $lock.Close() }
-        Check 'an old copy in use stops the run, and the copy it did not write stays' ($out -match 'is in use' -and (Get-Content (Join-Path $up 'doppel-guest.new.exe')) -eq 'left' -and (& $pair $up) -eq $oldPair) $true
+        Check 'an old copy in use stops the run, and the copy it did not write stays' ($out -match 'doppel.old.exe could not be removed' -and (Get-Content (Join-Path $up 'doppel-guest.new.exe')) -eq 'left' -and (& $pair $up) -eq $oldPair) $true
         Remove-Item -LiteralPath (Join-Path $up 'doppel-guest.new.exe'), (Join-Path $up 'doppel.old.exe')
         # RB on a new folder: the new doppel.exe cannot be put in: nothing was installed, and the folder is gone again.
         $first = Join-Path $work 'first'
         & $setFaults @{ MOVES = '2' }
         $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $first, '-NoPath')
         Check 'a new folder whose doppel.exe cannot be put in: nothing installed, the folder gone again' ($out -match 'putting the programs in place failed' -and -not (Test-Path -LiteralPath $first)) $true
+        # The undo cannot remove a copy it wrote: the mark stays (the folder is still doppeldesk's) and the next
+        # run finishes.
+        $stuck = Join-Path $work 'stuck'
+        & $setFaults @{ COPY = '*doppel-guest.new.exe'; REMOVE = '*doppel.new.exe' }
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $stuck, '-NoPath')
+        $kept = (Test-Path (Join-Path $stuck '.doppeldesk')) -and (Test-Path (Join-Path $stuck 'doppel.new.exe'))
+        & $setFaults @{}
+        $firstIn = & $run @('-Zip', $zipPath, '-Dir', $stuck, '-NoPath')
+        Check 'the undo cannot remove its copy: the mark stays and the next run installs' ($kept -and (& $pair $stuck) -eq $newPair -and -not (& $leftover $stuck)) $true
+        # 8R #7: the closing sentence: after an install over one, agents are told to restart; not after a new one.
+        $again = & $run @('-Zip', $zipPath, '-Dir', $stuck, '-NoPath')
+        Check 'over an install the agents are told to restart; a new install does not say so' ($again -match 'once they are restarted' -and $firstIn -notmatch 'once they are restarted') $true
         # I3..I5: a new program that cannot be written, to a new folder and to an empty one: gone again, or empty.
         $fresh = Join-Path $work 'fresh'
         & $setFaults @{ COPY = '*doppel-guest.new.exe' }
@@ -408,7 +443,9 @@ if ($Zip) {
         $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh)
         $half = $out -match 'writing the other files failed' -and (& $pair $fresh) -eq $newPair -and (Test-Path (Join-Path $fresh '.doppeldesk')) -and -not (& $onKey $fresh)
         & $setFaults @{}
-        $null = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh)
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh)
+        $toldOk = $out -match 'terminals opened from now on find it' -and $out -notmatch 'see the warning'
+        Check 'PATH changed: the message says new terminals find it' $toldOk $true
         Check 'another file cannot be written: the new pair is in, PATH not; run again, all of it' ($half -and (Test-Path (Join-Path $fresh 'skills\doppeldesk\SKILL.md')) -and (& $onKey $fresh)) $true
         # U3: doppel.exe in use: the install and PATH are as they were.
         $lock = [IO.File]::Open((Join-Path $fresh 'doppel.exe'), 'Open', 'Read', 'Read')

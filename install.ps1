@@ -244,6 +244,7 @@ param(
         $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
         try { $entries = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
         $tops = New-Object 'Collections.Generic.HashSet[string]'
+        $seen = New-Object 'Collections.Generic.HashSet[string]'
         $found = New-Object Collections.ArrayList
         $extra = New-Object Collections.ArrayList
         foreach ($entry in $entries) {
@@ -251,6 +252,8 @@ param(
             $isDir = $parts[-1] -eq ''
             if ($isDir) { $parts = @($parts[0..($parts.Count - 2)]) }
             if (@($parts | Where-Object { $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' }).Count) { [void]$extra.Add($entry); continue }
+            # A name twice: unpacking would keep one of them.
+            if (-not $seen.Add($parts -join '/')) { [void]$extra.Add("$($parts -join '/') (twice)"); continue }
             [void]$tops.Add($parts[0])
             $rel = @($parts | Select-Object -Skip 1) -join '\'
             if (-not $rel) { if (-not $isDir) { [void]$extra.Add($entry) }; continue }
@@ -268,13 +271,20 @@ param(
         # The folder and its mark first: from here on the folder is doppeldesk's for a later run, wherever this one
         # stops. Until a program is moved, a step that fails takes away what this run made.
         $madeDir = -not $there
-        if ($madeDir) { New-Item -ItemType Directory -Path $Dir | Out-Null; [void]$did.Add("made the folder $Dir") }
+        if ($madeDir) {
+            # The first folder of the path that is not there is made too (with those under it): it is said which.
+            $first = $Dir; while (-not (Test-Path -LiteralPath (Split-Path $first))) { $first = Split-Path $first }
+            New-Item -ItemType Directory -Path $Dir | Out-Null; [void]$did.Add("made the folder $first$(if ($first -ne $Dir) { " and those in it to $Dir" })")
+        }
         $madeMark = -not (Test-Path -LiteralPath $markPath)
         $wrote = New-Object Collections.ArrayList
+        # What this run made goes again; the mark and the folder only once every copy it wrote is gone (a folder with
+        # doppeldesk's copies and no mark would be taken by no later run).
         $undo = {
             foreach ($p in $wrote) {
                 if (Test-Path -LiteralPath $p) { try { Remove-InstallFile $p } catch { } }
             }
+            if (@($wrote | Where-Object { Test-Path -LiteralPath $_ }).Count) { return }
             if ($madeMark) { try { Remove-InstallFile $markPath } catch { } }
             if ($madeDir) { try { Remove-InstallDir $Dir } catch { } }
         }
@@ -285,7 +295,7 @@ param(
             foreach ($rel in $copies) {
                 $p = Join-Path $Dir $rel
                 try { if (Test-Path -LiteralPath $p) { Remove-InstallFile $p } }
-                catch { throw "$p is in use (a doppel started before the last install is still running); close it and run this again" }
+                catch { throw "$p could not be removed ($($_.Exception.Message)); a doppel started before the last install may still run from it: close it and run this again" }
             }
             # Both new programs beside the old ones: when one cannot be written, the install there is untouched.
             # What is at those names now is this run's (the copies there were removed above), part-written too.
@@ -327,9 +337,12 @@ param(
         # The other files, written over in place: when one cannot be, the programs are the new pair already and
         # running this again writes the rest.
         try {
+            foreach ($f in $folders) {
+                $fp = Join-Path $Dir $f
+                if (-not (Test-Path -LiteralPath $fp)) { New-Item -ItemType Directory -Path $fp | Out-Null; [void]$did.Add("made the folder $fp") }
+            }
             foreach ($rel in $docs) {
                 $to = Join-Path $Dir $rel
-                New-Item -ItemType Directory -Path (Split-Path $to) -Force | Out-Null
                 Copy-InstallFile (Join-Path $from $rel) $to
             }
         } catch { & $stop 'writing the other files' $_ 'Run this again to finish.' }
@@ -340,22 +353,26 @@ param(
         catch { & $stop 'changing PATH' $_ 'Run this again, or add the folder to PATH yourself.' }
 
         $exe = Join-Path $Dir 'doppel.exe'
-        Write-Host "Installed to $Dir$(if ($onPath -eq 'untold') { ' and added to your PATH (see the warning above)' } elseif ($onPath) { ' and added to your PATH (terminals opened from now on find it)' })."
+        Write-Host "Installed to $Dir$(if ('untold' -eq $onPath) { ' and added to your PATH (see the warning above)' } elseif ($onPath) { ' and added to your PATH (terminals opened from now on find it)' })."
         $failed = New-Object Collections.ArrayList
-        # A program run here under 'Continue': a line it writes to stderr is not an error of this script (with this
-        # script's own output redirected, 2>&1, PowerShell 5.1 would stop at that line). It failed when it says so
-        # by its exit code (set to 0 first: a PowerShell command does not set it) or by an error: a newest entry in
-        # $Error ($? stays true after a script that only wrote one; the entry, not the count, as $Error may be full).
+        # A command run here under 'Continue': a line a program writes to stderr is not an error of this script (with
+        # this script's own output redirected, 2>&1, PowerShell 5.1 would stop at that line). A program (.exe, .cmd)
+        # failed when its exit code says so (set to 0 first): its stderr lines, which PowerShell 5.1 also puts in
+        # $Error when the output is redirected, are not that. A PowerShell command (a script, a function) failed when
+        # it threw or wrote an error: a newest entry in $Error ($? stays true after a script that only wrote one; the
+        # entry, not the count, as $Error may be full).
         $register = { param($name, $cmd)
             $ErrorActionPreference = 'Continue'
-            if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+            $command = Get-Command $name -ErrorAction SilentlyContinue
+            if (-not $command) {
                 Write-Warning "$name was not found on PATH; register later with: $name $($cmd -join ' ')"
                 return
             }
             $global:LASTEXITCODE = 0
             $last = if ($Error.Count) { $Error[0] } else { $null }
-            try { & $name @cmd } catch { Write-Warning "$name $($cmd -join ' '): $_" }
-            $erred = $Error.Count -and -not [object]::ReferenceEquals($Error[0], $last)
+            $threw = $false
+            try { & $name @cmd } catch { Write-Warning "$name $($cmd -join ' '): $_"; $threw = $true }
+            $erred = $threw -or (@($command)[0].CommandType -ne 'Application' -and $Error.Count -and -not [object]::ReferenceEquals($Error[0], $last))
             if ($erred -or $LASTEXITCODE -ne 0) { [void]$failed.Add("$name $($cmd -join ' ') (exit code $LASTEXITCODE$(if ($erred) { ', an error' }))") }
         }
         if ($Claude) { & $register 'claude' @('mcp', 'add', '-s', 'user', 'doppeldesk', '--', $exe, 'mcp') }
