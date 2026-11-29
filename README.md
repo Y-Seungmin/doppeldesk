@@ -214,7 +214,9 @@ of another release: restart the agents that are running after an install.
 The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
 files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
 in the folder, its mark that the folder is doppeldesk's (the release zip does not have it); `-Uninstall` removes it
-last, so an uninstall that stops part way, a doppel still running, is finished by running it again. That guards against mistakes such as a wrong
+last, so an uninstall that stops part way, a doppel still running, is finished by running it again. A folder where
+a release zip was unpacked by hand has no mark: put an empty `.doppeldesk` in it (`New-Item <folder>\.doppeldesk`), or
+empty it, before running the script for it. These rules guard against mistakes such as a wrong
 `-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
 
 ## Build
