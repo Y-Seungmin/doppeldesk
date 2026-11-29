@@ -279,11 +279,10 @@ impl Node {
             if full {
                 // Whether it hides what it holds is asked first: a password box says "password" with or without
                 // anything in it, and nothing of what is in it.
-                let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
-                n.password = crate::refs::secret(el, p.is_some());
-                if !n.password && let Some(p) = p {
-                    n.value = crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).filter(|v| !v.is_empty());
-                }
+                // The value itself is read for a line that is written (`value_later`), as from a cached copy.
+                let has_value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok();
+                n.password = crate::refs::secret(el, has_value);
+                n.value_later = has_value && !n.password;
                 n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
                 n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
                 n.rect = el.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
@@ -297,15 +296,20 @@ impl Node {
     unsafe fn read_cached(el: &IUIAutomationElement) -> Node {
         unsafe {
             use windows::Win32::System::Variant::VT_BOOL;
-            let kind = el.CachedControlType().ok();
-            let role = kind.and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            let role = el.CachedControlType().ok().and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            // Asked without the default (Custom): a control that does not say its type counts as an edit box.
+            let kind = el
+                .GetCachedPropertyValueEx(UIA_ControlTypePropertyId, true)
+                .ok()
+                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_I4)
+                .and_then(|v| i32::try_from(&v).ok());
             let says = |id| el.GetCachedPropertyValueEx(id, true).ok().filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
             let has_value = says(UIA_IsValuePatternAvailablePropertyId) == Some(true);
             // As `refs::secret`, from the copy: what the control says (no default: see `refs::says_password`), and
             // for an edit box with a window of its own that window's class and style (asked of the system, not
             // the program).
             let password = {
-                let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId);
+                let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId.0);
                 let own = el.CachedNativeWindowHandle().ok().filter(|h| edit && !h.is_invalid());
                 let by_style = own.is_some_and(|h| crate::refs::password_edit(HWND(h.0)));
                 crate::refs::keeps_secret(edit, by_style, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
@@ -376,8 +380,9 @@ trait TreeSource {
         self.read(el)
     }
     /// The value of a control that read() left for later (`Node::value_later`); None: it has none, or an empty one.
-    fn value(&self, _el: &Self::El) -> Option<String> {
-        None
+    /// Err: it turned out to be a password box (nothing of it is told; its line says so).
+    fn value(&self, _el: &Self::El) -> Result<Option<String>, ()> {
+        Ok(None)
     }
     fn first_child(&self, el: &Self::El) -> Option<Self::El>;
     fn next_sibling(&self, el: &Self::El) -> Option<Self::El>;
@@ -492,7 +497,7 @@ impl TreeSource for UiaSource {
         }
     }
 
-    fn value(&self, el: &UEl) -> Option<String> {
+    fn value(&self, el: &UEl) -> Result<Option<String>, ()> {
         let (UEl::Cached(e, _) | UEl::Live(e, _)) = el;
         // Asked of the control as it is now, not of the copy: it may have become a password box since.
         crate::refs::unless_secret(e, || {
@@ -502,7 +507,7 @@ impl TreeSource for UiaSource {
                 .and_then(|v| windows::core::BSTR::try_from(&v).ok())
                 .map(|b| b.to_string())
         })
-        .filter(|v| !v.is_empty())
+        .map(|v| v.filter(|v| !v.is_empty()))
     }
 
     fn brief(&self, el: &UEl) -> Node {
@@ -711,13 +716,16 @@ impl TreeWalk {
             (n.value, n.value_later) = (None, false);
         }
         // A value left for later is read now, unless the control gets no line whatever it holds (offscreen and
-        // not asked for: left out, or folded away). A nameless container with a value is not folded (`value_later`
-        // counts as a value), and one whose value turns out empty is folded as before.
-        let unseen = real > 0 && n.offscreen && !self.offscreen;
-        if n.value_later && !unseen {
-            n.value = s.value(el);
+        // not asked for). A nameless container is asked all the same: whether it has a value decides whether it
+        // folds away (its children take its place) or is left out (they go one level down).
+        let nameless_box = matches!(n.role, "Pane" | "Group" | "Custom") && n.name.is_empty() && n.id.is_empty();
+        let unseen = real > 0 && n.offscreen && !self.offscreen && !nameless_box;
+        if std::mem::take(&mut n.value_later) && !unseen {
+            match s.value(el) {
+                Ok(v) => n.value = v,
+                Err(()) => n.password = true,
+            }
         }
-        n.value_later = false;
         // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
         // window itself always shows.
         let fold = real > 0 && n.is_empty_container();
@@ -957,7 +965,10 @@ impl FindWalk {
             }
             let mut full = s.read(el);
             if std::mem::take(&mut full.value_later) {
-                full.value = s.value(el);
+                match s.value(el) {
+                    Ok(v) => full.value = v,
+                    Err(()) => full.password = true,
+                }
             }
             let r = s.add_ref(el);
             let _ = write!(self.out, "{r} {}", full.line());
@@ -1065,9 +1076,13 @@ mod tests {
             let n = &self.nodes[*el].0;
             Node { role: n.role, name: n.name.clone(), id: n.id.clone(), value: n.value.clone(), offscreen: n.offscreen, password: n.password, value_later: n.value_later, ..Default::default() }
         }
-        fn value(&self, _el: &usize) -> Option<String> {
+        fn value(&self, el: &usize) -> Result<Option<String>, ()> {
             self.asked.set(self.asked.get() + 1);
-            Some("read late".into())
+            match self.nodes[*el].0.name.as_str() {
+                "turns secret" => Err(()),
+                "" => Ok(Some("box value".into())),
+                _ => Ok(Some("read late".into())),
+            }
         }
         fn first_child(&self, el: &usize) -> Option<usize> {
             self.nodes[*el].2.first().copied()
@@ -1110,9 +1125,20 @@ mod tests {
         f.add(0, Node { value_later: true, ..Fake::off("Edit", "far") });
         f.add(0, Node { value_later: true, ..Fake::off("Custom", "far box") });
         f.add(0, Node { value_later: true, ..node("Hyperlink", "more", "") });
+        // One that became a password box when its value was asked: marked so.
+        f.add(0, Node { value_later: true, ..node("Edit", "turns secret", "") });
+        // A nameless container offscreen with a value: asked (it is left out, not folded), its child a level down.
+        let boxed = f.add(0, Node { value_later: true, ..Fake::off("Custom", "") });
+        f.add(boxed, node("Button", "inside", ""));
         let t = walk(&f, 6, false);
-        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"read late\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n  @1.6 Hyperlink \"more\"\n");
-        assert_eq!(f.asked.get(), 1);
+        assert_eq!(
+            t.out,
+            "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"read late\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n  @1.6 Hyperlink \"more\"\n  @1.7 Edit \"turns secret\" password\n  @1.9 Button \"inside\"\n"
+        );
+        assert_eq!((f.asked.get(), t.left_out), (3, 3));
+        // At depth 1 the child of the left-out box is past the depth either way.
+        let t = walk(&f, 1, false);
+        assert!(!t.out.contains("inside") && t.out.contains("..."), "{}", t.out);
     }
 
     /// Visible group A, offscreen group B, onscreen button C inside B.

@@ -214,10 +214,13 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
             value: el
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok()
-                .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string()))),
+                .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).ok().flatten()),
+            // A number a password box holds (a PIN given as a range) is not told either.
             range: {
                 use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
-                el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
+                el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .ok()
+                    .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).ok().flatten())
             },
             toggle: el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok().and_then(|p| p.CurrentToggleState().ok()).map(|t| t.0),
             selected: el

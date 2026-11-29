@@ -297,19 +297,24 @@ fn is_password(el: &IUIAutomationElement) -> bool {
 /// what it is, is no password box (nothing of it could be told).
 pub(crate) fn secret(el: &IUIAutomationElement, has_value: bool) -> bool {
     use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
-    let edit = unsafe { el.CurrentControlType() }.map_or(true, |t| t == UIA_EditControlTypeId);
+    // Asked without the default: a control that does not say its type would otherwise read as Custom.
+    let kind = unsafe { el.GetCurrentPropertyValueEx(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, true) }
+        .ok()
+        .filter(|v| v.vt() == windows::Win32::System::Variant::VT_I4)
+        .and_then(|v| i32::try_from(&v).ok());
+    let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId.0);
     let (by_style, by_uia) = says_password(el);
     keeps_secret(edit, by_style, by_uia.or((!has_value).then_some(false)))
 }
 
 /// What `read` gives of `el`, kept only when `el` was no password box before it was read and is none after (it may
-/// become one at any time): None when it was one at either moment.
-pub(crate) fn unless_secret(el: &IUIAutomationElement, read: impl FnOnce() -> Option<String>) -> Option<String> {
+/// become one at any time): Err when it was one at either moment.
+pub(crate) fn unless_secret(el: &IUIAutomationElement, read: impl FnOnce() -> Option<String>) -> Result<Option<String>, ()> {
     if secret(el, true) {
-        return None;
+        return Err(());
     }
     let v = read();
-    if secret(el, true) { None } else { v }
+    if secret(el, true) { Err(()) } else { Ok(v) }
 }
 
 /// A window that is a standard edit box with ES_PASSWORD (the bit means something else in another class).
@@ -347,13 +352,12 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
-        let Some(now) = (!secret_now()).then(|| unless_secret(el, || p.CurrentValue().ok().map(|b| b.to_string()))).flatten().or_else(|| {
-            // Unread: of a password box, or the control did not answer (then it reads as "not reported yet").
-            (!secret_now()).then(String::new)
-        }) else {
+        let read = if secret_now() { Err(()) } else { unless_secret(el, || p.CurrentValue().ok().map(|b| b.to_string())) };
+        let Ok(now) = read else {
             return Ok("value set (a password box cannot be read back)".into());
         };
-        Ok(if now == value {
+        // Not read (the control did not answer) is not read back.
+        Ok(if now.as_deref() == Some(value) {
             "value set and read back".into()
         } else {
             "value set (the control had not reported it yet; ui_tree shows it once the app updates)".into()
@@ -473,6 +477,10 @@ fn replace_text(r: &str, edit: HWND, value: &str, secret: &dyn Fn() -> bool) -> 
     }
     let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(after)?;
     if len > MAX_READ {
+        // Its length is told only of a box that is no password box (it may have become one when asked).
+        if hidden() {
+            return Ok("value set (a password box cannot be read back)".into());
+        }
         return Err(format!("{r}: the box reports {len} characters after the change, too many to read back; check it"));
     }
     let mut buf = vec![0u16; len + 1];
