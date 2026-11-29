@@ -348,6 +348,21 @@ pub fn take_held() -> Option<doppel_proto::Held> {
     HELD.lock().unwrap().take()
 }
 
+/// What is under the point a viewer asked about last, for the answer to it (`ControlAck::over`).
+static OVER: Mutex<Option<doppel_proto::Over>> = Mutex::new(None);
+
+pub fn take_over() -> Option<doppel_proto::Over> {
+    OVER.lock().unwrap().take()
+}
+
+/// A viewer asks what is under (x, y) (`Action::Hover`), for the shape of its pointer there: what a press there
+/// would be taken for (`frame_part`, which a drag begins with), nothing (0) where there is no window or one
+/// that a modal dialog blocks. The window is only asked; nothing is pressed, moved or raised.
+pub fn hover(x: i32, y: i32) {
+    let part = at_point(x, y).filter(|(target, _)| crate::windows_list::click_blocked(*target).is_none()).map_or(0, |(target, _)| frame_part_asked(target, x, y).unwrap_or(1));
+    *OVER.lock().unwrap() = Some(doppel_proto::Over { at: [x, y], part });
+}
+
 /// No drag is being made any more: other input came, or the control it was made under ended.
 pub fn forget_pull() {
     *PULL.lock().unwrap() = None;

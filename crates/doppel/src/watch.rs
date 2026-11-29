@@ -653,6 +653,114 @@ struct Ctl {
     /// where input goes showed at the last tick (`control_bar`).
     since: Option<Instant>,
     bar: bool,
+    /// The point of the agent desktop the guest was asked about last (`Action::Hover`): where the pointer is
+    /// over the picture with no button held; none while it is anywhere else.
+    hover: Option<(i32, i32)>,
+    /// The pointer's shape as it was set last.
+    shape: Shape,
+}
+
+/// The pointer's shape over the picture: sizing arrows where a press would size a window of the agent desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Shape {
+    #[default]
+    Arrow,
+    WestEast,
+    NorthSouth,
+    NorthwestSoutheast,
+    NortheastSouthwest,
+}
+
+impl Shape {
+    /// For a part of a window's frame (what WM_NCHITTEST calls it): its borders and corners.
+    fn of(part: isize) -> Shape {
+        match part {
+            10 | 11 => Shape::WestEast,
+            12 | 15 => Shape::NorthSouth,
+            13 | 17 => Shape::NorthwestSoutheast,
+            14 | 16 => Shape::NortheastSouthwest,
+            _ => Shape::Arrow,
+        }
+    }
+
+    /// The system's cursor of that shape; None for the arrow (the window class's own).
+    fn cursor(self) -> Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR> {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE};
+        let id = match self {
+            Shape::Arrow => return None,
+            Shape::WestEast => IDC_SIZEWE,
+            Shape::NorthSouth => IDC_SIZENS,
+            Shape::NorthwestSoutheast => IDC_SIZENWSE,
+            Shape::NortheastSouthwest => IDC_SIZENESW,
+        };
+        unsafe { LoadCursorW(None, id) }.ok()
+    }
+}
+
+/// How far (agent desktop pixels, each way) the pointer may be from the point the guest's answer is about for
+/// that answer to count: the answer to where the pointer is now comes a moment later, and the shape must not
+/// flicker while the pointer moves along a border.
+const HOVER_NEAR: i64 = 8;
+
+/// The pointer's shape: of the part a window is being dragged by (`held`), else of what the guest said is under
+/// the point it was asked about (`over`) while the pointer is still near that point (`hover`: where it is now
+/// on the agent desktop; None: not over the picture, or not in control).
+fn pointer_shape(hover: Option<(i32, i32)>, over: Option<doppel_proto::Over>, held: Option<isize>) -> Shape {
+    if let Some(part) = held {
+        return Shape::of(part);
+    }
+    match (hover, over) {
+        (Some((x, y)), Some(o)) if (x as i64 - o.at[0] as i64).abs() <= HOVER_NEAR && (y as i64 - o.at[1] as i64).abs() <= HOVER_NEAR => Shape::of(o.part),
+        _ => Shape::Arrow,
+    }
+}
+
+/// The shape the pointer has now over this window's picture.
+fn shape_now(s: &State) -> Shape {
+    if !(s.ctl.on && s.ctl.say.acked) {
+        return Shape::Arrow;
+    }
+    // A window dragged by a border: the border's arrows for as long as the button is held, wherever the pointer is.
+    let held = match s.ctl.press {
+        Some((Button::Left, .., Some(_))) => s.ctl.say.held.map(|held| held.part),
+        _ => None,
+    };
+    pointer_shape(s.ctl.hover, s.ctl.say.over, held)
+}
+
+/// The pointer moved over this window with no button held, at (x, y): while the person is in control and it is
+/// over the picture (not over a button of this window drawn on it), the guest is asked what is under it there.
+fn hover(s: &mut State, x: i32, y: i32) {
+    let session = shown_id(&s.shown);
+    let own = s.sheet.is_some() || button_pressed(&s.buttons.borrow(), session, x, y).is_some() || chip_pressed(&s.chips.borrow(), session, true, x, y).is_some();
+    let at = to_agent(s, x, y).filter(|_| s.ctl.on && s.ctl.say.acked && s.ctl.say.hovers && !own);
+    if at != s.ctl.hover {
+        s.ctl.hover = at;
+        if let Some((x, y)) = at {
+            pass(s, Action::Hover { x, y });
+            control_tick(s);
+        }
+    }
+}
+
+/// Set the pointer's shape now, when it has changed and the pointer is over this window's client area (Windows
+/// asks for the shape only when the pointer moves; the guest's answer comes while it rests).
+fn show_shape(s: &mut State, hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IDC_ARROW, SetCursor, WindowFromPoint};
+    let shape = shape_now(s);
+    if std::mem::replace(&mut s.ctl.shape, shape) == shape {
+        return;
+    }
+    unsafe {
+        let (mut p, mut client) = (POINT::default(), RECT::default());
+        if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != hwnd {
+            return;
+        }
+        let inside = ScreenToClient(hwnd, &mut p).as_bool() && GetClientRect(hwnd, &mut client).is_ok() && p.x >= 0 && p.y >= 0 && p.x < client.right && p.y < client.bottom;
+        if inside && let Some(cursor) = shape.cursor().or_else(|| LoadCursorW(None, IDC_ARROW).ok()) {
+            SetCursor(Some(cursor));
+        }
+    }
 }
 
 /// How long the outline of a dragged window stays after the release: about as long as the picture is behind.
@@ -1061,6 +1169,8 @@ fn queue(pending: &mut Vec<Action>, a: Action) {
     match (&a, pending.last_mut()) {
         (Action::TypeText { text }, Some(Action::TypeText { text: last })) => last.push_str(text),
         (Action::DragLive { part: DragPart::Move | DragPart::End, .. }, Some(last @ Action::DragLive { part: DragPart::Move, .. })) => *last = a,
+        // Of the questions about what is under the pointer, the one about where it is now.
+        (Action::Hover { .. }, Some(last @ Action::Hover { .. })) => *last = a,
         _ => pending.push(a),
     }
 }
@@ -1364,6 +1474,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            // Over the client area: sizing arrows where a press would size a window of the agent desktop.
+            windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 => {
+                let shape = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(shape_now))).unwrap_or_default();
+                match shape.cursor() {
+                    Some(cursor) => {
+                        windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cursor));
+                        LRESULT(1)
+                    }
+                    None => DefWindowProcW(hwnd, msg, wp, lp),
+                }
+            }
             WM_CAPTURECHANGED => {
                 // Not while this window's own handling of a press or a release takes or lets go of the mouse
                 // (the state is in use then, and that handling ends the drag itself).
@@ -1646,6 +1767,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
         changed = true;
     }
     changed |= control_tick(s);
+    show_shape(s, hwnd);
     // The camera stays where it is while the person is in control or the session is not heard from; what it
     // looks at is asked of the guest as soon as that is another part.
     s.cam.freeze(s.ctl.on || s.lost.is_some(), now);
@@ -2052,7 +2174,13 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         WM_MOUSEMOVE => {
             // A left press that has moved is passed on while it moves, so that a window dragged by its title bar
             // or border follows the pointer. Only a move with that button down is of the press.
-            let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else { return false };
+            let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else {
+                if s.ctl.press.is_none() {
+                    let (x, y) = point();
+                    hover(s, x, y);
+                }
+                return false;
+            };
             let (x, y) = point();
             let Some(to) = of_press(s, x, y, true).filter(|_| wp.0 & 0x1 != 0 && s.ctl.say.acked) else { return false };
             let Some(part) = drag_part(passed, (x - x0).abs() + (y - y0).abs() > 4, to) else { return false };
@@ -2100,7 +2228,7 @@ fn control_tick(s: &mut State) -> bool {
         // Nothing half done is carried into the next control (of this session or another): a part of a wheel
         // notch, half a character, a click waiting for its second press, a button still held down (its
         // release would be a click at the place it was pressed, on whatever is controlled by then).
-        (s.ctl.wheel, s.ctl.high, s.ctl.clicked) = (0, None, None);
+        (s.ctl.wheel, s.ctl.high, s.ctl.clicked, s.ctl.hover) = (0, None, None, None);
         let_go(&mut s.ctl);
         s.ctl.press_on = None;
     }
@@ -2924,6 +3052,36 @@ mod tests {
         assert_eq!(drag_part(Some((10, 10)), false, (10, 10)), None);
         // Back near where it began it is still that drag.
         assert_eq!(drag_part(Some((10, 10)), false, (3, 3)), Some(DragPart::Move));
+    }
+
+    #[test]
+    fn the_pointer_has_sizing_arrows_where_the_guest_says_a_border_is() {
+        let over = |x, y, part| Some(doppel_proto::Over { at: [x, y], part });
+        // Left and right borders, top and bottom, the corners two by two; anything else is the arrow.
+        let shapes: Vec<Shape> = (10..=17).map(Shape::of).collect();
+        use Shape::*;
+        assert_eq!(shapes, [WestEast, WestEast, NorthSouth, NorthwestSoutheast, NortheastSouthwest, NorthSouth, NortheastSouthwest, NorthwestSoutheast]);
+        for part in [0, 1, 2, 8, 9, 18, 20, -1] {
+            assert_eq!(Shape::of(part), Arrow, "{part}");
+        }
+        assert!(Arrow.cursor().is_none() && WestEast.cursor().is_some());
+        // The guest's answer counts while the pointer is still near the point it is about.
+        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 11), None), WestEast);
+        assert_eq!(pointer_shape(Some((500, 308)), over(500, 300, 11), None), WestEast);
+        assert_eq!(pointer_shape(Some((500, 309)), over(500, 300, 11), None), Arrow, "the pointer has gone on");
+        assert_eq!(pointer_shape(Some((i32::MAX, 0)), over(i32::MIN, 0, 11), None), Arrow);
+        assert_eq!(pointer_shape(None, over(500, 300, 11), None), Arrow, "not over the picture any more");
+        assert_eq!(pointer_shape(Some((500, 300)), None, None), Arrow, "not answered yet");
+        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 2), None), Arrow, "a title bar");
+        // While a window is dragged by a border: that border's arrows, wherever the pointer is.
+        assert_eq!(pointer_shape(None, None, Some(15)), NorthSouth);
+        assert_eq!(pointer_shape(Some((0, 0)), over(0, 0, 11), Some(2)), Arrow, "dragged by its title bar");
+        // Of the questions that wait to be sent, only the one about where the pointer is now.
+        let mut pending = vec![];
+        for a in [Action::Hover { x: 1, y: 1 }, Action::Hover { x: 2, y: 2 }, Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }] {
+            queue(&mut pending, a);
+        }
+        assert_eq!(pending, [Action::Hover { x: 2, y: 2 }, Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }]);
     }
 
     #[test]

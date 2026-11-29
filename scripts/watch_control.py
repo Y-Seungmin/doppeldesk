@@ -454,6 +454,24 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     x0, y0, w0, h0 = said("at")[-1]
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.2)
+
+    def under(ax, ay):
+        """The pointer rests over a point of the agent desktop, no button held: what the guest says is there
+        (`ControlAck::over`), for the pointer's shape (10 to 17: a border or corner, sizing arrows)."""
+        x, y = window_point(h, mb, ax, ay)
+        u.PostMessageW(h, 0x200, 0, lparam(x, y))
+
+        def told():
+            try:
+                over = json.load(open(os.path.join(mb, "ctl-ack.json"))).get("over")
+            except (OSError, ValueError):
+                return None
+            return over["part"] if over and abs(over["at"][0] - ax) <= 3 and abs(over["at"][1] - ay) <= 3 else None
+        return wait(told, 3, step=0.02)
+
+    right, low = pw["x"] + pw["w"] - 3, pw["y"] + pw["h"] - 3
+    parts = [under(right, pw["y"] + pw["h"] // 2), under(pw["x"] + pw["w"] // 3, pw["y"] + 20), under(pw["x"] + pw["w"] // 2, pw["y"] + pw["h"] // 2), under(right, low), under(pw["x"] + pw["w"] // 2, low)]
+    check("the guest tells what is under the pointer: right border, title bar, inside, corner, bottom border", parts == [11, 2, 1, 17, 15], str(parts))
     held = pull((pw["x"] + pw["w"] // 3, pw["y"] + 20), (200, 120))
     x1, y1, w1, h1 = at1 = said("at")[-1]
     check("a window dragged by its title bar follows while the button is held", held >= 3 and near(at1, (x0 + 200 / k, y0 + 120 / k, w0, h0)),

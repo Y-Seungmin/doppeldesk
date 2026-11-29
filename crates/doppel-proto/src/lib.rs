@@ -176,6 +176,22 @@ pub struct ControlAck {
     /// window is going at once; the picture shows it there a moment later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// What is under the point the batch asked about last (`Action::Hover`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<Over>,
+    /// This guest answers `Action::Hover`. An older one cannot read a batch that holds one and would leave it
+    /// without an answer, so a viewer sends none until an answer has said this.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hovers: bool,
+}
+
+/// What a point of the agent desktop (`at`) is of the window there, as a press there would be taken (`part`:
+/// what WM_NCHITTEST calls it; 0 where there is no window, or one that takes no input now). A viewer shows the
+/// pointer for it: sizing arrows over a border that sizes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Over {
+    pub at: [i32; 2],
+    pub part: isize,
 }
 
 /// A window held by its frame for a drag: where it was when the drag began (x, y, w, h), by which part it is held
@@ -546,6 +562,9 @@ pub enum Action {
         to_y: i32,
         part: DragPart,
     },
+    /// From a viewer whose person is in control: what is under the pointer at (x, y)? Nothing is pressed or
+    /// moved; the answer is `ControlAck::over`. Only for a guest that says it answers (`ControlAck::hovers`).
+    Hover { x: i32, y: i32 },
     Launch {
         command: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -945,8 +964,15 @@ mod tests {
         let old: ControlAck = serde_json::from_str(r#"{"seq":7}"#).unwrap();
         assert_eq!(old, ControlAck { seq: 7, ..Default::default() });
         assert_eq!((old.viewer, old.holder, old.token), (0, 0, 0), "an older guest names no viewer and no holder");
-        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()), viewer: 3, holder: 3, token: 99, held: None };
+        let a = ControlAck { seq: 8, error: Some("no window at 1,2".into()), viewer: 3, holder: 3, token: 99, ..Default::default() };
         assert_eq!(serde_json::from_str::<ControlAck>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
+        // What is under the pointer, from a guest that answers that; an older guest says neither.
+        assert!(!old.hovers && old.over.is_none());
+        let a = ControlAck { seq: 9, over: Some(Over { at: [640, 300], part: 11 }), hovers: true, ..Default::default() };
+        let text = serde_json::to_string(&a).unwrap();
+        assert!(text.contains(r#""over":{"at":[640,300],"part":11}"#) && text.contains(r#""hovers":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<ControlAck>(&text).unwrap(), a);
+        assert_eq!(serde_json::to_string(&Action::Hover { x: 640, y: 300 }).unwrap(), r#"{"action":"hover","x":640,"y":300}"#);
     }
 
     #[test]

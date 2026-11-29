@@ -265,15 +265,20 @@ fn main() {
                         Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
                     } else if viewer_may(&a) {
                         // Of a drag that is passed on while it is made, its begin and its end are recorded.
+                        // A question about what is under the pointer is no input: it changes nothing on the
+                        // desktop, is not recorded, and ends no drag.
+                        let asks = matches!(a, Action::Hover { .. });
                         let step = matches!(a, Action::DragLive { part: doppel_proto::DragPart::Move, .. });
-                        let what = (input_log::on() && !step).then(|| input_log::describe(&a));
+                        let what = (input_log::on() && !step && !asks).then(|| input_log::describe(&a));
                         hidden_input::forget_part();
-                        if !matches!(a, Action::DragLive { .. }) {
+                        if !matches!(a, Action::DragLive { .. } | Action::Hover { .. }) {
                             hidden_input::forget_pull();
                         }
                         let error = handle(&dir, 0, a, hidden, 0).error;
                         // After each one, not after the batch: a click followed by ten chords is seen after the click.
-                        live::input_ran();
+                        if !asks {
+                            live::input_ran();
+                        }
                         if let Some(what) = what {
                             input_log::line(&dir, &format!("{what} part={} -> {}", hidden_input::last_part(), input_log::outcome(error.as_deref())));
                         }
@@ -297,7 +302,7 @@ fn main() {
             }
             ran_batch(&mut ctl_done, c.viewer, c.seq);
             let (holder, token) = turns.holder();
-            let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held() };
+            let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held(), over: hidden_input::take_over(), hovers: true };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -312,6 +317,7 @@ fn viewer_may(a: &Action) -> bool {
         Action::Click { .. }
             | Action::Drag { .. }
             | Action::DragLive { .. }
+            | Action::Hover { .. }
             | Action::TypeText { .. }
             | Action::Key { .. }
             | Action::Scroll { .. }
@@ -487,6 +493,14 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
             input::drag((from_x, from_y), (to_x, to_y), doppel_proto::Button::Left).map_err(|e| e.to_string())
         }
         Action::DragLive { .. } => Ok(()),
+        Action::Hover { .. } if seq != 0 => Err("hover comes from a viewer only".to_string()),
+        // With real input the pointer in the picture is the system's own, with its own shape.
+        Action::Hover { x, y } => {
+            if hidden {
+                hidden_input::hover(x, y);
+            }
+            Ok(())
+        }
         Action::Click { x, y, button, double, .. } => {
             // Real input (the second press of a viewer's double click is one more click: the system pairs them): Windows drops the click itself when a modal window holds the input; say so instead of "clicked".
             // Not WindowFromPoint: it passes over disabled windows, which are exactly the ones blocked by a modal.

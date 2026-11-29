@@ -52,6 +52,10 @@ pub(crate) struct Say {
     last: Option<Instant>,
     /// The window the drag that was begun last holds by its frame, as the guest told it.
     pub(crate) held: Option<doppel_proto::Held>,
+    /// What is under the point this viewer asked about last (`Action::Hover`), and whether the guest answers
+    /// that at all (none is sent until it has said so).
+    pub(crate) over: Option<doppel_proto::Over>,
+    pub(crate) hovers: bool,
 }
 
 impl Say {
@@ -524,6 +528,10 @@ pub(crate) fn send_control(
             if a.held.is_some() {
                 say.held = a.held;
             }
+            if a.over.is_some() {
+                say.over = a.over;
+            }
+            say.hovers = a.hovers;
             if say.hold {
                 // In control only when the guest says so. One that names no viewer is from before turns: it would
                 // run the input while the agent goes on acting, so control is not taken.
@@ -724,7 +732,7 @@ mod tests {
         send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
         assert!(!say.acked && problem.is_none() && outstanding.is_some());
         // The guest refuses (another viewer is in control): a problem, no control.
-        ack(ControlAck { seq: 101, viewer: 7, holder: 8, token: 5, error: Some("another viewer is in control of this agent desktop; nothing was run".into()), held: None });
+        ack(ControlAck { seq: 101, viewer: 7, holder: 8, token: 5, error: Some("another viewer is in control of this agent desktop; nothing was run".into()), ..Default::default() });
         send_control(&dir, 1, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
         assert!(!say.acked && problem.as_deref().is_some_and(|p| p.starts_with("another viewer")));
         // A guest from before turns answers "done" and names nobody: it does not stop the agent, so no control.
@@ -812,7 +820,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (mut pending, mut outstanding, mut seq, mut problem) = (vec![], Some((7u64, Instant::now())), 7u64, None);
         let mut say = Say::of(5);
-        let ack = doppel_proto::ControlAck { seq: 7, error: Some("no\x1b]52;c;aGk=\x07\nway\r\u{9b}2J".into()), viewer: 5, holder: 0, token: 0, held: None };
+        let ack = doppel_proto::ControlAck { seq: 7, error: Some("no\x1b]52;c;aGk=\x07\nway\r\u{9b}2J".into()), viewer: 5, ..Default::default() };
         std::fs::write(dir.join(CTL_ACK_NAME), serde_json::to_string(&ack).unwrap()).unwrap();
         send_control(&dir, 9, &mut pending, &mut outstanding, &mut seq, &mut problem, &mut say);
         let p = problem.unwrap();

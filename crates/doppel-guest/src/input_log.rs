@@ -34,6 +34,7 @@ pub fn describe(a: &Action) -> String {
         }
         Action::Drag { from_x, from_y, to_x, to_y, button } => format!("drag {from_x},{from_y} -> {to_x},{to_y} {button:?}"),
         Action::DragLive { from_x, from_y, to_x, to_y, part } => format!("drag {from_x},{from_y} -> {to_x},{to_y} {part:?}"),
+        Action::Hover { x, y } => format!("hover {x},{y}"),
         Action::Scroll { x, y, dy } => format!("scroll {x},{y} {dy}"),
         Action::TypeText { text } => format!("type ({} characters)", text.chars().count()),
         Action::Key { .. } => "key".to_string(),
