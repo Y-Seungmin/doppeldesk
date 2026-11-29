@@ -256,7 +256,7 @@ impl Pull {
     /// not a part a window is dragged by (`dragged`); drag in the client area as usual.
     pub fn begin(h: HWND, part: isize, grab: (i32, i32)) -> Option<Pull> {
         doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
-        // (Before the raise, which may wait: what the window was when it was pressed.)
+        // (Before the raise: what the window was when it was pressed.)
         let zoomed = state(h) == "maximized";
         raise(h);
         Some(Pull { h: h.0 as usize, part, grab, zoomed, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
@@ -405,46 +405,14 @@ fn in_the_way(h: HWND) -> Vec<HWND> {
 /// with or without SWP_ASYNCWINDOWPOS or SWP_NOSENDCHANGING, BringWindowToTop and activating all left it where
 /// it was). Moving a window back needs no such leave, so what is in front of it is put right behind it,
 /// back-most first: those windows keep their order.
-/// A window that does come up by the first request (a console, a form) asks nothing of the others: a request
-/// to go behind it that a busy program got to late put that program's window back behind, after a click had
-/// brought it to the front (measured 2026-11-29: Edge raised, a console raised, a click on Edge: the console
-/// stayed in front 3 times in 40). Only what was in the way when the raise began is asked: a window that
-/// opened in front meanwhile stays there.
-/// The wait for that is not the caller's: a click goes on at once, as before (waited for in the click, it
-/// was 40 ms in which the window could move or be blocked before the click was sent; reviews of e9633b7 to
-/// 4e6baa8). Who needs the window in front waits for the read-back (`window front`).
 pub fn raise(h: HWND) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    let before: Vec<usize> = in_the_way(h).into_iter().map(|w| w.0 as usize).collect();
-    let _ = unsafe { SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags) };
-    if before.is_empty() {
-        return;
+    unsafe {
+        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+        for w in in_the_way(h).into_iter().rev() {
+            let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
+        }
     }
-    let h = h.0 as usize;
-    std::thread::spawn(move || {
-        let h = HWND(h as *mut _);
-        let now = || in_the_way(h).into_iter().map(|w| w.0 as usize).collect::<Vec<_>>();
-        let asked = Instant::now();
-        let mut still = still_in_the_way(&before, &now());
-        while !still.is_empty() && asked.elapsed() < RAISE_ALONE {
-            std::thread::sleep(Duration::from_millis(2));
-            still = still_in_the_way(&before, &now());
-        }
-        // (A window that is gone or hidden meanwhile has every window "in its way": nothing is asked for it.)
-        if unsafe { IsWindowVisible(h) }.as_bool() {
-            for w in still.into_iter().rev() {
-                let _ = unsafe { SetWindowPos(HWND(w as *mut _), Some(h), 0, 0, 0, 0, flags) };
-            }
-        }
-    });
-}
-
-/// How long a raised window is given to come to the front by itself before the others are asked to go behind it.
-const RAISE_ALONE: Duration = Duration::from_millis(40);
-
-/// Of the windows in the way `now` (front to back), those that were in the way `before` the raise.
-fn still_in_the_way<T: PartialEq + Copy>(before: &[T], now: &[T]) -> Vec<T> {
-    now.iter().copied().filter(|w| before.contains(w)).collect()
 }
 
 /// Why the window's own close button would not close it now, if it would not: a modal dialog of its own holds the
@@ -655,12 +623,6 @@ mod tests {
         assert_eq!(doppel_proto::dragged(start, 2, 40, -10, [1, 1, i32::MAX, i32::MAX]), Some([300, 200, 800, 600]));
         assert_eq!(doppel_proto::dragged(start, 2, 50, 0, [1, 1, i32::MAX, i32::MAX]), Some([310, 210, 800, 600]));
         assert_eq!(super::carried_on([i32::MIN, 0, 1, 1], 5, 0)[0], i32::MIN);
-    }
-
-    #[test]
-    fn only_what_was_in_the_way_before_a_raise_is_asked_to_go_behind() {
-        assert_eq!(super::still_in_the_way(&[1, 2, 3], &[9, 3, 1]), [3, 1]); // 9 opened meanwhile; 2 went by itself
-        assert_eq!(super::still_in_the_way(&[1, 2], &[]), [] as [i32; 0]);
     }
 
     #[test]
