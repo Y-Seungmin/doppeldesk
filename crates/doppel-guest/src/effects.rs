@@ -214,7 +214,7 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
             value: el
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok()
-                .filter(|_| !crate::refs::secret(el))
+                .filter(|_| !crate::refs::secret(el, true))
                 .and_then(|p| p.CurrentValue().ok())
                 .map(|v| v.to_string()),
             range: {

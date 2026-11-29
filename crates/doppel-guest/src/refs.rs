@@ -293,12 +293,30 @@ fn is_password(el: &IUIAutomationElement) -> bool {
 }
 
 /// `keeps_secret`, asked of the control as it is now. A control that does not say what kind it is counts as an
-/// edit box.
-pub(crate) fn secret(el: &IUIAutomationElement) -> bool {
+/// edit box. `has_value`: it has a value to ask for (the Value pattern); one that has none and does not say
+/// what it is, is no password box (nothing of it could be told).
+pub(crate) fn secret(el: &IUIAutomationElement, has_value: bool) -> bool {
     use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
     let edit = unsafe { el.CurrentControlType() }.map_or(true, |t| t == UIA_EditControlTypeId);
     let (by_style, by_uia) = says_password(el);
-    keeps_secret(edit, by_style, by_uia)
+    keeps_secret(edit, by_style, by_uia.or((!has_value).then_some(false)))
+}
+
+/// A window that is a standard edit box with ES_PASSWORD (the bit means something else in another class).
+pub(crate) fn password_edit(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
+    is_edit(h) && unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & ES_PASSWORD != 0
+}
+
+fn class(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase()
+}
+
+fn is_edit(h: HWND) -> bool {
+    let c = class(h);
+    c == "edit" || c.contains(".edit.")
 }
 
 fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<String, String> {
@@ -310,12 +328,13 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
         if p.CurrentIsReadOnly().is_ok_and(|b| b.as_bool()) {
             return Err(format!("{r} is read-only"));
         }
+        // What a password box holds is not read back, here or by ui_tree: asked before anything is written.
+        let secret = secret(el, true);
         if let Some(edit) = win32_edit(el) {
-            return replace_text(r, edit, value);
+            return replace_text(r, edit, value, secret);
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
-        // What a password box holds is not read, here or by ui_tree.
-        if is_password(el) {
+        if secret {
             return Ok("value set (a password box cannot be read back)".into());
         }
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
@@ -331,16 +350,7 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
 /// The standard Win32 edit box behind an element: the element's own window, or a combo box's own edit (the Save As
 /// file name box). Not rich edit boxes, and not an edit inside some other control that keeps its own value.
 fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
-    fn class(h: HWND) -> String {
-        let mut buf = [0u16; 128];
-        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase()
-    }
-    fn is_edit(h: HWND) -> bool {
-        let c = class(h);
-        c == "edit" || c.contains(".edit.")
-    }
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
     fn find_edit(h: HWND, depth: u32) -> Option<HWND> {
         if is_edit(h) {
             return Some(h);
@@ -376,7 +386,7 @@ fn win32_edit(el: &IUIAutomationElement) -> Option<HWND> {
 /// What it promises: what is refused is refused before the box is touched (disabled, behind a modal, NUL, longer than
 /// the box takes), and the reply quotes the last read of the box. It does not put an old text back when the result
 /// differs: a put-back can itself time out or be changed again by the app, so the reply says what the box holds.
-fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
+fn replace_text(r: &str, edit: HWND, value: &str, secret: bool) -> Result<String, String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
     const EM_SETSEL: u32 = 0x00B1;
@@ -441,8 +451,9 @@ fn replace_text(r: &str, edit: HWND, value: &str) -> Result<String, String> {
     send(EM_SETSEL, 0, -1)
         .ok_or_else(|| format!("{r}: the app did not answer within 2 s; the text was not changed (its selection may have been)"))?;
     send(EM_REPLACESEL, 1, wide.as_ptr() as isize).ok_or_else(after)?; // 1: can be undone, as typing can
-    // A password box does not give its text to another program: there is nothing to read back.
-    if unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {
+    // A password box does not give its text to another program, and one that would (`secret`: it is one by
+    // what UI Automation says of it, not by its style) is not asked: nothing is read back.
+    if secret || unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & ES_PASSWORD != 0 {
         return Ok("value set (a password box cannot be read back)".into());
     }
     let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(after)?;
