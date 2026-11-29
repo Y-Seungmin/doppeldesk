@@ -236,6 +236,8 @@ pub struct Pull {
     part: isize,
     /// Where the pointer pressed, on the screen.
     grab: (i32, i32),
+    /// It was maximized when the drag began, and has not been seen back at its own size since.
+    zoomed: bool,
     start: [i32; 4],
     limits: [i32; 4],
     /// Where it was asked to be last. The request is posted: the window may not be there yet.
@@ -255,7 +257,7 @@ impl Pull {
     pub fn begin(h: HWND, part: isize, grab: (i32, i32)) -> Option<Pull> {
         doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
         raise(h);
-        Some(Pull { h: h.0 as usize, part, grab, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
+        Some(Pull { h: h.0 as usize, part, grab, zoomed: state(h) == "maximized", start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
     }
 
     /// A maximized window pulled by its title bar comes off the screen's edges, as under a person's mouse: it
@@ -267,7 +269,17 @@ impl Pull {
     fn unzoom(&mut self, h: HWND, dx: i32, dy: i32) -> Result<bool, String> {
         use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SM_CXDRAG, SM_CYDRAG, WINDOWPLACEMENT};
-        if self.part != HTCAPTION || state(h) != "maximized" {
+        if self.part != HTCAPTION || !self.zoomed {
+            return Ok(true);
+        }
+        if state(h) == "minimized" {
+            return Ok(false);
+        }
+        if state(h) != "maximized" {
+            // It went back by itself meanwhile: the drag goes on from where it is now, at the size it has now
+            // (from the maximized rectangle it would be made as large as the screen; review of e9633b7).
+            self.start = carried_on(rect(h), dx, dy);
+            (self.zoomed, self.asked) = (false, None);
             return Ok(true);
         }
         let (slip_x, slip_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
@@ -276,7 +288,7 @@ impl Pull {
             return Ok(false);
         }
         if let Err(e) = unsafe { GetWindowPlacement(h, &mut placed) } {
-            return Err(format!("{}the maximized window's own size could not be read ({e})", crate::windows_list::NOTHING_DONE));
+            return Err(format!("not moved: the maximized window's own size could not be read ({e})"));
         }
         // The top of the screen it is on: a maximized window with a sizing border has it above that.
         let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -286,13 +298,13 @@ impl Pull {
         let gone = || !unsafe { IsWindow(Some(h)) }.as_bool();
         let back = wait(|| gone() || state(h) == "normal");
         if gone() {
-            return Err(format!("{}the window that was dragged is gone", crate::windows_list::NOTHING_DONE));
+            return Err("the maximized window closed when it was asked to go back to its own size".to_string());
         }
         if !back || state(h) != "normal" {
             return Err("not moved: the maximized window was asked to go back to its own size and has not done so yet (it may still, where it was before it was maximized); look again before dragging it".to_string());
         }
         self.start = unzoomed(self.grab, zoomed, (normal.right - normal.left, normal.bottom - normal.top), top.unwrap_or(zoomed[1]));
-        self.asked = None;
+        (self.zoomed, self.asked) = (false, None);
         Ok(true)
     }
 
@@ -360,6 +372,11 @@ fn unzoomed(grab: (i32, i32), zoomed: [i32; 4], normal: (i32, i32), screen_top: 
     let [x, y, w, _] = zoomed;
     let along = (grab.0 as i64 - x as i64) * normal.0 as i64 / w.max(1) as i64;
     [(grab.0 as i64 - along).clamp(i32::MIN as i64, i32::MAX as i64) as i32, y.max(screen_top), normal.0, normal.1]
+}
+
+/// The start of a drag that is (dx, dy) along, for a window that is at `now`: the drag so far leaves it there.
+fn carried_on(now: [i32; 4], dx: i32, dy: i32) -> [i32; 4] {
+    [now[0].saturating_sub(dx), now[1].saturating_sub(dy), now[2], now[3]]
 }
 
 /// Whether a press that is (dx, dy) from where it began has only slipped: no further than the system's drag
@@ -615,6 +632,14 @@ mod tests {
         // A viewer's or an agent's numbers: none overflows, and only a small move is a slip.
         assert_eq!(super::unzoomed((i32::MAX, 0), [i32::MIN, 0, 1, 1], (800, 600), 0)[0], i32::MIN);
         assert!(super::slipped(4, -4, 4, 4) && !super::slipped(5, 0, 4, 4) && !super::slipped(i32::MIN, 0, 4, 4) && !super::slipped(0, i32::MIN, 4, 4));
+    }
+
+    #[test]
+    fn a_window_that_went_back_by_itself_is_dragged_on_from_where_it_is() {
+        let start = super::carried_on([300, 200, 800, 600], 40, -10);
+        assert_eq!(doppel_proto::dragged(start, 2, 40, -10, [1, 1, i32::MAX, i32::MAX]), Some([300, 200, 800, 600]));
+        assert_eq!(doppel_proto::dragged(start, 2, 50, 0, [1, 1, i32::MAX, i32::MAX]), Some([310, 210, 800, 600]));
+        assert_eq!(super::carried_on([i32::MIN, 0, 1, 1], 5, 0)[0], i32::MIN);
     }
 
     #[test]

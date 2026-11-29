@@ -297,6 +297,10 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
     // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
     let root = unsafe { GetAncestor(target, GA_ROOT) };
     crate::window_ctl::raise(root);
+    // (Again: the raise may wait a moment, and a dialog that came up in it blocks the window now.)
+    if let Some(why) = crate::windows_list::click_blocked(target) {
+        return Err(why);
+    }
     // The window's own frame (title bar and its buttons) takes no mouse message here: it is told what the click
     // means.
     if button == Button::Left
