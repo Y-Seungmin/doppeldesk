@@ -13,10 +13,12 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 
 ## What it does and does not do
 
-- **No telemetry.** doppeldesk itself opens no network connection: it has no network code and no HTTP library. It
-  talks to its MCP client over stdin/stdout, and to its helper on the agent desktop through files under
-  `%LOCALAPPDATA%\doppeldesk`. The programs the agent starts there use the network as they always do (a browser
-  does); a Windows Sandbox session has network unless it is started with `network: false`.
+- **No telemetry.** doppeldesk sends nothing anywhere: it has no network code and no HTTP library. It talks to its
+  MCP client over stdin/stdout, and to its helper on the agent desktop through files under
+  `%LOCALAPPDATA%\doppeldesk`. Files you give it are read where they are (a backdrop picture you pick on a network
+  share is read from that share). The programs the agent starts use the network as they always do (a browser does);
+  a Windows Sandbox session has network unless it is started with `network: false` or a Windows policy turns
+  networking off in Windows Sandbox.
 - **No code put into other programs.** No DLL injection, no hooks into other processes. On the hidden desktop the
   agent's clicks and keys reach its windows as window messages and screenshots come from `PrintWindow`; in Windows
   Sandbox all of it happens inside the sandbox. Your own mouse and keyboard are never moved or pressed.
@@ -27,8 +29,9 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 - **Not a security boundary.** On the hidden desktop the agent's programs run as you, with your files and your
   network. Windows Sandbox is a separate machine that is thrown away.
 - **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More
-  info, Run anyway). To check what you downloaded: `(Get-FileHash doppeldesk-<version>-windows-x64.zip).Hash`
-  must equal the `.sha256` file of the release.
+  info, Run anyway). To check what you downloaded, compare its hash with the first field of the release's
+  `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind):
+  `(Get-FileHash <zip>).Hash -eq (Get-Content <zip>.sha256).Split(' ')[0]` says `True` for the right file.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys; dragging something from one window into another
   (OLE drag and drop); Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on
