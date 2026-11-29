@@ -812,8 +812,8 @@ struct Buttons {
     /// the button hands back, otherwise it takes control. While control is asked for and not yet confirmed
     /// it still says "take", and a press on it is nothing more to do (Ctrl+] gives the asking up).
     held: bool,
-    /// The bar over the top of the picture that says where input goes, and "back to watching" in it.
-    bar: Option<RECT>,
+    /// "Back to watching" in the bar over the top of the picture that says where input goes. The bar itself is
+    /// no button: a press on it is on the picture under it.
     back: Option<RECT>,
     /// "Done" (hands back without taking control), and the request of the agent it was drawn for.
     done: Option<(RECT, doppel_proto::Hold)>,
@@ -836,8 +836,7 @@ enum Pressed {
     Camera,
     Tile(usize),
     Sheet,
-    /// Nothing: a bar that only lies over the picture, or a button drawn for another session than the one on
-    /// screen now.
+    /// Nothing: a button drawn for another session than the one on screen now.
     Nothing,
 }
 
@@ -867,8 +866,6 @@ fn button_pressed(drawn: &Buttons, session: u64, x: i32, y: i32) -> Option<Press
         Pressed::Follow(true)
     } else if drawn.all.as_ref().is_some_and(on) {
         Pressed::Follow(false)
-    } else if drawn.bar.as_ref().is_some_and(on) {
-        Pressed::Nothing
     } else {
         return None;
     };
@@ -2639,8 +2636,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         } else if control_bar(&s.ctl, now) {
             let (ground, edge) = Bar::PLAIN;
             let bar = Bar { lead: Lead::Icon('\u{E946}'), bold: "", text: "이 창의 클릭·휠·키가 에이전트 화면으로 감", link: "보기로 돌아가기", ground, edge };
-            let (at, back) = look::info_bar(&canvas, &l, &bar);
-            (buttons.bar, buttons.back) = (Some(at), back);
+            buttons.back = look::info_bar(&canvas, &l, &bar).1;
         } else {
             comes(s.mv.unheard.level(now), &unheard);
         }
@@ -3257,7 +3253,7 @@ mod tests {
     fn a_press_on_a_button_is_judged_by_what_was_drawn() {
         let r = |left, top| RECT { left, top, right: left + 100, bottom: top + 30 };
         let asked = doppel_proto::Hold { person: false, reason: Some("sign in".into()), since_ms: 5 };
-        let drawn = Buttons { session: 7, follow: None, all: None, more: None, sheet: None, held: false, control: Some(r(1000, 7)), bar: Some(RECT { left: 300, top: 68, right: 860, bottom: 105 }), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
+        let drawn = Buttons { session: 7, follow: None, all: None, more: None, sheet: None, held: false, control: Some(r(1000, 7)), back: Some(r(700, 70)), done: Some((r(400, 200), asked.clone())) };
         assert_eq!(button_pressed(&drawn, 7, 1000, 7), Some(Pressed::Control(true)));
         assert_eq!(button_pressed(&drawn, 7, 1099, 36), Some(Pressed::Control(true)));
         assert_eq!(button_pressed(&drawn, 7, 1100, 36), None, "beside it");
@@ -3267,12 +3263,13 @@ mod tests {
         // Drawn while this window had control: the header's button hands back too.
         let held = Buttons { session: 7, held: true, control: Some(r(1000, 7)), ..Default::default() };
         assert_eq!(button_pressed(&held, 7, 1000, 7), Some(Pressed::Control(false)));
-        assert_eq!(button_pressed(&drawn, 7, 320, 80), Some(Pressed::Nothing));
-        assert_eq!(button_pressed(&drawn, 7, 320, 110), None);
+        // The bar that says where input goes is drawn round "back": a press on the rest of it is on the picture.
+        assert_eq!(button_pressed(&drawn, 7, 699, 80), None);
+        assert_eq!(button_pressed(&drawn, 7, 320, 80), None);
         // "Done" carries the request it was drawn for.
         assert_eq!(button_pressed(&drawn, 7, 450, 210), Some(Pressed::Done(asked)));
         // Drawn for another session than the one on screen now: a press on any of them does nothing.
-        for (x, y) in [(1000, 7), (750, 80), (450, 210), (320, 80)] {
+        for (x, y) in [(1000, 7), (750, 80), (450, 210)] {
             assert_eq!(button_pressed(&drawn, 8, x, y), Some(Pressed::Nothing));
         }
         assert_eq!(button_pressed(&Buttons::default(), 0, 5, 5), None);
@@ -3281,7 +3278,7 @@ mod tests {
         // or the sheet itself, never the button or the bar it covers; beside it, what is there.
         let more = RECT { left: 1116, top: 7, right: 1148, bottom: 37 };
         let sheet = look::sheet_rects(RECT { left: 0, top: 0, right: 1160, bottom: 44 }, more, 1.0, 2);
-        let drawn = Buttons { session: 7, more: Some(more), sheet: Some(sheet), control: Some(r(1100, 50)), bar: Some(sheet.at), ..Default::default() };
+        let drawn = Buttons { session: 7, more: Some(more), sheet: Some(sheet), control: Some(r(1100, 50)), ..Default::default() };
         assert_eq!(button_pressed(&drawn, 7, 1130, 20), Some(Pressed::More));
         assert_eq!(button_pressed(&drawn, 7, sheet.camera.left + 5, sheet.camera.top + 5), Some(Pressed::Camera));
         assert_eq!(button_pressed(&drawn, 7, 1105, 55), Some(Pressed::Sheet), "the control button drawn under the sheet is not pressed");
@@ -3294,7 +3291,7 @@ mod tests {
         // Drawn for another session: nothing of it is pressed.
         assert_eq!(button_pressed(&drawn, 8, sheet.tiles[3].left + 5, sheet.tiles[3].top + 5), Some(Pressed::Nothing));
         // Without the sheet, what was under it is pressed again.
-        let closed = Buttons { sheet: None, bar: None, ..drawn };
+        let closed = Buttons { sheet: None, ..drawn };
         assert_eq!(button_pressed(&closed, 7, 1105, 55), Some(Pressed::Control(true)));
         assert_eq!(button_pressed(&closed, 7, sheet.tiles[5].left + 5, sheet.tiles[5].top + 5), None);
         let drawn = Buttons { session: 7, follow: Some(r(800, 7)), all: Some(r(900, 7)), ..Default::default() };

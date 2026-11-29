@@ -483,8 +483,9 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     big = wait(lambda: (lambda r: r if r and r["w"] > now["w"] + 200 else None)(rect_of()), 5)
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.2)
-    # (Left of the middle: there the note that says where the input goes lies over the picture's top for a while.)
-    grab_x = big["x"] + big["w"] // 8 if big else 240
+    # (In the middle: the note that says where the input goes lies over the picture's top there for a while, and
+    # a press on it is on the picture under it.)
+    grab_x = big["x"] + big["w"] // 2 if big else 240
     held = pull((grab_x, 12), (150, 200))
     at4 = said("at")[-1]
     want_x = (grab_x + 150 - (grab_x - (big["x"] if big else 0)) * now["w"] / (big["w"] if big else 1)) / k
