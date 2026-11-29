@@ -483,14 +483,21 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     big = wait(lambda: (lambda r: r if r and r["w"] > now["w"] + 200 else None)(rect_of()), 5)
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.2)
-    # (In the middle: the note that says where the input goes lies over the picture's top there for a while, and
-    # a press on it is on the picture under it.)
+    # In the middle of the title bar, where the note that says where the input goes lies over the picture's top
+    # for a while (`watch_look::info_bar`: 37 high, 24 under the top of the picture's part, as wide as its
+    # words): a press on the note is on the picture under it. The press is made on the note, on the row of the
+    # title bar that is under it (none, when the window is so sized that the note is above the picture).
     grab_x = big["x"] + big["w"] // 2 if big else 240
-    held = pull((grab_x, 12), (150, 200))
+    left, top, right, _ = body(h)
+    under = lambda p: abs(p[0] - (left + right) // 2) < dip(h, 60) and top + dip(h, 24) <= p[1] < top + dip(h, 24 + 37)
+    grab_y = next((y for y in range(4, 30) if under(window_point(h, mb, grab_x, y))), None)
+    held = pull((grab_x, grab_y or 12), (150, 200))
     at4 = said("at")[-1]
     want_x = (grab_x + 150 - (grab_x - (big["x"] if big else 0)) * now["w"] / (big["w"] if big else 1)) / k
-    check("a maximized window pulled by its title bar comes off at the size it had and follows", bool(big) and held >= 3 and (at4[2], at4[3]) == (w3, h3) and abs(at4[0] - want_x) <= 8 and abs(at4[1] - 200 / k) <= 8,
-          "%d places before the release, then %s (maximized %s, wanted x %d)" % (held, at4, big, want_x))
+    want_y = 200 / k
+    check("a maximized window pulled by its title bar, under the note, comes off at the size it had and follows",
+          bool(big) and grab_y is not None and held >= 3 and (at4[2], at4[3]) == (w3, h3) and abs(at4[0] - want_x) <= 8 and abs(at4[1] - want_y) <= 8,
+          "%d places before the release, then %s (maximized %s, wanted x %d, pressed on the note at row %s)" % (held, at4, big, want_x, grab_y))
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.0)
     c.call("hand_off")
