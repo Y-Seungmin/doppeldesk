@@ -415,6 +415,60 @@ pub fn raise(h: HWND) {
     }
 }
 
+/// How long a raise that is waited for may take (`raise_settled`).
+const RAISE_WAIT: Duration = Duration::from_millis(500);
+/// A raise that was waited for and did not end in time is still being made (a program that hangs holds it).
+static RAISING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `raise`, over when it returns: true when `h` is in front of the windows of its kind.
+/// `raise` asks every window to move without waiting for it; a busy program acts on that late, after a later
+/// raise has put it in front again, and goes behind the window it was just raised over (measured 2026-11-29: a
+/// browser behind a console, 3 clicks in 40 did not bring it to the front). Here each window is asked and
+/// waited for (no SWP_ASYNCWINDOWPOS: the call returns when that window has acted), so nothing is left for a
+/// window to act on later, and the next raise or input begins on what this one made.
+/// A window already in front is asked nothing. The asking is done by one thread at a time and waited for
+/// `RAISE_WAIT` at most: a program that hangs holds that thread, not the guest; until it lets go, raises are
+/// made as `raise` makes them (what such a program does late is as it was before).
+pub fn raise_settled(h: HWND) -> bool {
+    use std::sync::atomic::Ordering;
+    // Gone or hidden meanwhile: nothing to raise, and nothing to ask the others for.
+    if !crate::windows_list::visible(false).contains(&h) {
+        return false;
+    }
+    if in_the_way(h).is_empty() {
+        return true;
+    }
+    if RAISING.swap(true, Ordering::SeqCst) {
+        raise(h);
+        return false;
+    }
+    let (window, (done, wait)) = (h.0 as usize, std::sync::mpsc::channel());
+    // Set when the wait is over: the thread asks nothing more then (what it is asking at that moment, of a
+    // program that hangs, cannot be taken back).
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let given_up = over.clone();
+    std::thread::spawn(move || {
+        let h = HWND(window as _);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // Asked only while the raise is still waited for and the window is still there to be raised.
+        let wanted = || !given_up.load(Ordering::SeqCst) && crate::windows_list::visible(false).contains(&h);
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            for w in if wanted() { in_the_way(h) } else { Vec::new() }.into_iter().rev() {
+                if !wanted() {
+                    break;
+                }
+                let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
+            }
+        }
+        RAISING.store(false, Ordering::SeqCst);
+        let _ = done.send(());
+    });
+    let ended = wait.recv_timeout(RAISE_WAIT).is_ok();
+    over.store(true, Ordering::SeqCst);
+    ended && crate::windows_list::visible(false).contains(&h) && in_the_way(h).is_empty()
+}
+
 /// Why the window's own close button would not close it now, if it would not: a modal dialog of its own holds the
 /// input, its class has no close (CS_NOCLOSE), or the app greyed out Close in its window menu.
 fn close_refused(h: HWND, name: &str) -> Option<String> {
@@ -503,7 +557,7 @@ pub fn act(window: &str, hwnd: Option<u64>, owner: Option<(u32, u64)>, op: Windo
                         return Err(unchanged(h, "restore"));
                     }
                 }
-                raise(h);
+                raise_settled(h);
                 // In front of every window of its own kind.
                 if wait(|| in_the_way(h).is_empty()) { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
             }
