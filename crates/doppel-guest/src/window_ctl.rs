@@ -256,8 +256,10 @@ impl Pull {
     /// not a part a window is dragged by (`dragged`); drag in the client area as usual.
     pub fn begin(h: HWND, part: isize, grab: (i32, i32)) -> Option<Pull> {
         doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
+        // (Before the raise, which may wait: what the window was when it was pressed.)
+        let zoomed = state(h) == "maximized";
         raise(h);
-        Some(Pull { h: h.0 as usize, part, grab, zoomed: state(h) == "maximized", start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
+        Some(Pull { h: h.0 as usize, part, grab, zoomed, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
     }
 
     /// A maximized window pulled by its title bar comes off the screen's edges, as under a person's mouse: it
@@ -390,7 +392,11 @@ fn slipped(dx: i32, dy: i32, slip_x: i32, slip_y: i32) -> bool {
 /// does), and not its own (owned windows stay above their owner).
 fn in_the_way(h: HWND) -> Vec<HWND> {
     let on_top = topmost(h);
-    let before = crate::windows_list::visible(false).into_iter().take_while(|&w| w != h);
+    let all = crate::windows_list::visible(false);
+    // A window that does not show (it hid itself meanwhile) has nothing in its way: without it in the list
+    // every window would count.
+    let ahead = all.iter().position(|&w| w == h).unwrap_or(0);
+    let before = all.into_iter().take(ahead);
     before.filter(|&w| unsafe { !IsIconic(w).as_bool() } && topmost(w) == on_top && !owned_by(w, h)).collect()
 }
 
