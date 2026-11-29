@@ -37,12 +37,14 @@ param(
 
     # The user's PATH as a list of folders with `folder` in it (`present`) or not: every other entry is kept as it
     # is written (quotes, %VARIABLES%, empty ones), and nothing changes when there is nothing to change. An entry is
-    # the folder when it names it after its variables are expanded, in any case, with or without a closing backslash
-    # or quotes; a folder whose name only begins the same (...\doppeldesk2) is another folder.
+    # the folder when it names it as written, in any case, with or without a closing backslash or quotes; a folder
+    # whose name only begins the same (...\doppeldesk2) is another folder. An entry with a %VARIABLE% in it is never
+    # the folder (this script writes the folder's full path, which has no '%'), so it is never taken out: expanded
+    # with the variables of this PowerShell, which may differ from the user's, it could name another folder.
     function Edit-PathList([string]$list, [string]$folder, [bool]$present) {
         $want = $folder.TrimEnd('\')
         # Ordinal, ignoring case as Windows does for paths (-ieq would also ignore characters such as U+00AD).
-        $same = { param($e) [string]::Equals([Environment]::ExpandEnvironmentVariables($e.Trim().Trim('"')).TrimEnd('\'), $want, [StringComparison]::OrdinalIgnoreCase) }
+        $same = { param($e) [string]::Equals($e.Trim().Trim('"').TrimEnd('\'), $want, [StringComparison]::OrdinalIgnoreCase) }
         $parts = @(if ($list) { $list -split ';' })
         $has = @($parts | Where-Object { $_.Trim() -and (& $same $_) }).Count -gt 0
         if ($present) {
@@ -59,7 +61,7 @@ param(
     # its %VARIABLES% expanded, and SetEnvironmentVariable would store that as a plain string, so an entry such as
     # %USERPROFILE%\bin would no longer follow the variable. The kind of value (REG_EXPAND_SZ or REG_SZ) stays.
     # Not setx: it cuts the value at 1024 characters.
-    # True when PATH was changed.
+    # True when PATH was changed ('untold' when it was, but Windows did not confirm telling the programs that run).
     function Set-UserPath([string]$folder, [bool]$present, [string]$key = 'HKCU:\Environment') {
         $k = Get-Item -LiteralPath $key
         $now = [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
@@ -69,12 +71,17 @@ param(
         New-ItemProperty -LiteralPath $key -Name 'Path' -Value $new -PropertyType $kind -Force | Out-Null
         if ($key -eq 'HKCU:\Environment') {
             # Programs started from now on (by Explorer, a new terminal) read the new PATH: tell them it changed.
-            try {
+            # SendMessageTimeout gives 0 when it failed or a window did not answer in time.
+            $told = try {
                 # Once per PowerShell session: a second Add-Type of this name with another definition would fail.
                 if (-not ('Doppeldesk.Env' -as [type])) { Add-Type -Namespace Doppeldesk -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, UIntPtr w, string l, uint flags, uint ms, out UIntPtr result);' }
                 $r = [UIntPtr]::Zero
-                [void][Doppeldesk.Env]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r)
-            } catch { Write-Warning "PATH is changed; programs started before a new sign-in may not see it yet ($_)" }
+                [Doppeldesk.Env]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r) -ne [IntPtr]::Zero
+            } catch { $false }
+            if (-not $told) {
+                Write-Warning "PATH is changed, but Windows did not confirm telling the programs that run: a terminal opened from Explorer may not find doppel until you sign in again"
+                return 'untold'
+            }
         }
         return $true
     }
@@ -149,12 +156,14 @@ param(
     if ($strangers) {
         throw "$Dir holds what is not doppeldesk's ($($strangers -join ', ')); nothing was changed. Move that out, or choose another folder with -Dir."
     }
-    # The folder is doppeldesk's when its mark is in it, or (an install made before there was a mark) one of the
-    # programs or their copies. Anything else that is there and not empty is the person's, even with files by the
-    # release's names in it (README.md, LICENSE).
+    # The folder is doppeldesk's when its mark is in it, as this script writes it (an empty file; links were refused
+    # above), or, for an install made before there was a mark, doppel.exe or doppel-guest.exe (the copies are made
+    # only by an install that writes the mark first). Anything else that is there and not empty is the person's,
+    # even with files by the release's names in it (README.md, LICENSE), or a .doppeldesk with something in it.
     $markPath = Join-Path $Dir $mark
     $there = Test-Path -LiteralPath $Dir
-    $owned = $there -and @(@($mark) + $programs + $copies | Where-Object { Test-Path -LiteralPath (Join-Path $Dir $_) -PathType Leaf }).Count -gt 0
+    $marked = (Test-Path -LiteralPath $markPath -PathType Leaf) -and (Get-Item -LiteralPath $markPath -Force).Length -eq 0
+    $owned = $there -and ($marked -or @($programs | Where-Object { Test-Path -LiteralPath (Join-Path $Dir $_) -PathType Leaf }).Count -gt 0)
     $empty = -not $there -or @(Get-DirEntries $Dir).Count -eq 0
 
     if ($Uninstall) {
@@ -164,7 +173,7 @@ param(
             throw "$Dir holds no doppeldesk install; nothing was removed"
         }
         if (-not $owned) {
-            throw "$Dir has no doppeldesk mark ($mark) and no doppel.exe or doppel-guest.exe, so it is not taken for an install; nothing was removed"
+            throw "$Dir has no doppeldesk mark (an empty $mark) and no doppel.exe or doppel-guest.exe, so it is not taken for an install; nothing was removed"
         }
         # The files one by one, each by its name and nothing recursive: the programs first (a doppel still running
         # stops this there, with all else in place), then the other files and the skill's folders. Then PATH, then
@@ -193,7 +202,7 @@ param(
     }
 
     if (-not $empty -and -not $owned) {
-        throw "$Dir is not empty and has no doppeldesk mark ($mark) or program in it; nothing was changed. Choose another folder with -Dir."
+        throw "$Dir is not empty and has no doppeldesk mark (an empty $mark) or program in it; nothing was changed. Choose another folder with -Dir."
     }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) ('doppeldesk-install-' + [Guid]::NewGuid().ToString('N'))
@@ -228,29 +237,42 @@ param(
         }
         Write-Host "sha256 ok: $have"
 
-        # The zip holds exactly the files and folders this script knows: a release with others needs the
-        # install.ps1 that came with it.
-        $out = Join-Path $work 'x'
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $out
-        # One folder at the top and nothing beside it.
-        $top = @(Get-ChildItem -LiteralPath $out -Force)
-        if ($top.Count -ne 1 -or -not $top[0].PSIsContainer) { throw "the zip does not hold one folder at its top ($(@($top | ForEach-Object Name) -join ', ')); nothing was installed" }
-        $from = $top[0].FullName
-        $inZip = @(Get-ChildItem -LiteralPath $from -Recurse -Force)
-        $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $from $_) -PathType Leaf) })
-        $extra = @($inZip | Where-Object { -not (& $holds $(if ($_.PSIsContainer) { $folders } else { $files }) $_.FullName.Substring($from.Length + 1)) } | ForEach-Object { $_.FullName.Substring($from.Length + 1) })
-        if ($missing -or $extra) {
+        # The zip holds exactly the files and folders this script knows, under one folder: read from its entries as
+        # they are written (unpacking would tidy a name such as top/./README.md), each part of a name a plain name.
+        # A release with other files needs the install.ps1 that came with it.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+        try { $entries = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
+        $tops = New-Object 'Collections.Generic.HashSet[string]'
+        $found = New-Object Collections.ArrayList
+        $extra = New-Object Collections.ArrayList
+        foreach ($entry in $entries) {
+            $parts = @($entry.Replace('\', '/').Split('/'))
+            $isDir = $parts[-1] -eq ''
+            if ($isDir) { $parts = @($parts[0..($parts.Count - 2)]) }
+            if (@($parts | Where-Object { $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' }).Count) { [void]$extra.Add($entry); continue }
+            [void]$tops.Add($parts[0])
+            $rel = @($parts | Select-Object -Skip 1) -join '\'
+            if (-not $rel) { if (-not $isDir) { [void]$extra.Add($entry) }; continue }
+            if (& $holds $(if ($isDir) { $folders } else { $files }) $rel) { if (-not $isDir) { [void]$found.Add($rel) } } else { [void]$extra.Add($rel) }
+        }
+        if ($tops.Count -ne 1) { throw "the zip does not hold one folder at its top ($(@($tops) -join ', ')); nothing was installed" }
+        $missing = @($files | Where-Object { -not (& $holds $found $_) })
+        if ($missing -or $extra.Count) {
             throw "the zip does not hold what this installer knows (missing: $($missing -join ', '); not known: $($extra -join ', ')); nothing was installed. Use the install.ps1 of that release."
         }
+        $out = Join-Path $work 'x'
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $out
+        $from = Join-Path $out ([string]@($tops)[0])
 
         # The folder and its mark first: from here on the folder is doppeldesk's for a later run, wherever this one
         # stops. Until a program is moved, a step that fails takes away what this run made.
         $madeDir = -not $there
         if ($madeDir) { New-Item -ItemType Directory -Path $Dir | Out-Null }
         $madeMark = -not (Test-Path -LiteralPath $markPath)
+        $wrote = New-Object Collections.ArrayList
         $undo = {
-            foreach ($rel in $programs) {
-                $p = Join-Path $Dir (Get-AsideName $rel 'new')
+            foreach ($p in $wrote) {
                 if (Test-Path -LiteralPath $p) { try { Remove-InstallFile $p } catch { } }
             }
             if ($madeMark) { try { Remove-InstallFile $markPath } catch { } }
@@ -266,11 +288,16 @@ param(
                 catch { throw "$p is in use (a doppel started before the last install is still running); close it and run this again" }
             }
             # Both new programs beside the old ones: when one cannot be written, the install there is untouched.
-            foreach ($rel in $programs) { Copy-InstallFile (Join-Path $from $rel) (Join-Path $Dir (Get-AsideName $rel 'new')) }
+            # What is at those names now is this run's (the copies there were removed above), part-written too.
+            foreach ($rel in $programs) {
+                $p = Join-Path $Dir (Get-AsideName $rel 'new')
+                [void]$wrote.Add($p)
+                Copy-InstallFile (Join-Path $from $rel) $p
+            }
         } catch {
             $err = $_
             & $undo
-            throw "could not write the programs ($err); what was there is as it was"
+            throw "could not write the programs ($err); the programs and files there are as they were"
         }
         # Then only renames, four: the old doppel.exe aside, the old doppel-guest.exe aside, the new doppel-guest.exe
         # in, the new doppel.exe in. Whenever doppel.exe is there, the doppel-guest.exe beside it is of its release
@@ -278,6 +305,7 @@ param(
         # the opposite order, and an undo that fails stops the rest: doppel.exe is then not there at all rather
         # than beside a doppel-guest.exe of another release, and running this again (or -Uninstall) finishes.
         $at = { param($name) Join-Path $Dir $name }
+        $had = (Test-Path -LiteralPath (& $at $main)) -or (Test-Path -LiteralPath (& $at $helper))
         $movedMain = $movedHelper = $placedHelper = $false
         try {
             if (Test-Path -LiteralPath (& $at $main)) { Move-InstallFile (& $at $main) (Get-AsideName $main); $movedMain = $true }
@@ -294,7 +322,8 @@ param(
                 throw "could not put the programs in place ($err), nor all the old ones back ($_): doppel.exe is not in $Dir now, so no doppel there starts with a doppel-guest.exe of another release. Run this again to install, or with -Uninstall to remove it."
             }
             & $undo
-            throw "could not put the programs in place ($err); the version that was there is back in its place"
+            if ($had) { throw "could not put the programs in place ($err); the version that was there is back in its place" }
+            throw "could not put the programs in place ($err); nothing was installed"
         }
         # The other files, written over in place: when one cannot be, the programs are the new pair already and
         # running this again writes the rest.
@@ -308,22 +337,27 @@ param(
         # The copies the last install moved aside, now that nothing of theirs runs any more (one that still runs
         # stays until the next install).
         foreach ($rel in $programs) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -Force -ErrorAction SilentlyContinue }
-        try { $onPath = (-not $NoPath) -and (Set-UserPath $Dir $true) }
+        try { $onPath = if ($NoPath) { $false } else { Set-UserPath $Dir $true } }
         catch { throw "installed to $Dir, but PATH could not be changed ($_); run this again, or add the folder to PATH yourself" }
 
         $exe = Join-Path $Dir 'doppel.exe'
-        Write-Host "Installed to $Dir$(if ($onPath) { ' and added to your PATH (terminals opened from now on find it)' })."
+        Write-Host "Installed to $Dir$(if ($onPath -eq 'untold') { ' and added to your PATH (see the warning above)' } elseif ($onPath) { ' and added to your PATH (terminals opened from now on find it)' })."
         $failed = New-Object Collections.ArrayList
         # A program run here under 'Continue': a line it writes to stderr is not an error of this script (with this
-        # script's own output redirected, 2>&1, PowerShell 5.1 would stop at that line).
+        # script's own output redirected, 2>&1, PowerShell 5.1 would stop at that line). It failed when it says so
+        # by its exit code (set to 0 first: a PowerShell command does not set it) or by an error: a newest entry in
+        # $Error ($? stays true after a script that only wrote one; the entry, not the count, as $Error may be full).
         $register = { param($name, $cmd)
             $ErrorActionPreference = 'Continue'
             if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
                 Write-Warning "$name was not found on PATH; register later with: $name $($cmd -join ' ')"
                 return
             }
-            & $name @cmd
-            if ($LASTEXITCODE -ne 0) { [void]$failed.Add("$name $($cmd -join ' ') (exit code $LASTEXITCODE)") }
+            $global:LASTEXITCODE = 0
+            $last = if ($Error.Count) { $Error[0] } else { $null }
+            try { & $name @cmd } catch { Write-Warning "$name $($cmd -join ' '): $_" }
+            $erred = $Error.Count -and -not [object]::ReferenceEquals($Error[0], $last)
+            if ($erred -or $LASTEXITCODE -ne 0) { [void]$failed.Add("$name $($cmd -join ' ') (exit code $LASTEXITCODE$(if ($erred) { ', an error' }))") }
         }
         if ($Claude) { & $register 'claude' @('mcp', 'add', '-s', 'user', 'doppeldesk', '--', $exe, 'mcp') }
         if ($Codex) { & $register 'codex' @('mcp', 'add', 'doppeldesk', '--', $exe, 'mcp') }
@@ -331,7 +365,9 @@ param(
         if (-not ($Claude -or $Codex)) {
             Write-Host "Register it with your agent, for example: claude mcp add -s user doppeldesk -- `"$exe`" mcp"
         }
-        Write-Host "An agent that is already running keeps the old version until it is restarted."
+        if ($movedMain -or $movedHelper) {
+            Write-Host "Restart the agents that are already running: until then each runs the doppel it started with, and that one starts its next session with the doppel-guest.exe installed now, of another release."
+        }
         if ($failed) { throw "installed, but this did not work: $($failed -join '; ')" }
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $tls

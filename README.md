@@ -208,7 +208,8 @@ Codex and install the agent skill, run it with switches:
 doppeldesk` or `codex mcp remove doppeldesk`). `-Skill` puts the skill where Claude Code reads it
 (`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
 that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
-once restarted.
+once restarted. Until then an agent that runs the old doppel starts its next session with the new `doppel-guest.exe`,
+of another release: restart the agents that are running after an install.
 
 The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
 files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`

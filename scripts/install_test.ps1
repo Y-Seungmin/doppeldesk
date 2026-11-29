@@ -29,12 +29,16 @@ Check 'already there: nothing changes' (Edit-PathList "C:\x;$d;C:\y" $d $true) "
 Check 'there in other case and with a backslash: nothing changes' (Edit-PathList 'C:\x;c:\users\A\appdata\local\programs\DOPPELDESK\' $d $true) 'C:\x;c:\users\A\appdata\local\programs\DOPPELDESK\'
 Check 'there in quotes: nothing changes' (Edit-PathList "`"$d`";C:\x" $d $true) "`"$d`";C:\x"
 $env:DOPPEL_TEST_HOME = 'C:\Users\a'
-Check 'there as %VARIABLE%: nothing changes' (Edit-PathList '%DOPPEL_TEST_HOME%\AppData\Local\Programs\doppeldesk;C:\x' $d $true) '%DOPPEL_TEST_HOME%\AppData\Local\Programs\doppeldesk;C:\x'
+Check 'an entry with a %VARIABLE% is another entry, never expanded' (Edit-PathList '%DOPPEL_TEST_HOME%\AppData\Local\Programs\doppeldesk;C:\x' $d $true) "%DOPPEL_TEST_HOME%\AppData\Local\Programs\doppeldesk;C:\x;$d"
 Check 'other entries stay as written (%VARIABLE%, quotes, empty ones)' (Edit-PathList '%SystemRoot%\x;;"C:\a b"' $d $true) "%SystemRoot%\x;;`"C:\a b`";$d"
 Check 'a folder that only begins the same is another folder' (Edit-PathList "${d}2" $d $true) "${d}2;$d"
 # Removed
 Check 'remove: only that entry goes' (Edit-PathList "C:\x;$d;C:\y" $d $false) 'C:\x;C:\y'
-Check 'remove: every way it is written' (Edit-PathList "$d\;C:\x;`"$d`";%DOPPEL_TEST_HOME%\AppData\Local\Programs\DoppelDesk" $d $false) 'C:\x'
+Check 'remove: every way it is written (not with a %VARIABLE%)' (Edit-PathList "$d\;C:\x;`"$d`";%DOPPEL_TEST_HOME%\AppData\Local\Programs\DoppelDesk" $d $false) 'C:\x;%DOPPEL_TEST_HOME%\AppData\Local\Programs\DoppelDesk'
+# A variable changed in this PowerShell only does not make someone else's entry ours.
+$env:DOPPEL_TEST_TOOLS = Split-Path $d
+Check 'remove: an entry of the person''s with a %VARIABLE% stays, whatever this shell''s variables are' (Edit-PathList "%DOPPEL_TEST_TOOLS%\doppeldesk;$d;C:\x" $d $false) '%DOPPEL_TEST_TOOLS%\doppeldesk;C:\x'
+Remove-Item Env:DOPPEL_TEST_TOOLS
 Check 'remove: a folder that only begins the same stays' (Edit-PathList "${d}2;$d;C:\x" $d $false) "${d}2;C:\x"
 Check 'remove: other entries stay as written' (Edit-PathList "%SystemRoot%\x;;$d;`"C:\a b`";" $d $false) "%SystemRoot%\x;;`"C:\a b`";"
 Check 'remove: not there, nothing changes' (Edit-PathList 'C:\x;;' $d $false) 'C:\x;;'
@@ -187,7 +191,7 @@ if ($Zip) {
         $before = & $sums
         $lock = [IO.File]::Open((Join-Path $to 'doppel-guest.new.exe'), 'OpenOrCreate', 'ReadWrite', 'None')
         try { $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath') } finally { $lock.Close() }
-        Check 'a new program that cannot be written leaves the old pair as it was' ($out -match 'is as it was' -and (& $sums) -eq $before -and -not (Test-Path (Join-Path $to 'doppel.new.exe'))) $true
+        Check 'a copy left by a stopped install, held open, stops the run; the old pair is as it was' ($out -match 'are as they were' -and (& $sums) -eq $before -and -not (Test-Path (Join-Path $to 'doppel.new.exe'))) $true
         # When an old one cannot be moved aside (held open), the one moved already is put back.
         $lock = [IO.File]::Open((Join-Path $to 'doppel-guest.exe'), 'Open', 'Read', 'Read')
         try { $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath') } finally { $lock.Close() }
@@ -277,6 +281,39 @@ if ($Zip) {
         Set-Content -LiteralPath "$spaced.sha256" ('  ' + (Get-FileHash -LiteralPath $spaced).Hash.ToLowerInvariant() + '  spaced.zip')
         $out = & $run @('-Zip', $spaced, '-Dir', (Join-Path $work 'spaced'), '-NoPath')
         Check 'a .sha256 with spaces before the sum is read' ($out -match 'sha256 ok' -and (Test-Path (Join-Path $work 'spaced\doppel.exe'))) $true
+        # The zip's entries are read as they are written: top/./README.md is not README.md.
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $dotted = Join-Path $work 'dotted.zip'
+        Copy-Item -LiteralPath $zipPath -Destination $dotted
+        $za = [IO.Compression.ZipFile]::Open($dotted, 'Update')
+        try {
+            $readmeEntry = @($za.Entries | Where-Object { $_.FullName -like '*/README.md' -or $_.FullName -like '*\README.md' })[0]
+            $topName = $readmeEntry.FullName.Substring(0, $readmeEntry.FullName.Length - 'README.md'.Length)
+            $copyEntry = $za.CreateEntry($topName + './README.md')
+            $in = $readmeEntry.Open(); $outStream = $copyEntry.Open(); $in.CopyTo($outStream); $outStream.Dispose(); $in.Dispose()
+            $readmeEntry.Delete()
+        } finally { $za.Dispose() }
+        Set-Content -LiteralPath "$dotted.sha256" ((Get-FileHash -LiteralPath $dotted).Hash.ToLowerInvariant() + '  dotted.zip')
+        $out = & $run @('-Zip', $dotted, '-Dir', (Join-Path $work 'no'), '-NoPath')
+        Check 'a zip entry top/./README.md is not taken for README.md' ($out -match 'missing: README.md' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        # A .doppeldesk with something in it is not doppeldesk's mark: a folder with it and a README.md is the person's.
+        $notMark = Join-Path $work 'notmark'
+        New-Item -ItemType Directory -Path $notMark | Out-Null
+        Set-Content -LiteralPath (Join-Path $notMark '.doppeldesk') 'mine'
+        Set-Content -LiteralPath (Join-Path $notMark 'README.md') 'mine'
+        $out = & $run @('-Zip', $zipPath, '-Dir', $notMark, '-NoPath')
+        $noInstall = $out -match 'has no doppeldesk mark'
+        $out = & $run @('-Uninstall', '-Dir', $notMark, '-NoPath')
+        Check 'a .doppeldesk with something in it is not the mark: no install into the folder, nor uninstall' ($noInstall -and $out -match 'not taken for an install' -and (Get-Content (Join-Path $notMark 'README.md')) -eq 'mine' -and (Get-Content (Join-Path $notMark '.doppeldesk')) -eq 'mine') $true
+        # A registration that fails by a PowerShell error, with no exit code, is told as failed (a codex of the
+        # test's own, first on PATH for that run: it writes an error and sets no exit code).
+        $fake = Join-Path $work 'fakebin'
+        New-Item -ItemType Directory -Path $fake | Out-Null
+        Set-Content -LiteralPath (Join-Path $fake 'codex.ps1') 'Write-Error "fake codex: not registered"'
+        $pathBefore = $env:PATH
+        $env:PATH = "$fake;$env:PATH"
+        try { $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work 'reg'), '-NoPath', '-Codex') } finally { $env:PATH = $pathBefore }
+        Check 'a registration that writes an error and sets no exit code is told as failed' ($out -match 'this did not work: codex' -and (Test-Path (Join-Path $work 'reg\doppel.exe'))) $true
         # A skill folder marked read-only is removed too.
         $ro = Join-Path $work 'ro'
         $null = & $run @('-Zip', $zipPath, '-Dir', $ro, '-NoPath')
@@ -337,14 +374,34 @@ if ($Zip) {
             }
             Check "renames $($case.moves) fail: no doppel.exe is left, and the $($case.then) run again finishes" ($closed -and $after) $true
         }
+        # I4/I5 over an install: the second new program cannot be written: the old pair is as it was, no copy left.
+        $null = & $run @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+        & $makeOld $up
+        & $setFaults @{ COPY = '*doppel-guest.new.exe' }
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+        Check 'over an install, the second new program cannot be written: the old pair is as it was' ($out -match 'are as they were' -and (& $pair $up) -eq $oldPair -and -not (& $leftover $up)) $true
+        # I4: a copy left by an earlier run, and an old copy still in use: the run stops, and does not take away
+        # what it did not write.
+        Set-Content -LiteralPath (Join-Path $up 'doppel-guest.new.exe') 'left'
+        Set-Content -LiteralPath (Join-Path $up 'doppel.old.exe') 'in use'
+        & $setFaults @{}
+        $lock = [IO.File]::Open((Join-Path $up 'doppel.old.exe'), 'Open', 'Read', 'Read')
+        try { $out = & $run @('-Zip', $zipPath, '-Dir', $up, '-NoPath') } finally { $lock.Close() }
+        Check 'an old copy in use stops the run, and the copy it did not write stays' ($out -match 'is in use' -and (Get-Content (Join-Path $up 'doppel-guest.new.exe')) -eq 'left' -and (& $pair $up) -eq $oldPair) $true
+        Remove-Item -LiteralPath (Join-Path $up 'doppel-guest.new.exe'), (Join-Path $up 'doppel.old.exe')
+        # RB on a new folder: the new doppel.exe cannot be put in: nothing was installed, and the folder is gone again.
+        $first = Join-Path $work 'first'
+        & $setFaults @{ MOVES = '2' }
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $first, '-NoPath')
+        Check 'a new folder whose doppel.exe cannot be put in: nothing installed, the folder gone again' ($out -match 'nothing was installed' -and -not (Test-Path -LiteralPath $first)) $true
         # I3..I5: a new program that cannot be written, to a new folder and to an empty one: gone again, or empty.
         $fresh = Join-Path $work 'fresh'
         & $setFaults @{ COPY = '*doppel-guest.new.exe' }
         $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh, '-NoPath')
-        $gone = $out -match 'is as it was' -and -not (Test-Path -LiteralPath $fresh)
+        $gone = $out -match 'are as they were' -and -not (Test-Path -LiteralPath $fresh)
         New-Item -ItemType Directory -Path $fresh | Out-Null
         $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh, '-NoPath')
-        Check 'a new program that cannot be written: a new folder is gone again, an empty one left empty' ($gone -and $out -match 'is as it was' -and (& $names $fresh) -eq '') $true
+        Check 'a new program that cannot be written: a new folder is gone again, an empty one left empty' ($gone -and $out -match 'are as they were' -and (& $names $fresh) -eq '') $true
         # I7: another file that cannot be written: the new pair and the mark are there, PATH not yet; run again,
         # all of it and PATH (the test's key).
         & $setFaults @{ COPY = '*SKILL.md' }
