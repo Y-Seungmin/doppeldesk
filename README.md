@@ -30,9 +30,9 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
   network. Windows Sandbox is a separate machine that is thrown away.
 - **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More
   info, Run anyway). To check what you downloaded, compare its hash with the first field of the release's
-  `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind):
-  `(Get-FileHash -LiteralPath <zip>).Hash -eq (Get-Content -LiteralPath <zip>.sha256).Split(' ')[0]` says `True`
-  for the right file.
+  `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind). With the zip's path in `$z`,
+  `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]` says `True` for
+  the right file.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys; dragging something from one window into another
   (OLE drag and drop); Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on
