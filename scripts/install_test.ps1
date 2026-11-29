@@ -159,6 +159,19 @@ if ($Zip) {
         Remove-Item -LiteralPath (Join-Path $half 'doppel.exe')
         $out = & $run @('-Uninstall', '-Dir', $half, '-NoPath')
         Check 'an uninstall that did not finish can be run again' (Test-Path -LiteralPath $half) $false
+        # The uninstall does not take a folder of the person's that holds only files by the release's other names.
+        $out = & $run @('-Uninstall', '-Dir', $readme, '-NoPath')
+        Check 'uninstall of a folder with only a README.md of the person''s refuses' ($out -match 'holds no doppel.exe or doppel-guest.exe' -and (Test-Path -LiteralPath (Join-Path $readme 'README.md'))) $true
+        # A name that differs from the release's only by a character such as U+00AD is not the release's.
+        $softDir = Join-Path $work 'soft'
+        New-Item -ItemType Directory -Path $softDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $softDir "READ$([char]0xAD)ME.md") 'mine'
+        & $refused 'a file whose name has a soft hyphen in it is not doppeldesk''s' $softDir @('-Uninstall', '-Dir', $softDir, '-NoPath')
+        # -Dir only as a folder on disk, as it is.
+        $out = & $run @('-Zip', $zipPath, '-Dir', 'HKCU:\Software\doppeldesk-install-test-no', '-NoPath')
+        Check 'a registry -Dir is refused' ($out -match 'must be a folder on disk' -and -not (Test-Path 'HKCU:\Software\doppeldesk-install-test-no')) $true
+        $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work '%TEMP%x'), '-NoPath')
+        Check 'a -Dir with %VARIABLES% is refused' ($out -match "has a '%' in it" -and -not (Test-Path -LiteralPath (Join-Path $work '%TEMP%x'))) $true
         # A zip with something beside its folder is refused.
         $beside = Join-Path $work 'beside'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $beside
