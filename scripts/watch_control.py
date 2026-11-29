@@ -459,6 +459,8 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
         """The pointer rests over a point of the agent desktop, no button held: what the guest says is there
         (`ControlAck::over`), for the pointer's shape (10 to 17: a border or corner, sizing arrows)."""
         x, y = window_point(h, mb, ax, ay)
+        # The window tells the guest the agent pixel its own pixel shows: as far off as one of its pixels is wide.
+        off = 1000 // max(window_point(h, mb, ax + 1000, ay)[0] - x, 1) + 2
         u.PostMessageW(h, 0x200, 0, lparam(x, y))
 
         def told():
@@ -466,7 +468,7 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
                 over = json.load(open(os.path.join(mb, "ctl-ack.json"))).get("over")
             except (OSError, ValueError):
                 return None
-            return over["part"] if over and abs(over["at"][0] - ax) <= 3 and abs(over["at"][1] - ay) <= 3 else None
+            return over["part"] if over and abs(over["at"][0] - ax) <= off and abs(over["at"][1] - ay) <= off else None
         return wait(told, 3, step=0.02)
 
     right, low = pw["x"] + pw["w"] - 3, pw["y"] + pw["h"] - 3

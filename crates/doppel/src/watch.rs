@@ -697,6 +697,9 @@ impl Shape {
     }
 }
 
+/// The mouse buttons in the `wParam` of a mouse message: left, right, middle (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON).
+const ANY_BUTTON: usize = 0x1 | 0x2 | 0x10;
+
 /// How far (agent desktop pixels, each way) the pointer may be from the point the guest's answer is about for
 /// that answer to count: the answer to where the pointer is now comes a moment later, and the shape must not
 /// flicker while the pointer moves along a border.
@@ -720,9 +723,10 @@ fn shape_now(s: &State) -> Shape {
     if !(s.ctl.on && s.ctl.say.acked) {
         return Shape::Arrow;
     }
-    // A window dragged by a border: the border's arrows for as long as the button is held, wherever the pointer is.
+    // A window dragged by a border: the border's arrows for as long as the button is held, wherever the pointer
+    // is. Only the window this drag holds: the guest's answer to the drag before may come during this one.
     let held = match s.ctl.press {
-        Some((Button::Left, .., Some(_))) => s.ctl.say.held.map(|held| held.part),
+        Some((Button::Left, at, .., Some(_))) => s.ctl.say.held.filter(|held| held.from == [at.0, at.1]).map(|held| held.part),
         _ => None,
     };
     pointer_shape(s.ctl.hover, s.ctl.say.over, held)
@@ -743,22 +747,23 @@ fn hover(s: &mut State, x: i32, y: i32) {
     }
 }
 
-/// Set the pointer's shape now, when it has changed and the pointer is over this window's client area (Windows
-/// asks for the shape only when the pointer moves; the guest's answer comes while it rests).
+/// Set the pointer's shape now, when it is not the one set last and the pointer is this window's: over its
+/// client area, or anywhere while this window holds the mouse for a drag (Windows asks for the shape only when
+/// the pointer moves, and not at all during a drag; the guest's answer comes while it rests). A shape that
+/// could not be set now is not taken for set.
 fn show_shape(s: &mut State, hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IDC_ARROW, SetCursor, WindowFromPoint};
     let shape = shape_now(s);
-    if std::mem::replace(&mut s.ctl.shape, shape) == shape {
+    if s.ctl.shape == shape {
         return;
     }
     unsafe {
         let (mut p, mut client) = (POINT::default(), RECT::default());
-        if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != hwnd {
-            return;
-        }
-        let inside = ScreenToClient(hwnd, &mut p).as_bool() && GetClientRect(hwnd, &mut client).is_ok() && p.x >= 0 && p.y >= 0 && p.x < client.right && p.y < client.bottom;
-        if inside && let Some(cursor) = shape.cursor().or_else(|| LoadCursorW(None, IDC_ARROW).ok()) {
+        let mut over = || GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == hwnd && ScreenToClient(hwnd, &mut p).as_bool() && GetClientRect(hwnd, &mut client).is_ok() && p.x >= 0 && p.y >= 0 && p.x < client.right && p.y < client.bottom;
+        if (GetCapture() == hwnd || over()) && let Some(cursor) = shape.cursor().or_else(|| LoadCursorW(None, IDC_ARROW).ok()) {
             SetCursor(Some(cursor));
+            s.ctl.shape = shape;
         }
     }
 }
@@ -1169,8 +1174,12 @@ fn queue(pending: &mut Vec<Action>, a: Action) {
     match (&a, pending.last_mut()) {
         (Action::TypeText { text }, Some(Action::TypeText { text: last })) => last.push_str(text),
         (Action::DragLive { part: DragPart::Move | DragPart::End, .. }, Some(last @ Action::DragLive { part: DragPart::Move, .. })) => *last = a,
-        // Of the questions about what is under the pointer, the one about where it is now.
-        (Action::Hover { .. }, Some(last @ Action::Hover { .. })) => *last = a,
+        // Of the questions about what is under the pointer, only the one about where it is now, wherever the
+        // older ones wait among the input.
+        (Action::Hover { .. }, _) => {
+            pending.retain(|waits| !matches!(waits, Action::Hover { .. }));
+            pending.push(a);
+        }
         _ => pending.push(a),
     }
 }
@@ -1476,8 +1485,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // Over the client area: sizing arrows where a press would size a window of the agent desktop.
             windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 => {
-                let shape = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(shape_now))).unwrap_or_default();
-                match shape.cursor() {
+                // (The arrow, while the state is in use: the next move or tick sets it right.)
+                let shape = STATE.with(|s| {
+                    s.try_borrow_mut().ok().and_then(|mut s| {
+                        s.as_mut().map(|s| {
+                            s.ctl.shape = shape_now(s);
+                            s.ctl.shape
+                        })
+                    })
+                });
+                match shape.unwrap_or_default().cursor() {
                     Some(cursor) => {
                         windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cursor));
                         LRESULT(1)
@@ -2168,6 +2185,12 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     s.ctl.clicked = s.ctl.press_on.map(|on| (button, on));
                 }
                 ctl(s, action);
+                // The pointer rests where the button was let go, over what that press left there: asked anew
+                // (no move comes to ask it), after what was just sent.
+                s.ctl.hover = None;
+                if wp.0 & ANY_BUTTON == 0 {
+                    hover(s, x, y);
+                }
             }
             true
         }
@@ -2175,7 +2198,8 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // A left press that has moved is passed on while it moves, so that a window dragged by its title bar
             // or border follows the pointer. Only a move with that button down is of the press.
             let Some((Button::Left, at, (x0, y0), _, passed)) = s.ctl.press else {
-                if s.ctl.press.is_none() {
+                // With no button down at all: one pressed outside the picture and held is no pointer at rest.
+                if s.ctl.press.is_none() && wp.0 & ANY_BUTTON == 0 {
                     let (x, y) = point();
                     hover(s, x, y);
                 }
@@ -3081,7 +3105,7 @@ mod tests {
         for a in [Action::Hover { x: 1, y: 1 }, Action::Hover { x: 2, y: 2 }, Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }] {
             queue(&mut pending, a);
         }
-        assert_eq!(pending, [Action::Hover { x: 2, y: 2 }, Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }]);
+        assert_eq!(pending, [Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }]);
     }
 
     #[test]
