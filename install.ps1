@@ -8,6 +8,10 @@
 # It downloads the release zip and its .sha256 from GitHub, stops unless the two agree, copies the files to
 # %LOCALAPPDATA%\Programs\doppeldesk and adds that folder to the user's PATH. It registers doppeldesk with an
 # agent only when asked (-Claude, -Codex), and installs the agent skill only when asked (-Skill).
+#
+# What it guards against: mistakes (a wrong -Dir, files of yours in it, a zip that is not the release's). Out of
+# its scope: another program running as you that arranges or swaps the folder while this runs (links put in
+# place, files changed between the look and the copy); a program with your rights could change the files anyway.
 [CmdletBinding()]
 # Named so that `irm | iex`, which runs this in the person's own session, leaves their variables alone; the
 # switches are the short names.
@@ -104,14 +108,20 @@ param(
         return @($odd)
     }
 
-    $Dir = [IO.Path]::GetFullPath($Dir)
+    # Relative to where PowerShell is (not the process's working folder), as a full path.
+    $Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
+    if ($Dir.Contains(';')) { throw "-Dir '$Dir' has a ';' in it, which PATH cannot hold; choose another folder" }
     $strangers = @(Get-Strangers $Dir)
     if ($strangers) {
         throw "$Dir holds what is not doppeldesk's ($($strangers -join ', ')); nothing was changed. Move that out, or choose another folder with -Dir."
     }
+    # A folder that is there and not empty is used only when it is an install (doppel.exe in it); one that holds
+    # only some of its files is what an uninstall that did not finish left, and only an uninstall takes it.
+    $there = (Test-Path -LiteralPath $Dir) -and @(Get-ChildItem -LiteralPath $Dir -Force).Count -gt 0
+    $installed = Test-Path -LiteralPath (Join-Path $Dir 'doppel.exe') -PathType Leaf
 
     if ($Uninstall) {
-        if (-not (Test-Path -LiteralPath (Join-Path $Dir 'doppel.exe') -PathType Leaf)) { throw "$Dir holds no doppeldesk install; nothing was removed" }
+        if (-not (Test-Path -LiteralPath $Dir)) { throw "$Dir holds no doppeldesk install; nothing was removed" }
         try { Remove-Item -LiteralPath $Dir -Recurse -Force }
         catch { throw "could not remove all of $Dir (is doppel still running? close the agents that use it, and any 'doppel watch' window), and PATH was left as it was: $_" }
         $fromPath = (-not $NoPath) -and (Set-UserPath $Dir $false)
@@ -119,6 +129,10 @@ param(
         Write-Host "If you registered it with an agent, remove it there too: claude mcp remove doppeldesk / codex mcp remove doppeldesk"
         Write-Host "The agent skill, if installed: delete the doppeldesk folder in your agent's skills folder."
         return
+    }
+
+    if ($there -and -not $installed) {
+        throw "$Dir is not empty and holds no doppel.exe (an uninstall that did not finish?); nothing was changed. Run -Uninstall for it, or choose another folder with -Dir."
     }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) ('doppeldesk-install-' + [Guid]::NewGuid().ToString('N'))
@@ -157,7 +171,10 @@ param(
         # install.ps1 that came with it.
         $out = Join-Path $work 'x'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $out
-        $from = @(Get-ChildItem -LiteralPath $out -Directory)[0].FullName
+        # One folder at the top and nothing beside it.
+        $top = @(Get-ChildItem -LiteralPath $out -Force)
+        if ($top.Count -ne 1 -or -not $top[0].PSIsContainer) { throw "the zip does not hold one folder at its top ($(@($top | ForEach-Object Name) -join ', ')); nothing was installed" }
+        $from = $top[0].FullName
         $inZip = @(if ($from) { Get-ChildItem -LiteralPath $from -Recurse -Force | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.FullName.Substring($from.Length + 1) } })
         $missing = @($files | Where-Object { -not ($from -and (Test-Path -LiteralPath (Join-Path $from $_) -PathType Leaf)) })
         $extra = @($inZip | Where-Object { $files -notcontains $_ })

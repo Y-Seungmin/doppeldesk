@@ -46,7 +46,9 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
   info, Run anyway). To check what you downloaded, compare its hash with the first field of the release's
   `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind). With the zip's path in `$z`,
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]` says `True` for
-  the right file.
+  the right file (`install.ps1` checks this itself). Releases made while this repository is public also carry a
+  GitHub build provenance attestation, which says the zip was built by this repository's workflow:
+  `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys; dragging something from one window into another
   (OLE drag and drop); Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on
@@ -203,8 +205,14 @@ Codex and install the agent skill, run it with switches:
 
 `-Version 0.2.1` picks a release, `-Zip <file>` installs a zip already downloaded (its `.sha256` beside it), and
 `-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove
-doppeldesk` or `codex mcp remove doppeldesk`). Installing over a doppel that is running works: the running file is
-renamed aside and deleted by the next install; agents use the new one once restarted.
+doppeldesk` or `codex mcp remove doppeldesk`). `-Skill` puts the skill where Claude Code reads it
+(`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
+that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
+once restarted.
+
+The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
+files in it, or a link (junction, symbolic link) in it, is not touched. That guards against mistakes such as a wrong
+`-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
 
 ## Build
 

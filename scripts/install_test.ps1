@@ -141,9 +141,33 @@ if ($Zip) {
         $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
         $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
         Check 'uninstall removes the install and its folder, and says nothing of PATH it did not touch' ((-not (Test-Path $to)) -and $out -notmatch 'from your PATH') $true
-        Push-Location $work
-        try { $out = & $run @('-Zip', $zipPath, '-Dir', '.\rel', '-NoPath') } finally { Pop-Location }
-        Check 'a relative -Dir is the full path' ($out -match [regex]::Escape("Installed to $(Join-Path $work 'rel')")) $true
+        # Relative to where PowerShell is, not to the process's working folder (run in one session that moves).
+        $sb = "Set-Location -LiteralPath '$work'; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$script'))) -Zip '$zipPath' -Dir '.\rel' -NoPath"
+        $out = & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
+        Check 'a relative -Dir is where PowerShell is' ($out -match [regex]::Escape("Installed to $(Join-Path $work 'rel')")) $true
+        $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work 'a;b'), '-NoPath')
+        Check 'a -Dir with a semicolon is refused' ($out -match "has a ';' in it" -and -not (Test-Path -LiteralPath (Join-Path $work 'a;b'))) $true
+        # A folder of the person's that holds only a file by one of the release's names is not an install.
+        $readme = Join-Path $work 'readme-only'
+        New-Item -ItemType Directory -Path $readme | Out-Null
+        Set-Content -LiteralPath (Join-Path $readme 'README.md') 'mine'
+        $out = & $run @('-Zip', $zipPath, '-Dir', $readme, '-NoPath')
+        Check 'a folder with only a README.md of the person''s is not installed into' ($out -match 'holds no doppel.exe' -and (Get-Content (Join-Path $readme 'README.md')) -eq 'mine') $true
+        # What an uninstall that did not finish left (doppel.exe gone, the rest there) is taken by the next one.
+        $half = Join-Path $work 'half'
+        $out = & $run @('-Zip', $zipPath, '-Dir', $half, '-NoPath')
+        Remove-Item -LiteralPath (Join-Path $half 'doppel.exe')
+        $out = & $run @('-Uninstall', '-Dir', $half, '-NoPath')
+        Check 'an uninstall that did not finish can be run again' (Test-Path -LiteralPath $half) $false
+        # A zip with something beside its folder is refused.
+        $beside = Join-Path $work 'beside'
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $beside
+        Set-Content -LiteralPath (Join-Path $beside 'extra.txt') 'x'
+        $bz = Join-Path $work 'beside.zip'
+        Compress-Archive -Path (Join-Path $beside '*') -DestinationPath $bz
+        Set-Content -LiteralPath "$bz.sha256" ((Get-FileHash -LiteralPath $bz).Hash.ToLowerInvariant() + '  beside.zip')
+        $out = & $run @('-Zip', $bz, '-Dir', (Join-Path $work 'no'), '-NoPath')
+        Check 'a zip with a file beside its folder is not installed' ($out -match 'one folder at its top' -and -not (Test-Path (Join-Path $work 'no'))) $true
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
