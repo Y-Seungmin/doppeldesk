@@ -452,7 +452,8 @@ pub fn raise_settled(h: HWND) -> bool {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         // Asked only while the raise is still waited for and the window is still there to be raised: looked
         // at right before each request.
-        let wanted = || !given_up.load(Ordering::SeqCst) && crate::windows_list::visible(false).contains(&h);
+        // (Whether it is still waited for is the last thing looked at.)
+        let wanted = || crate::windows_list::visible(false).contains(&h) && !given_up.load(Ordering::SeqCst);
         if wanted() {
             unsafe {
                 let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
@@ -463,6 +464,11 @@ pub fn raise_settled(h: HWND) -> bool {
         let mut asked: Vec<HWND> = Vec::new();
         while let Some(w) = in_the_way(h).into_iter().rev().find(|w| !asked.contains(w)) {
             asked.push(w);
+            // Still of the raised window's kind (one that became always-on-top a moment ago would lose that
+            // by going behind a window that is not), then whether the raise is still wanted.
+            if topmost(w) != topmost(h) {
+                continue;
+            }
             if !wanted() {
                 break;
             }
@@ -574,7 +580,8 @@ pub fn act(window: &str, hwnd: Option<u64>, owner: Option<(u32, u64)>, op: Windo
                 }
                 raise_settled(h);
                 // In front of every window of its own kind.
-                if wait(|| in_the_way(h).is_empty()) { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
+                // (Not minimized again meanwhile: that is in front of nothing.)
+                if wait(|| in_the_way(h).is_empty()) && !IsIconic(h).as_bool() { Ok(format!("{} (in front)", shown(h))) } else { Err(unchanged(h, "come to the front")) }
             }
             WindowOp::Close => {
                 if let Some(why) = close_refused(h, &name) {
