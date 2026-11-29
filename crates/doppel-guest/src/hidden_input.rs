@@ -415,7 +415,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
     let part = frame_part(target, from.0, from.1);
     let pressed = part == frame_part(target, to.0, to.1) && crate::window_ctl::is_frame_button(part);
     if button == Button::Left
-        && let Some(done) = if pressed { crate::window_ctl::frame_click(target, part, false) } else { crate::window_ctl::frame_drag(target, part, from, to.0 - from.0, to.1 - from.1) }
+        && let Some(done) = if pressed { crate::window_ctl::frame_click(target, part, false) } else { crate::window_ctl::frame_drag(target, part, from, to.0.saturating_sub(from.0), to.1.saturating_sub(from.1)) }
     {
         done?;
         std::thread::sleep(SETTLE);
@@ -432,7 +432,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
     let steps = crate::input::DRAG_STEPS;
     for i in 1..=steps {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let (x, y) = (from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
+        let (x, y) = (crate::input::along(from.0, to.0, i, steps), crate::input::along(from.1, to.1, i, steps));
         post(target, WM_MOUSEMOVE, mk, make_lparam(x - ox, y - oy))?;
     }
     post(target, down + 1, 0, make_lparam(to.0 - ox, to.1 - oy))?;

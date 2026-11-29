@@ -262,7 +262,8 @@ impl Pull {
     /// goes back to the size it had, under the pointer (`unzoomed`), and the drag goes on from there. Whether
     /// the drag may go on: not while the pointer has hardly moved (a press that slips is no drag). A window
     /// that does not go back in time is an error, which ends the drag: moved on later from where it was
-    /// maximized, it would be made as large as the screen again (review of f8db829).
+    /// maximized, it would be made as large as the screen again (review of f8db829). The error does not say
+    /// that nothing was done: the window was asked to go back, which cannot be taken back, and may yet do so.
     fn unzoom(&mut self, h: HWND, dx: i32, dy: i32) -> Result<bool, String> {
         use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SM_CXDRAG, SM_CYDRAG, WINDOWPLACEMENT};
@@ -279,8 +280,13 @@ impl Pull {
         let top = unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut screen) }.as_bool().then_some(screen.rcMonitor.top);
         let (zoomed, normal) = (rect(h), placed.rcNormalPosition);
         syscommand(h, SC_RESTORE)?;
-        if !wait(|| state(h) == "normal" || !unsafe { IsWindow(Some(h)) }.as_bool()) || state(h) != "normal" {
-            return Err(format!("{}the maximized window did not go back to its own size, so it was not moved", crate::windows_list::NOTHING_DONE));
+        let gone = || !unsafe { IsWindow(Some(h)) }.as_bool();
+        let back = wait(|| gone() || state(h) == "normal");
+        if gone() {
+            return Err(format!("{}the window that was dragged is gone", crate::windows_list::NOTHING_DONE));
+        }
+        if !back || state(h) != "normal" {
+            return Err("not moved: the maximized window was asked to go back to its own size and has not done so yet (it may still, where it was before it was maximized); look again before dragging it".to_string());
         }
         self.start = unzoomed(self.grab, zoomed, (normal.right - normal.left, normal.bottom - normal.top), top.unwrap_or(zoomed[1]));
         self.asked = None;

@@ -125,6 +125,12 @@ fn plan_key(scan: i16, caps_letter: bool) -> Option<(u16, bool)> {
 /// Steps a drag moves in, 10 ms apart: enough for apps that only start dragging past a threshold.
 pub const DRAG_STEPS: i32 = 20;
 
+/// Step `i` of `steps` on the way from `a` to `b`. (The numbers are an agent's: far apart, their difference is
+/// none an i32 holds.)
+pub fn along(a: i32, b: i32, i: i32, steps: i32) -> i32 {
+    (a as i64 + (b as i64 - a as i64) * i as i64 / steps.max(1) as i64) as i32
+}
+
 /// Press, move the real cursor in steps, release.
 pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> windows::core::Result<()> {
     let (down, up) = match button {
@@ -136,7 +142,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> windows::core::
     send(down)?;
     for i in 1..=DRAG_STEPS {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let (x, y) = (from.0 + (to.0 - from.0) * i / DRAG_STEPS, from.1 + (to.1 - from.1) * i / DRAG_STEPS);
+        let (x, y) = (along(from.0, to.0, i, DRAG_STEPS), along(from.1, to.1, i, DRAG_STEPS));
         unsafe { SetCursorPos(x, y)? };
     }
     std::thread::sleep(std::time::Duration::from_millis(40));
@@ -187,6 +193,13 @@ pub fn click(x: i32, y: i32, button: Button, double: bool) -> windows::core::Res
 #[cfg(test)]
 mod tests {
     use super::plan_key;
+
+    #[test]
+    fn the_steps_of_a_drag_do_not_overflow() {
+        use super::along;
+        assert_eq!((along(100, 300, 5, 20), along(100, 300, 20, 20), along(300, 100, 10, 20)), (150, 300, 200));
+        assert_eq!((along(300, i32::MIN, 20, 20), along(i32::MIN, i32::MAX, 10, 20)), (i32::MIN, -1));
+    }
 
     #[test]
     fn plans_layout_keys() {
