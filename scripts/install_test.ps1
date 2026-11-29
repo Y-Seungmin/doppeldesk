@@ -22,7 +22,8 @@ $d = 'C:\Users\a\AppData\Local\Programs\doppeldesk'
 Check 'add to an empty PATH' (Edit-PathList '' $d $true) $d
 Check 'add to a PATH that is not there' (Edit-PathList $null $d $true) $d
 Check 'add after the last entry' (Edit-PathList 'C:\x;C:\y' $d $true) "C:\x;C:\y;$d"
-Check 'add after a closing semicolon' (Edit-PathList 'C:\x;' $d $true) "C:\x;$d"
+Check 'add after a closing semicolon' (Edit-PathList 'C:\x;' $d $true) "C:\x;;$d"
+Check 'added and removed again: the same text, empty entries and all' (Edit-PathList (Edit-PathList 'C:\x;;' $d $true) $d $false) 'C:\x;;'
 Check 'already there: nothing changes' (Edit-PathList "C:\x;$d;C:\y" $d $true) "C:\x;$d;C:\y"
 Check 'there in other case and with a backslash: nothing changes' (Edit-PathList 'C:\x;c:\users\A\appdata\local\programs\DOPPELDESK\' $d $true) 'C:\x;c:\users\A\appdata\local\programs\DOPPELDESK\'
 Check 'there in quotes: nothing changes' (Edit-PathList "`"$d`";C:\x" $d $true) "`"$d`";C:\x"
@@ -40,8 +41,10 @@ Check 'remove: the only entry' (Edit-PathList $d $d $false) ''
 Remove-Item Env:DOPPEL_TEST_HOME
 
 # The registry: a value with %VARIABLES% stays REG_EXPAND_SZ and unexpanded; a REG_SZ stays REG_SZ.
-$key = 'HKCU:\Software\doppeldesk-install-test'
-New-Item -Path $key -Force | Out-Null
+# A key of its own, made for this run (a key that is there already is not touched).
+$key = 'HKCU:\Software\doppeldesk-install-test-' + [Guid]::NewGuid().ToString('N')
+if (Test-Path -LiteralPath $key) { throw "$key is there already" }
+New-Item -Path $key | Out-Null
 try {
     New-ItemProperty -LiteralPath $key -Name Path -Value '%SystemRoot%\system32;C:\x' -PropertyType ExpandString -Force | Out-Null
     Set-UserPath $d $true $key
@@ -87,9 +90,31 @@ if ($Zip) {
         Copy-Item -LiteralPath $zipPath (Join-Path $work 'nosum.zip')
         $out = & $run @('-Zip', (Join-Path $work 'nosum.zip'), '-Dir', (Join-Path $work 'no'), '-NoPath')
         Check 'a zip with no .sha256 is not installed' ($out -match 'is missing' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        # A zip without the helper is refused, even with its checksum.
+        $part = Join-Path $work 'part'
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $part
+        Remove-Item -LiteralPath (Get-ChildItem -LiteralPath $part -Recurse -Filter 'doppel-guest.exe').FullName
+        $partZip = Join-Path $work 'part.zip'
+        Compress-Archive -Path (Join-Path $part '*') -DestinationPath $partZip
+        Set-Content -LiteralPath "$partZip.sha256" ((Get-FileHash -LiteralPath $partZip).Hash.ToLowerInvariant() + '  part.zip')
+        $out = & $run @('-Zip', $partZip, '-Dir', (Join-Path $work 'no'), '-NoPath')
+        Check 'a zip without doppel-guest.exe is not installed' ($out -match 'no doppel-guest.exe' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        # What the install did not put there stays, through an install and the uninstall.
+        Set-Content -LiteralPath (Join-Path $to 'notes.old.txt') 'mine'
+        $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
+        Check 'a file of the person''s in the folder outlives an install' (Test-Path (Join-Path $to 'notes.old.txt')) $true
         Start-Sleep -Milliseconds 500
         $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
-        Check 'uninstall removes the folder' (Test-Path $to) $false
+        Check 'uninstall removes what was installed and leaves the rest' ((-not (Test-Path (Join-Path $to 'doppel.exe'))) -and (Test-Path (Join-Path $to 'notes.old.txt')) -and $out -notmatch 'from your PATH') $true
+        Remove-Item -LiteralPath (Join-Path $to 'notes.old.txt')
+        $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
+        $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
+        Check 'uninstall of a folder with only the install in it removes the folder' (Test-Path $to) $false
+        $mine = Join-Path $work 'mine'
+        New-Item -ItemType Directory -Path $mine | Out-Null
+        Set-Content -LiteralPath (Join-Path $mine 'notes.txt') 'mine'
+        $out = & $run @('-Uninstall', '-Dir', $mine, '-NoPath')
+        Check 'uninstall of a folder that is not an install refuses' ($out -match 'holds no doppeldesk install' -and (Test-Path (Join-Path $mine 'notes.txt'))) $true
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
