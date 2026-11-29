@@ -1,6 +1,7 @@
 """Build the release zip: cargo build --release, regenerate THIRD-PARTY-NOTICES.txt, run the smoke test on the built
 binaries, then pack doppel.exe, doppel-guest.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.txt and the agent skill into
-dist/doppeldesk-<version>-windows-x64.zip with a .sha256 file next to it. Nothing is uploaded.
+dist/doppeldesk-<version>-windows-x64.zip with a .sha256 file next to it. Nothing is uploaded. (install.ps1 adds an
+empty .doppeldesk to the folder it installs to, as its mark; the zip does not have it.)
 Run: python scripts/package.py"""
 import hashlib, json, os, subprocess, sys, zipfile
 

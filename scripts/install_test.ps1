@@ -1,7 +1,8 @@
 # Checks of install.ps1 that touch nothing of the user's: how it edits a PATH (a string in, a string out), and how
 # it reads and writes the value in the registry, on a key of its own that is deleted afterwards. Then, given a
 # release zip, an install from it into a temporary folder (PATH left alone), a second install over a running
-# doppel, refused zips, and the uninstall.
+# doppel, refused zips, and the uninstall; and the same run from a copy of install.ps1 whose operations on the
+# folder fail where a check turns a fault on (DOPPEL_TEST_* variables), its PATH a registry key of the test's own.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_test.ps1 [-Zip dist\doppeldesk-<v>-windows-x64.zip]
 param([string]$Zip)
 $ErrorActionPreference = 'Stop'
@@ -74,6 +75,40 @@ if ($Zip) {
     $to = Join-Path $work 'inst'
     # Its errors are read as text: a refused zip is what is checked.
     $run = { param($a) $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -File $script @a 2>&1 | Out-String }
+    $runFile = { param($file, $a) $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -File $file @a 2>&1 | Out-String }
+    # install.ps1 with faults that a check turns on, and nothing else of it changed: a line first in the body of
+    # each operation on the folder, which fails it when its variable says so (a rename by its number, and the
+    # renames are written down in order), and Set-UserPath's key is one of the test's own.
+    $pathKey = 'HKCU:\Software\doppeldesk-install-test-path-' + [Guid]::NewGuid().ToString('N')
+    $faults = @{
+        'Move-InstallFile' = '$script:moves++; Add-Content -LiteralPath $env:DOPPEL_TEST_LOG -Value "$script:moves $(Split-Path $path -Leaf) -> $name"; if (@("$env:DOPPEL_TEST_MOVES" -split ",") -contains "$script:moves") { throw "injected: rename $script:moves" }'
+        'Copy-InstallFile' = 'if ($env:DOPPEL_TEST_COPY -and $to -like $env:DOPPEL_TEST_COPY) { throw "injected: copy to $to" }'
+        'Remove-InstallDir' = 'if ($env:DOPPEL_TEST_DIR -and $path -eq $env:DOPPEL_TEST_DIR) { throw "injected: remove $path" }'
+        'Set-UserPath' = 'if ($env:DOPPEL_TEST_PATH) { throw "injected: PATH" }'
+    }
+    $src = [IO.File]::ReadAllText($script)
+    $tree = [Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
+    $defs = @($tree.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $faults.ContainsKey($args[0].Name) }, $true))
+    if ($defs.Count -ne $faults.Count) { throw "install.ps1 does not define each of $($faults.Keys -join ', ') once" }
+    # From the last to the first, so the places of the ones before stay right.
+    foreach ($f in @($defs | Sort-Object { $_.Body.Extent.StartOffset } -Descending)) {
+        $at = $f.Body.Extent.StartOffset + 1
+        $src = $src.Substring(0, $at) + "`n" + $faults[$f.Name] + "`n" + $src.Substring($at)
+    }
+    $defaultKey = "[string]`$key = 'HKCU:\Environment'"
+    if ([regex]::Matches($src, [regex]::Escape($defaultKey)).Count -ne 1) { throw 'Set-UserPath has no default key to change' }
+    $src = $src.Replace($defaultKey, "[string]`$key = '$pathKey'")
+    $faulty = Join-Path $work 'install-faulty.ps1'
+    [IO.File]::WriteAllText($faulty, $src, (New-Object Text.UTF8Encoding $true))
+    $env:DOPPEL_TEST_LOG = Join-Path $work 'moves.log'
+    $setFaults = { param([hashtable]$on)
+        foreach ($n in 'MOVES', 'COPY', 'DIR', 'PATH') { Remove-Item "Env:DOPPEL_TEST_$n" -ErrorAction SilentlyContinue }
+        foreach ($k in $on.Keys) { Set-Item "Env:DOPPEL_TEST_$k" $on[$k] }
+        Remove-Item -LiteralPath $env:DOPPEL_TEST_LOG -ErrorAction SilentlyContinue
+    }
+    New-Item -Path $pathKey | Out-Null
+    New-ItemProperty -LiteralPath $pathKey -Name Path -Value 'C:\x' -PropertyType ExpandString | Out-Null
+    $onKey = { param($dir) @(([string](Get-Item -LiteralPath $pathKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames')) -split ';') -contains $dir }
     try {
         $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
         Check 'install from the zip' ((Test-Path (Join-Path $to 'doppel.exe')) -and $out -match 'sha256 ok') $true
@@ -128,6 +163,8 @@ if ($Zip) {
         # What is under the junction is not even looked at: its target is one this user cannot list.
         $me = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         & icacls $mine /deny "${me}:(RD)" | Out-Null
+        $denied = $LASTEXITCODE -eq 0 -and $(try { [void][IO.Directory]::GetFileSystemEntries($mine); $false } catch { $_.Exception.InnerException -is [UnauthorizedAccessException] })
+        Check '(the junction''s target cannot be listed by this user, as the next checks need)' $denied $true
         try {
             & $refused 'a folder with a junction in it is not touched' $to @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
             Check '(nothing written through the junction)' ((Get-Content (Join-Path $mine 'doppeldesk\SKILL.md')) -eq 'mine') $true
@@ -159,22 +196,37 @@ if ($Zip) {
         # The uninstall removes the folder; a folder given relative to where the script runs is made full.
         Start-Sleep -Milliseconds 500
         $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
-        # An uninstall that stops part way (a file held open) leaves the programs, so the next one finishes it.
+        # An uninstall that stops part way (a file held open) leaves the folder's mark, so the next one finishes it.
         $lock = [IO.File]::Open((Join-Path $to 'THIRD-PARTY-NOTICES.txt'), 'Open', 'Read', 'Read')
         try { $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath') } finally { $lock.Close() }
-        Check 'an uninstall that stops part way leaves the programs' ($out -match 'could not remove all' -and (Test-Path (Join-Path $to 'doppel.exe')) -and (Test-Path (Join-Path $to 'doppel-guest.exe'))) $true
+        Check 'an uninstall that stops part way leaves the mark (the programs, removed first, are gone)' ($out -match 'could not remove all' -and -not (Test-Path (Join-Path $to 'doppel.exe')) -and (Test-Path (Join-Path $to 'THIRD-PARTY-NOTICES.txt')) -and (Test-Path (Join-Path $to '.doppeldesk'))) $true
         $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
         Check 'uninstall removes the install and its folder, and says nothing of PATH it did not touch' ((-not (Test-Path $to)) -and $out -notmatch 'from your PATH') $true
         # Relative to where PowerShell is, not to the process's working folder (run in one session that moves).
-        $sb = "Set-Location -LiteralPath '$work'; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$script'))) -Zip '$zipPath' -Dir '.\rel' -NoPath"
-        $out = & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
-        Check 'a relative -Dir is where PowerShell is' ($out -match [regex]::Escape("Installed to $(Join-Path $work 'rel')")) $true
+        # The paths reach that session in variables, so a quote in one (O'Brien) is only a character.
+        $quoted = Join-Path $work "O'Brien"
+        New-Item -ItemType Directory -Path $quoted | Out-Null
+        Copy-Item -LiteralPath $zipPath -Destination $quoted
+        Copy-Item -LiteralPath "$zipPath.sha256" -Destination $quoted
+        $env:DOPPEL_TEST_ZIP = Join-Path $quoted (Split-Path $zipPath -Leaf)
+        $env:DOPPEL_TEST_SCRIPT = $script
+        $inSession = { param($where, $dir)
+            $env:DOPPEL_TEST_WHERE = $where; $env:DOPPEL_TEST_DIRARG = $dir
+            $sb = 'Set-Location -LiteralPath $env:DOPPEL_TEST_WHERE; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:DOPPEL_TEST_SCRIPT))) -Zip $env:DOPPEL_TEST_ZIP -Dir "$env:DOPPEL_TEST_DIRARG" -NoPath'
+            & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
+        }
+        $out = & $inSession $work '.\rel'
+        Check 'a relative -Dir is where PowerShell is (the zip in a folder with a quote in its name)' ($out -match [regex]::Escape("Installed to $(Join-Path $work 'rel')")) $true
         # A '%' is looked for in the full path, the folder PowerShell is in too.
         $pct = Join-Path $work '%DOPPEL_TEST_X%'
         New-Item -ItemType Directory -Path $pct | Out-Null
-        $sb = "Set-Location -LiteralPath '$pct'; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$script'))) -Zip '$zipPath' -Dir '.\doppeldesk' -NoPath"
-        $out = & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
+        $out = & $inSession $pct '.\doppeldesk'
         Check 'a relative -Dir in a folder with a % in its name is refused' ($out -match "has a '%' in it" -and -not (Test-Path -LiteralPath (Join-Path $pct 'doppeldesk'))) $true
+        # An empty -Dir is not the folder PowerShell is in, and a drive's root is not a folder to install to.
+        $out = & $inSession $quoted ''
+        Check 'an empty -Dir is refused' ($out -match '-Dir is empty' -and -not (Test-Path -LiteralPath (Join-Path $quoted '.doppeldesk'))) $true
+        $out = & $run @('-Zip', $zipPath, '-Dir', [IO.Path]::GetPathRoot($work), '-NoPath')
+        Check 'a drive''s root is refused' ($out -match 'root of a drive') $true
         $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work 'a;b'), '-NoPath')
         Check 'a -Dir with a semicolon is refused' ($out -match "has a ';' in it" -and -not (Test-Path -LiteralPath (Join-Path $work 'a;b'))) $true
         # A folder of the person's that holds only a file by one of the release's names is not an install.
@@ -182,7 +234,7 @@ if ($Zip) {
         New-Item -ItemType Directory -Path $readme | Out-Null
         Set-Content -LiteralPath (Join-Path $readme 'README.md') 'mine'
         $out = & $run @('-Zip', $zipPath, '-Dir', $readme, '-NoPath')
-        Check 'a folder with only a README.md of the person''s is not installed into' ($out -match 'holds no doppel.exe' -and (Get-Content (Join-Path $readme 'README.md')) -eq 'mine') $true
+        Check 'a folder with only a README.md of the person''s is not installed into' ($out -match 'has no doppeldesk mark' -and (Get-Content (Join-Path $readme 'README.md')) -eq 'mine') $true
         # What an uninstall that did not finish left (doppel.exe gone, the rest there) is taken by the next one.
         $half = Join-Path $work 'half'
         $out = & $run @('-Zip', $zipPath, '-Dir', $half, '-NoPath')
@@ -191,12 +243,12 @@ if ($Zip) {
         Check 'an uninstall that did not finish can be run again' (Test-Path -LiteralPath $half) $false
         # The uninstall does not take a folder of the person's that holds only files by the release's other names.
         $out = & $run @('-Uninstall', '-Dir', $readme, '-NoPath')
-        Check 'uninstall of a folder with only a README.md of the person''s refuses' ($out -match 'holds no doppel.exe or doppel-guest.exe' -and (Test-Path -LiteralPath (Join-Path $readme 'README.md'))) $true
+        Check 'uninstall of a folder with only a README.md of the person''s refuses' ($out -match 'not taken for an install' -and (Test-Path -LiteralPath (Join-Path $readme 'README.md'))) $true
         # Nor an empty folder.
         $empty = Join-Path $work 'empty'
         New-Item -ItemType Directory -Path $empty | Out-Null
         $out = & $run @('-Uninstall', '-Dir', $empty, '-NoPath')
-        Check 'uninstall of an empty folder refuses' ($out -match 'holds no doppel.exe or doppel-guest.exe' -and (Test-Path -LiteralPath $empty)) $true
+        Check 'uninstall of an empty folder refuses' ($out -match 'not taken for an install' -and (Test-Path -LiteralPath $empty)) $true
         # A name that differs from the release's only by a character such as U+00AD is not the release's.
         $softDir = Join-Path $work 'soft'
         New-Item -ItemType Directory -Path $softDir | Out-Null
@@ -216,7 +268,123 @@ if ($Zip) {
         Set-Content -LiteralPath "$bz.sha256" ((Get-FileHash -LiteralPath $bz).Hash.ToLowerInvariant() + '  beside.zip')
         $out = & $run @('-Zip', $bz, '-Dir', (Join-Path $work 'no'), '-NoPath')
         Check 'a zip with a file beside its folder is not installed' ($out -match 'one folder at its top' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        # Nor one with a folder this installer does not know, even empty; a .sha256 with spaces first is read.
+        $emptyDir = & $remake 'emptydir' { param($r) New-Item -ItemType Directory (Join-Path $r 'extra') | Out-Null }
+        $out = & $run @('-Zip', $emptyDir, '-Dir', (Join-Path $work 'no'), '-NoPath')
+        Check 'a zip with an empty folder it does not know is not installed' ($out -match 'not known: extra' -and -not (Test-Path (Join-Path $work 'no'))) $true
+        $spaced = Join-Path $work 'spaced.zip'
+        Copy-Item -LiteralPath $zipPath -Destination $spaced
+        Set-Content -LiteralPath "$spaced.sha256" ('  ' + (Get-FileHash -LiteralPath $spaced).Hash.ToLowerInvariant() + '  spaced.zip')
+        $out = & $run @('-Zip', $spaced, '-Dir', (Join-Path $work 'spaced'), '-NoPath')
+        Check 'a .sha256 with spaces before the sum is read' ($out -match 'sha256 ok' -and (Test-Path (Join-Path $work 'spaced\doppel.exe'))) $true
+        # A skill folder marked read-only is removed too.
+        $ro = Join-Path $work 'ro'
+        $null = & $run @('-Zip', $zipPath, '-Dir', $ro, '-NoPath')
+        (Get-Item -LiteralPath (Join-Path $ro 'skills\doppeldesk')).Attributes = 'Directory, ReadOnly'
+        $out = & $run @('-Uninstall', '-Dir', $ro, '-NoPath')
+        Check 'uninstall takes a skill folder marked read-only' (-not (Test-Path -LiteralPath $ro)) $true
+        # A folder that tells case apart may hold SKILLS: not the release's skills, so not doppeldesk's.
+        $cased = Join-Path $work 'cased'
+        $null = & $run @('-Zip', $zipPath, '-Dir', $cased, '-NoPath')
+        Rename-Item -LiteralPath (Join-Path $cased 'skills') 'skills-x'
+        Rename-Item -LiteralPath (Join-Path $cased 'skills-x') 'SKILLS'
+        Set-Content -LiteralPath (Join-Path $cased 'SKILLS\notes.txt') 'mine'
+        & $refused 'a folder SKILLS (not skills) is not doppeldesk''s: no install into it' $cased @('-Zip', $zipPath, '-Dir', $cased, '-NoPath')
+        & $refused 'nor an uninstall of it' $cased @('-Uninstall', '-Dir', $cased, '-NoPath')
+        Check '(its file is as it was)' ((Get-Content (Join-Path $cased 'SKILLS\notes.txt')) -eq 'mine') $true
+
+        # Faults where a step can fail (docs/design/install-redesign-neon.md, steps I1..I10, RB1..RB4, U1..U7).
+        Expand-Archive -LiteralPath $zipPath -DestinationPath (Join-Path $work 'ref')
+        $refDir = (Get-ChildItem -LiteralPath (Join-Path $work 'ref') -Directory)[0].FullName
+        $hashOf = { param($dir, $name) $f = Join-Path $dir $name; if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f).Hash } else { 'none' } }
+        $pair = { param($dir) "$(& $hashOf $dir 'doppel.exe') $(& $hashOf $dir 'doppel-guest.exe')" }
+        $newPair = & $pair $refDir
+        $leftover = { param($dir) @('doppel.old.exe', 'doppel-guest.old.exe', 'doppel.new.exe', 'doppel-guest.new.exe' | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) }) }
+        $makeOld = { param($dir) foreach ($e in 'doppel.exe', 'doppel-guest.exe') { [IO.File]::AppendAllText((Join-Path $dir $e), 'old') } }
+        $release = @('doppel.exe', 'doppel-guest.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
+        $names = { param($dir) (@(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object Name | Sort-Object) -join ',') }
+
+        # I6 and RB1..RB4: over an install made different (so the two releases can be told apart), each of the four
+        # renames fails once: the old pair is back, the helper put back before doppel.exe, nothing left beside.
+        $up = Join-Path $work 'up'
+        $null = & $run @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+        & $makeOld $up
+        $oldPair = & $pair $up
+        foreach ($n in 1..4) {
+            & $setFaults @{ MOVES = "$n" }
+            $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+            $moves = @(Get-Content -LiteralPath $env:DOPPEL_TEST_LOG)
+            $first = { param($like) for ($i = 0; $i -lt $moves.Count; $i++) { if ($moves[$i] -like $like) { return $i } }; -1 }
+            $helperBack, $mainBack = (& $first '* doppel-guest.old.exe -> doppel-guest.exe'), (& $first '* doppel.old.exe -> doppel.exe')
+            $order = $n -lt 3 -or ($helperBack -ge 0 -and $mainBack -gt $helperBack)
+            Check "rename $n of 4 fails: the old pair is back, the helper first ($($moves -join '; '))" ($out -match 'back in its place' -and (& $pair $up) -eq $oldPair -and -not (& $leftover $up) -and $order) $true
+        }
+        # RB1, RB2: the last rename fails and an undo too (the new helper's way out, or the old helper's way back):
+        # doppel.exe is not there at all, never beside a helper of another release; the install or the uninstall
+        # run again finishes.
+        foreach ($case in @(@{ moves = '4,5'; then = 'install' }, @{ moves = '4,6'; then = 'uninstall' })) {
+            & $setFaults @{ MOVES = $case.moves }
+            $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+            $closed = $out -match 'nor all the old ones back' -and -not (Test-Path -LiteralPath (Join-Path $up 'doppel.exe'))
+            & $setFaults @{}
+            if ($case.then -eq 'install') {
+                $null = & $run @('-Zip', $zipPath, '-Dir', $up, '-NoPath')
+                $after = (& $pair $up) -eq $newPair -and -not (& $leftover $up)
+                & $makeOld $up
+            } else {
+                $null = & $run @('-Uninstall', '-Dir', $up, '-NoPath')
+                $after = -not (Test-Path -LiteralPath $up)
+            }
+            Check "renames $($case.moves) fail: no doppel.exe is left, and the $($case.then) run again finishes" ($closed -and $after) $true
+        }
+        # I3..I5: a new program that cannot be written, to a new folder and to an empty one: gone again, or empty.
+        $fresh = Join-Path $work 'fresh'
+        & $setFaults @{ COPY = '*doppel-guest.new.exe' }
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh, '-NoPath')
+        $gone = $out -match 'is as it was' -and -not (Test-Path -LiteralPath $fresh)
+        New-Item -ItemType Directory -Path $fresh | Out-Null
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh, '-NoPath')
+        Check 'a new program that cannot be written: a new folder is gone again, an empty one left empty' ($gone -and $out -match 'is as it was' -and (& $names $fresh) -eq '') $true
+        # I7: another file that cannot be written: the new pair and the mark are there, PATH not yet; run again,
+        # all of it and PATH (the test's key).
+        & $setFaults @{ COPY = '*SKILL.md' }
+        $out = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh)
+        $half = $out -match 'not all of its other files' -and (& $pair $fresh) -eq $newPair -and (Test-Path (Join-Path $fresh '.doppeldesk')) -and -not (& $onKey $fresh)
+        & $setFaults @{}
+        $null = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $fresh)
+        Check 'another file cannot be written: the new pair is in, PATH not; run again, all of it' ($half -and (Test-Path (Join-Path $fresh 'skills\doppeldesk\SKILL.md')) -and (& $onKey $fresh)) $true
+        # U3: doppel.exe in use: the install and PATH are as they were.
+        $lock = [IO.File]::Open((Join-Path $fresh 'doppel.exe'), 'Open', 'Read', 'Read')
+        try { $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh) } finally { $lock.Close() }
+        Check 'uninstall with doppel.exe in use: the install and PATH are as they were' ($out -match 'could not remove all' -and @($release | Where-Object { -not (Test-Path (Join-Path $fresh $_)) }).Count -eq 0 -and (& $onKey $fresh)) $true
+        # U4: another file in use: the programs are gone, the mark and PATH stay.
+        $lock = [IO.File]::Open((Join-Path $fresh 'THIRD-PARTY-NOTICES.txt'), 'Open', 'Read', 'Read')
+        try { $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh) } finally { $lock.Close() }
+        Check 'uninstall with another file in use: the mark and PATH stay' ($out -match 'could not remove all' -and -not (Test-Path (Join-Path $fresh 'doppel.exe')) -and (Test-Path (Join-Path $fresh '.doppeldesk')) -and (& $onKey $fresh)) $true
+        # U5: PATH cannot be changed: only the mark is left, PATH as it was.
+        & $setFaults @{ PATH = '1' }
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        Check 'uninstall where PATH cannot be changed: only the mark is left, and PATH' ($out -match 'PATH could not be changed' -and (& $names $fresh) -eq '.doppeldesk' -and (& $onKey $fresh)) $true
+        # U7: the folder cannot be removed: a warning, PATH changed already; an uninstall of the empty folder refuses.
+        & $setFaults @{ DIR = $fresh }
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        $warned = $out -match 'not the empty folder' -and (Test-Path -LiteralPath $fresh) -and (& $names $fresh) -eq '' -and -not (& $onKey $fresh)
+        & $setFaults @{}
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        Check 'the folder cannot be removed: a warning, PATH is changed, and the empty folder is not taken again' ($warned -and $out -match 'not taken for an install') $true
+        # U2: an install from before the mark, an uninstall stopped at PATH: it got a mark, and the next one finishes.
+        $legacy = Join-Path $work 'legacy'
+        $null = & $runFile $faulty @('-Zip', $zipPath, '-Dir', $legacy)
+        Remove-Item -LiteralPath (Join-Path $legacy '.doppeldesk')
+        & $setFaults @{ PATH = '1' }
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $legacy)
+        $marked = $out -match 'PATH could not be changed' -and (& $names $legacy) -eq '.doppeldesk'
+        & $setFaults @{}
+        $null = & $runFile $faulty @('-Uninstall', '-Dir', $legacy)
+        Check 'an install from before the mark, its uninstall stopped at PATH: the next one finishes' ($marked -and -not (Test-Path -LiteralPath $legacy) -and -not (& $onKey $legacy)) $true
     } finally {
+        & $setFaults @{}
+        Remove-Item -LiteralPath $pathKey -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

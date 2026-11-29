@@ -211,7 +211,9 @@ that is running works: the running file is renamed aside and deleted by the next
 once restarted.
 
 The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
-files in it, or a link (junction, symbolic link) in it, is not touched. That guards against mistakes such as a wrong
+files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
+in the folder, its mark that the folder is doppeldesk's (the release zip does not have it); `-Uninstall` removes it
+last, so an uninstall that stops part way, a doppel still running, is finished by running it again. That guards against mistakes such as a wrong
 `-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
 
 ## Build
