@@ -274,10 +274,11 @@ impl Pull {
         if self.part != HTCAPTION || !self.zoomed {
             return Ok(true);
         }
-        if state(h) == "minimized" {
+        let is = state(h);
+        if is == "minimized" {
             return Ok(false);
         }
-        if state(h) != "maximized" {
+        if is != "maximized" {
             // It went back by itself meanwhile: the drag goes on from where it is now, at the size it has now
             // (from the maximized rectangle it would be made as large as the screen; review of e9633b7).
             self.start = carried_on(rect(h), dx, dy);
@@ -392,11 +393,7 @@ fn slipped(dx: i32, dy: i32, slip_x: i32, slip_y: i32) -> bool {
 /// does), and not its own (owned windows stay above their owner).
 fn in_the_way(h: HWND) -> Vec<HWND> {
     let on_top = topmost(h);
-    let all = crate::windows_list::visible(false);
-    // A window that does not show (it hid itself meanwhile) has nothing in its way: without it in the list
-    // every window would count.
-    let ahead = all.iter().position(|&w| w == h).unwrap_or(0);
-    let before = all.into_iter().take(ahead);
+    let before = crate::windows_list::visible(false).into_iter().take_while(|&w| w != h);
     before.filter(|&w| unsafe { !IsIconic(w).as_bool() } && topmost(w) == on_top && !owned_by(w, h)).collect()
 }
 
@@ -413,21 +410,33 @@ fn in_the_way(h: HWND) -> Vec<HWND> {
 /// brought it to the front (measured 2026-11-29: Edge raised, a console raised, a click on Edge: the console
 /// stayed in front 3 times in 40). Only what was in the way when the raise began is asked: a window that
 /// opened in front meanwhile stays there.
+/// The wait for that is not the caller's: a click goes on at once, as before (waited for in the click, it
+/// was 40 ms in which the window could move or be blocked before the click was sent; reviews of e9633b7 to
+/// 4e6baa8). Who needs the window in front waits for the read-back (`window front`).
 pub fn raise(h: HWND) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    unsafe {
-        let before = in_the_way(h);
-        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+    let before: Vec<usize> = in_the_way(h).into_iter().map(|w| w.0 as usize).collect();
+    let _ = unsafe { SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags) };
+    if before.is_empty() {
+        return;
+    }
+    let h = h.0 as usize;
+    std::thread::spawn(move || {
+        let h = HWND(h as *mut _);
+        let now = || in_the_way(h).into_iter().map(|w| w.0 as usize).collect::<Vec<_>>();
         let asked = Instant::now();
-        let mut still = still_in_the_way(&before, &in_the_way(h));
+        let mut still = still_in_the_way(&before, &now());
         while !still.is_empty() && asked.elapsed() < RAISE_ALONE {
             std::thread::sleep(Duration::from_millis(2));
-            still = still_in_the_way(&before, &in_the_way(h));
+            still = still_in_the_way(&before, &now());
         }
-        for w in still.into_iter().rev() {
-            let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
+        // (A window that is gone or hidden meanwhile has every window "in its way": nothing is asked for it.)
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            for w in still.into_iter().rev() {
+                let _ = unsafe { SetWindowPos(HWND(w as *mut _), Some(h), 0, 0, 0, 0, flags) };
+            }
         }
-    }
+    });
 }
 
 /// How long a raised window is given to come to the front by itself before the others are asked to go behind it.

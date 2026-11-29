@@ -288,7 +288,7 @@ pub fn window_at(x: i32, y: i32) -> Option<HWND> {
 
 /// Ok carries a note for the reply when the click went past a disabled control to its window.
 pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Result<Option<String>, String> {
-    let (target, _) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
     let note = disabled_note(x, y);
     if let Some(why) = crate::windows_list::click_blocked(target) {
         return Err(why);
@@ -297,20 +297,10 @@ pub fn click(x: i32, y: i32, button: Button, double: bool, second: bool) -> Resu
     // Raise the window in the hidden desktop's Z order, as a real click would (no activation: that is user-wide).
     let root = unsafe { GetAncestor(target, GA_ROOT) };
     crate::window_ctl::raise(root);
-    // What the window says the point is (its own code answers, and may take a while).
-    let part = frame_part(target, x, y);
-    // Looked at again after both, the last thing before anything is sent: the raise may wait a moment and the
-    // window's answer is its program's, and a dialog that came up meanwhile blocks the window now, or the
-    // window is somewhere else (reviews of e9633b7 and 987fc19).
-    if let Some(why) = crate::windows_list::click_blocked(target) {
-        return Err(why);
-    }
-    let mut p = POINT { x, y };
-    let _ = unsafe { ScreenToClient(target, &mut p) };
     // The window's own frame (title bar and its buttons) takes no mouse message here: it is told what the click
     // means.
     if button == Button::Left
-        && let Some(done) = crate::window_ctl::frame_click(root, part, double || second)
+        && let Some(done) = crate::window_ctl::frame_click(root, frame_part(target, x, y), double || second)
     {
         done?;
         std::thread::sleep(SETTLE);
