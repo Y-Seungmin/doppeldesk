@@ -1,4 +1,18 @@
+<div align="center">
+
+<img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
+
 # doppeldesk
+
+**A second Windows desktop for AI agents.**
+
+The agent works on its own desktop. Your mouse, keyboard and screen stay yours.
+
+<img src="https://img.shields.io/badge/license-MIT-yellow" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-11-blue" alt="Windows 11">
+
+[Backends](#backends) · [What it does and does not do](#what-it-does-and-does-not-do) · [Watching the agent](#watching-the-agent) · [Build](#build) · [v1 tools](#v1-tools)
+
+</div>
 
 A second Windows desktop for AI agents. The agent sees and drives its own desktop over MCP while yours stays untouched: no stolen mouse, no windows popping up.
 
