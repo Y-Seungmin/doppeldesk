@@ -260,25 +260,29 @@ impl Pull {
 
     /// A maximized window pulled by its title bar comes off the screen's edges, as under a person's mouse: it
     /// goes back to the size it had, under the pointer (`unzoomed`), and the drag goes on from there. Whether
-    /// the drag may go on: not while the pointer has hardly moved (a press that slips is no drag), and not with
-    /// a window that did not go back.
+    /// the drag may go on: not while the pointer has hardly moved (a press that slips is no drag). A window
+    /// that does not go back in time is an error, which ends the drag: moved on later from where it was
+    /// maximized, it would be made as large as the screen again (review of f8db829).
     fn unzoom(&mut self, h: HWND, dx: i32, dy: i32) -> Result<bool, String> {
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDRAG, WINDOWPLACEMENT};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SM_CXDRAG, SM_CYDRAG, WINDOWPLACEMENT};
         if self.part != HTCAPTION || state(h) != "maximized" {
             return Ok(true);
         }
         let (slip_x, slip_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
         let mut placed = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if (dx.abs() <= slip_x && dy.abs() <= slip_y) || unsafe { GetWindowPlacement(h, &mut placed) }.is_err() {
+        if slipped(dx, dy, slip_x, slip_y) || unsafe { GetWindowPlacement(h, &mut placed) }.is_err() {
             return Ok(false);
         }
+        // The top of the screen it is on: a maximized window with a sizing border has it above that.
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let top = unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut screen) }.as_bool().then_some(screen.rcMonitor.top);
         let (zoomed, normal) = (rect(h), placed.rcNormalPosition);
         syscommand(h, SC_RESTORE)?;
         if !wait(|| state(h) == "normal" || !unsafe { IsWindow(Some(h)) }.as_bool()) || state(h) != "normal" {
-            return Ok(false);
+            return Err(format!("{}the maximized window did not go back to its own size, so it was not moved", crate::windows_list::NOTHING_DONE));
         }
-        let border = unsafe { GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) };
-        self.start = unzoomed(self.grab, zoomed, (normal.right - normal.left, normal.bottom - normal.top), border);
+        self.start = unzoomed(self.grab, zoomed, (normal.right - normal.left, normal.bottom - normal.top), top.unwrap_or(zoomed[1]));
         self.asked = None;
         Ok(true)
     }
@@ -314,6 +318,10 @@ impl Pull {
         if !self.unzoom(h, dx, dy)? {
             return Ok(());
         }
+        // (Again: going back from maximized took a while, and a dialog may have come up in it.)
+        if let Some(why) = crate::windows_list::click_blocked(h) {
+            return Err(why.replacen("nothing was clicked", "nothing more was dragged", 1));
+        }
         let (was, Some(want)) = (rect(h), doppel_proto::dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
         if state(h) != "normal" || nothing_to_ask(self.asked, was, want) {
             return Ok(());
@@ -337,12 +345,18 @@ pub fn frame_drag(h: HWND, part: isize, from: (i32, i32), dx: i32, dy: i32) -> O
 
 /// Where a maximized window (`zoomed`: x, y, width, height) is when a pointer that pressed its title bar at
 /// `grab` pulls it off: at its `normal` size, the pointer as far along its width as it was along the maximized
-/// one, and its top where the maximized one's showed (a maximized window's sizing border, `border` thick, lies
-/// outside the screen).
-fn unzoomed(grab: (i32, i32), zoomed: [i32; 4], normal: (i32, i32), border: i32) -> [i32; 4] {
+/// one, and its top where the maximized one's showed: at the top of its screen (`screen_top`) when its sizing
+/// border lay above that, else where it was.
+fn unzoomed(grab: (i32, i32), zoomed: [i32; 4], normal: (i32, i32), screen_top: i32) -> [i32; 4] {
     let [x, y, w, _] = zoomed;
     let along = (grab.0 as i64 - x as i64) * normal.0 as i64 / w.max(1) as i64;
-    [(grab.0 as i64 - along) as i32, y.saturating_add(border), normal.0, normal.1]
+    [(grab.0 as i64 - along).clamp(i32::MIN as i64, i32::MAX as i64) as i32, y.max(screen_top), normal.0, normal.1]
+}
+
+/// Whether a press that is (dx, dy) from where it began has only slipped: no further than the system's drag
+/// distances. (The numbers are a viewer's or an agent's: any i32.)
+fn slipped(dx: i32, dy: i32, slip_x: i32, slip_y: i32) -> bool {
+    dx.unsigned_abs() <= slip_x.max(0) as u32 && dy.unsigned_abs() <= slip_y.max(0) as u32
 }
 
 /// The windows in front of `h` that it has to pass to be in front of its own kind, front to back: shown, not
@@ -362,24 +376,34 @@ fn in_the_way(h: HWND) -> Vec<HWND> {
 /// with or without SWP_ASYNCWINDOWPOS or SWP_NOSENDCHANGING, BringWindowToTop and activating all left it where
 /// it was). Moving a window back needs no such leave, so what is in front of it is put right behind it,
 /// back-most first: those windows keep their order.
-const RAISE_ALONE: Duration = Duration::from_millis(40);
-
+/// A window that does come up by the first request (a console, a form) asks nothing of the others: a request
+/// to go behind it that a busy program got to late put that program's window back behind, after a click had
+/// brought it to the front (measured 2026-11-29: Edge raised, a console raised, a click on Edge: the console
+/// stayed in front 3 times in 40). Only what was in the way when the raise began is asked: a window that
+/// opened in front meanwhile stays there.
 pub fn raise(h: HWND) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     unsafe {
+        let before = in_the_way(h);
         let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
-        // A window that does come up by that (a console, a form) asks nothing of the others: a request to go
-        // behind it that a busy program got to late put that program's window back behind, after a click had
-        // brought it to the front (measured 2026-11-29: Edge raised, a console raised, a click on Edge: the
-        // console stayed in front 3 times in 40).
         let asked = Instant::now();
-        while !in_the_way(h).is_empty() && asked.elapsed() < RAISE_ALONE {
+        let mut still = still_in_the_way(&before, &in_the_way(h));
+        while !still.is_empty() && asked.elapsed() < RAISE_ALONE {
             std::thread::sleep(Duration::from_millis(2));
+            still = still_in_the_way(&before, &in_the_way(h));
         }
-        for w in in_the_way(h).into_iter().rev() {
+        for w in still.into_iter().rev() {
             let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
         }
     }
+}
+
+/// How long a raised window is given to come to the front by itself before the others are asked to go behind it.
+const RAISE_ALONE: Duration = Duration::from_millis(40);
+
+/// Of the windows in the way `now` (front to back), those that were in the way `before` the raise.
+fn still_in_the_way<T: PartialEq + Copy>(before: &[T], now: &[T]) -> Vec<T> {
+    now.iter().copied().filter(|w| before.contains(w)).collect()
 }
 
 /// Why the window's own close button would not close it now, if it would not: a modal dialog of its own holds the
@@ -573,9 +597,21 @@ mod tests {
     fn a_maximized_window_pulled_by_its_title_bar_comes_off_under_the_pointer() {
         // Maximized on a 1920 wide screen (its border of 8 outside it), pressed in the middle of its title bar:
         // the window of 800 x 600 has the pointer in the middle of its width, its top at the screen's.
-        assert_eq!(super::unzoomed((960, 10), [-8, -8, 1936, 1216], (800, 600), 8), [560, 0, 800, 600]);
+        assert_eq!(super::unzoomed((960, 10), [-8, -8, 1936, 1216], (800, 600), 0), [560, 0, 800, 600]);
         // Pressed near the right end: as near the right end of the smaller one.
-        assert_eq!(super::unzoomed((1800, 10), [-8, -8, 1936, 1216], (800, 600), 8), [1053, 0, 800, 600]);
+        assert_eq!(super::unzoomed((1800, 10), [-8, -8, 1936, 1216], (800, 600), 0), [1053, 0, 800, 600]);
+        // A maximized window without a border outside the screen keeps its top; one on a screen below, that screen's.
+        assert_eq!(super::unzoomed((960, 2), [0, 0, 1920, 1200], (800, 600), 0)[1], 0);
+        assert_eq!(super::unzoomed((960, 1210), [-8, 1192, 1936, 1216], (800, 600), 1200)[1], 1200);
+        // A viewer's or an agent's numbers: none overflows, and only a small move is a slip.
+        assert_eq!(super::unzoomed((i32::MAX, 0), [i32::MIN, 0, 1, 1], (800, 600), 0)[0], i32::MIN);
+        assert!(super::slipped(4, -4, 4, 4) && !super::slipped(5, 0, 4, 4) && !super::slipped(i32::MIN, 0, 4, 4) && !super::slipped(0, i32::MIN, 4, 4));
+    }
+
+    #[test]
+    fn only_what_was_in_the_way_before_a_raise_is_asked_to_go_behind() {
+        assert_eq!(super::still_in_the_way(&[1, 2, 3], &[9, 3, 1]), [3, 1]); // 9 opened meanwhile; 2 went by itself
+        assert_eq!(super::still_in_the_way(&[1, 2], &[]), [] as [i32; 0]);
     }
 
     #[test]
