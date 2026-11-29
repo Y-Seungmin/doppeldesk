@@ -362,10 +362,20 @@ fn in_the_way(h: HWND) -> Vec<HWND> {
 /// with or without SWP_ASYNCWINDOWPOS or SWP_NOSENDCHANGING, BringWindowToTop and activating all left it where
 /// it was). Moving a window back needs no such leave, so what is in front of it is put right behind it,
 /// back-most first: those windows keep their order.
+const RAISE_ALONE: Duration = Duration::from_millis(40);
+
 pub fn raise(h: HWND) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+        // A window that does come up by that (a console, a form) asks nothing of the others: a request to go
+        // behind it that a busy program got to late put that program's window back behind, after a click had
+        // brought it to the front (measured 2026-11-29: Edge raised, a console raised, a click on Edge: the
+        // console stayed in front 3 times in 40).
+        let asked = Instant::now();
+        while !in_the_way(h).is_empty() && asked.elapsed() < RAISE_ALONE {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         for w in in_the_way(h).into_iter().rev() {
             let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
         }
