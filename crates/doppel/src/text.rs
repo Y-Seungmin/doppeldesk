@@ -290,6 +290,31 @@ mod tests {
     }
 
     #[test]
+    fn every_call_gives_the_names_its_words_fill_in() {
+        // Each `W::Key.with(&[("name", ..), ..])` in the files that use the words gives every `{name}` of its key
+        // (of both keys where an `if` picks one); a call is on one line.
+        let mut seen = 0;
+        for src in [include_str!("tray.rs"), include_str!("watch.rs"), include_str!("watch_look.rs")] {
+            for line in src.lines().filter(|l| l.contains(".with(&[")) {
+                let parts: Vec<&str> = line.split(".with(&[").collect();
+                for i in 1..parts.len() {
+                    let args = parts[i].split("])").next().unwrap_or_default();
+                    let given: Vec<&str> = args.split("(\"").skip(1).filter_map(|p| p.split_once("\",").map(|(n, _)| n)).collect();
+                    let head = parts[i - 1].rsplit("])").next().unwrap_or_default();
+                    for key in head.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()) {
+                        let k = *W::ALL.iter().find(|k| format!("{k:?}") == key).unwrap_or_else(|| panic!("no key {key}: {line}"));
+                        for n in names(k.in_lang(Lang::En)) {
+                            assert!(given.contains(&n), "{key} fills in {{{n}}}, not given: {line}");
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen > 30, "only {seen} calls found");
+    }
+
+    #[test]
     fn fill_puts_in_each_name_once_and_leaves_the_rest() {
         assert_eq!(fill("{agent} · {n} s", &[("agent", "Claude"), ("n", "4")]), "Claude · 4 s");
         // A value is not looked at again, and a name that is not given stays as it is.
