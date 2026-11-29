@@ -343,7 +343,7 @@ try:
     with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
-    check("typed characters, composed ones before the Enter that committed them, and ctrl+s go to the agent desktop", saved and "zqxj 한\\r\\n글" in typed, typed.splitlines()[1][:80] if typed else "")
+    check("typed characters, composed ones before the Enter that committed them, and ctrl+s go to the agent desktop", saved and 'value="zqxj 한\\r\\n글"' in typed, typed.splitlines()[1][:80] if typed else "")
 
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)
