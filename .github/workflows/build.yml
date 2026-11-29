@@ -1,5 +1,7 @@
 # Every push and pull request: lint, test, build and package on Windows, keep the zip as an artifact.
-# A tag v<version> (matching Cargo.toml) also publishes a GitHub release with the zip and its .sha256.
+# A tag v<version> (matching Cargo.toml) also publishes a GitHub release with the zip and its .sha256, and, while the
+# repository is public, a build provenance attestation of the zip (`gh attestation verify`). GitHub Free, Pro and
+# Team make attestations for public repositories only: in a private one the step is skipped, not failed.
 # The Sandbox and hidden-desktop end-to-end checks need a real desktop and stay local (scripts/mcp_*.py).
 name: build
 
@@ -38,6 +40,12 @@ jobs:
       - name: Third-party notices are up to date in the repository
         run: git diff --exit-code -- THIRD-PARTY-NOTICES.txt
 
+      - name: install.ps1 (PATH editing, and an install from the zip into a temporary folder)
+        shell: powershell
+        run: |
+          $zip = (Get-ChildItem dist\*.zip | Select-Object -First 1).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_test.ps1 -Zip $zip
+
       - uses: actions/upload-artifact@v7
         with:
           name: doppeldesk-windows-x64
@@ -50,6 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
 
@@ -63,6 +74,13 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
           ls dist/doppeldesk-$version-windows-x64.zip
+
+      # actions/attest is what actions/attest-build-provenance (v4) wraps; its default is SLSA build provenance.
+      - name: Build provenance of the zip (public repository only)
+        if: ${{ github.event.repository.private == false }}
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*.zip
 
       - name: GitHub release
         env:

@@ -182,7 +182,29 @@ scripts/tray.py          the tray icon: its menu, a click opening the viewer, qu
 scripts/viewers_both.py  several viewers of both kinds on one session
 scripts/mcp_dialog.py    a Save As dialog driven through MCP
 scripts/soak.py          N mixed actions, watching for leaks
+scripts/install_test.ps1 install.ps1: its PATH editing, and an install from a release zip (nothing of yours touched)
 ```
+
+## Install
+
+In PowerShell, as yourself (no administrator rights):
+
+```
+irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
+```
+
+It downloads the latest release zip and its `.sha256` from GitHub, stops if the two do not agree, copies the files
+to `%LOCALAPPDATA%\Programs\doppeldesk` and adds that folder to your PATH. To also register it with Claude Code or
+Codex and install the agent skill, run it with switches:
+
+```
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
+```
+
+`-Version 0.2.1` picks a release, `-Zip <file>` installs a zip already downloaded (its `.sha256` beside it), and
+`-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove
+doppeldesk` or `codex mcp remove doppeldesk`). Installing over a doppel that is running works: the running file is
+renamed aside and deleted by the next install; agents use the new one once restarted.
 
 ## Build
 
