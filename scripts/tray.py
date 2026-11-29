@@ -123,7 +123,7 @@ try:
     c.call("session_stop")
     time.sleep(1.5)
     after = [t for t, _, _ in menu_lines(tray)]  # the server still runs: session_stop alone must take it off
-    check("a stopped session leaves the menu", after and after[0] == "돌고 있는 세션 없음", str(after))
+    check("a stopped session leaves the menu", after and after[0] in ("돌고 있는 세션 없음", "No sessions running"), str(after))
     c.p.stdin.close(); c.p.wait(10); c = None
 
     u.PostMessageW(tray, WM_CLOSE, 0, 0)

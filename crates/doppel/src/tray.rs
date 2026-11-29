@@ -317,7 +317,7 @@ fn notice_free(icon: HICON) {
 /// The notice for sessions that just started: one names its agent, several are counted.
 fn announce(fresh: &[&Session]) -> (String, String) {
     match fresh {
-        [one] => (W::TrayOpened.with(&[("agent", &one.agent)]), W::TrayClickToOpenAfter.with(&[("what", one.backend)])),
+        [one] => (W::TrayOpened.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), W::TrayClickToOpenAfter.with(&[("what", one.backend)])),
         _ => (W::TrayOpenedMany.with(&[("n", &fresh.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
 }
@@ -337,7 +337,7 @@ fn notice_flags(call: bool) -> windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FL
 /// The notice for agents that just started asking for the person.
 fn call_notice(calls: &[&Session]) -> (String, String) {
     match calls {
-        [one] => (W::TrayCalls.with(&[("agent", &one.agent)]), W::TrayClickToOpenAfter.with(&[("what", &short(one.asks().unwrap_or_default(), 120))])),
+        [one] => (W::TrayCalls.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), W::TrayClickToOpenAfter.with(&[("what", &short(one.asks().unwrap_or_default(), 120))])),
         _ => (W::TrayCallsMany.with(&[("n", &calls.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
 }
@@ -345,6 +345,20 @@ fn call_notice(calls: &[&Session]) -> (String, String) {
 /// `text` cut to `n` characters, with an ellipsis when something was cut.
 fn short(text: &str, n: usize) -> String {
     if text.chars().count() <= n { text.to_string() } else { format!("{}…", text.chars().take(n).collect::<String>()) }
+}
+
+/// How much of an agent's name a notice's title keeps (UTF-16 units, as the title's field counts them): with the
+/// longest words around it, the title fits its 63.
+pub(crate) const NAME_UNITS: usize = 20;
+
+/// `text` cut to `n` UTF-16 units, whole characters only, with an ellipsis when something was cut.
+fn short_units(text: &str, n: usize) -> String {
+    if text.encode_utf16().count() <= n {
+        return text.to_string();
+    }
+    let mut used = 0;
+    let kept: String = text.chars().take_while(|c| { used += c.len_utf16(); used <= n }).collect();
+    format!("{kept}…")
 }
 
 fn menu(hwnd: HWND, pt: POINT) {
@@ -390,9 +404,11 @@ fn menu(hwnd: HWND, pt: POINT) {
             CMD_WATCH => open_watch(),
             CMD_NOTIFY => set_notify(!notify_on()),
             CMD_AUTOSTART => set_autostart(!autostart_on()),
-            CMD_LANG_WINDOWS => crate::text::choose(None),
-            CMD_LANG_EN => crate::text::choose(Some(Lang::En)),
-            CMD_LANG_KO => crate::text::choose(Some(Lang::Ko)),
+            // The sessions' lines and the tooltip in the new language now, not at the next scan.
+            CMD_LANG_WINDOWS | CMD_LANG_EN | CMD_LANG_KO => {
+                crate::text::choose([None, Some(Lang::En), Some(Lang::Ko)][cmd - CMD_LANG_WINDOWS]);
+                tick(hwnd);
+            }
             CMD_QUIT => {
                 let _ = DestroyWindow(hwnd);
             }
@@ -837,6 +853,15 @@ mod tests {
         let mut pair = [7u16; 3];
         fill(&mut pair, "a😀"); // the emoji's two halves do not fit: no half is left
         assert_eq!(pair, [b'a' as u16, 0, 0]);
+    }
+
+    #[test]
+    fn an_agents_name_is_cut_by_units_and_whole_characters() {
+        assert_eq!(short_units("Claude Code", NAME_UNITS), "Claude Code");
+        let wide = "\u{1F600}".repeat(24);
+        let cut = short_units(&wide, NAME_UNITS);
+        assert_eq!(cut, format!("{}…", "\u{1F600}".repeat(10)));
+        assert!(W::TrayOpened.in_lang(Lang::En).replace("{agent}", &cut).encode_utf16().count() <= 63);
     }
 
     #[test]

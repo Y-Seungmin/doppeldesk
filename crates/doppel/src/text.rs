@@ -6,9 +6,9 @@
 //! the language Windows shows its own words in (Korean when that is Korean), else English. It is read once per
 //! process: the tray reads it again when the person chooses in its menu; a viewer already open keeps its own.
 
-use crate::tray::{OWN_KEY, read_value, write_value};
+use crate::tray::{OWN_KEY, write_value};
 use std::sync::atomic::{AtomicU8, Ordering};
-use windows::Win32::System::Registry::REG_SZ;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +119,7 @@ words! {
     ProblemEarlierSession: "The input was for an earlier session and was not run", "이전 세션에 보낸 입력이라 실행되지 않음";
     ProblemOtherViewer: "Another viewer is in control; not run", "다른 보기 창이 조작 중이라 실행되지 않음";
     ProblemControlEnded: "Control had already ended (nothing heard for 5 s, or the session changed); nothing was run · Ctrl+] to take it again", "조작이 이미 끝나 있었음(5초 동안 소식이 없었거나 세션이 넘어감), 실행된 것 없음 · Ctrl+]로 다시 잡기";
-    ProblemNotReleased: "This window's control is not released yet; it is within 5 s, take it again then", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기";
+    ProblemNotReleased: "This window still holds control from before; it is let go within 5 s, then take it again", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기";
     ProblemStopping: "The agent is ending the session; control was not taken", "에이전트가 세션을 끝내는 중이라 조작을 잡지 못함";
     ProblemNotInControl: "Only the window in control runs input · Ctrl+] to take control first", "조작 중인 창의 입력만 실행됨 · Ctrl+]로 먼저 잡기";
     ProblemExpired: "The agent screen was too busy to run the input", "에이전트 화면이 바빠서 입력이 실행되지 못함";
@@ -239,10 +239,13 @@ pub fn lang() -> Lang {
     }
 }
 
-/// What the person chose in the tray; None: the same as Windows.
+/// What the person chose in the tray; None: the same as Windows. Only a REG_SZ is a choice: a value of another
+/// kind, or a longer one, is not.
 pub fn chosen() -> Option<Lang> {
-    let raw = read_value(OWN_KEY, LANGUAGE_VALUE)?;
-    let wide: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|u| *u != 0).collect();
+    let mut buf = [0u16; 8];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, LANGUAGE_VALUE, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) }.ok().ok()?;
+    let wide: Vec<u16> = buf.iter().copied().take_while(|u| *u != 0).collect();
     match String::from_utf16_lossy(&wide).as_str() {
         "en" => Some(Lang::En),
         "ko" => Some(Lang::Ko),
@@ -301,7 +304,10 @@ mod tests {
                     let args = parts[i].split("])").next().unwrap_or_default();
                     let given: Vec<&str> = args.split("(\"").skip(1).filter_map(|p| p.split_once("\",").map(|(n, _)| n)).collect();
                     let head = parts[i - 1].rsplit("])").next().unwrap_or_default();
-                    for key in head.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()) {
+                    let keys: Vec<&str> = head.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()).collect();
+                    // A call whose key is not on its line could not be checked: write it there.
+                    assert!(!keys.is_empty(), "a call of words without its key on the line: {line}");
+                    for key in keys {
                         let k = *W::ALL.iter().find(|k| format!("{k:?}") == key).unwrap_or_else(|| panic!("no key {key}: {line}"));
                         for n in names(k.in_lang(Lang::En)) {
                             assert!(given.contains(&n), "{key} fills in {{{n}}}, not given: {line}");
@@ -325,15 +331,16 @@ mod tests {
 
     #[test]
     fn the_tray_notices_fit_what_windows_shows() {
-        // A balloon's title holds 63 characters and the tooltip 127 (NOTIFYICONDATAW); with an agent name of 20
-        // and counts of two digits, nothing is cut.
-        let agent = "a".repeat(20);
+        // A balloon's title holds 63 UTF-16 units and the tooltip 127 (NOTIFYICONDATAW); with an agent name as the
+        // tray cuts it (`tray::NAME_UNITS`, and its ellipsis) and counts of two digits, nothing is cut.
+        let agent = format!("{}…", "a".repeat(crate::tray::NAME_UNITS));
+        let units = |s: String| s.encode_utf16().count();
         for l in [Lang::En, Lang::Ko] {
             for k in [W::TrayOpened, W::TrayCalls, W::TrayOpenedMany, W::TrayCallsMany] {
-                assert!(fill(k.in_lang(l), &[("agent", &agent), ("n", "12")]).chars().count() <= 63, "{k:?} {l:?}");
+                assert!(units(fill(k.in_lang(l), &[("agent", &agent), ("n", "12")])) <= 63, "{k:?} {l:?}");
             }
             for k in [W::TipCalls, W::TipNone, W::TipQuiet, W::TipBusy] {
-                assert!(fill(k.in_lang(l), &[("n", "12"), ("calls", "12"), ("b", "12")]).chars().count() <= 127, "{k:?} {l:?}");
+                assert!(units(fill(k.in_lang(l), &[("n", "12"), ("calls", "12"), ("b", "12")])) <= 127, "{k:?} {l:?}");
             }
         }
     }
