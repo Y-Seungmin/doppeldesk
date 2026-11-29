@@ -447,23 +447,38 @@ pub fn raise_settled(h: HWND) -> bool {
     // program that hangs, cannot be taken back).
     let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let given_up = over.clone();
-    std::thread::spawn(move || {
+    let asking = move || {
         let h = HWND(window as _);
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        // Asked only while the raise is still waited for and the window is still there to be raised.
+        // Asked only while the raise is still waited for and the window is still there to be raised: looked
+        // at right before each request.
         let wanted = || !given_up.load(Ordering::SeqCst) && crate::windows_list::visible(false).contains(&h);
-        unsafe {
-            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
-            for w in if wanted() { in_the_way(h) } else { Vec::new() }.into_iter().rev() {
-                if !wanted() {
-                    break;
-                }
+        if wanted() {
+            unsafe {
+                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            }
+        }
+        // The windows in front are looked up anew for each request (one may have gone, come, or become
+        // always-on-top while the one before was waited for): the back-most that was not asked yet, each once.
+        let mut asked: Vec<HWND> = Vec::new();
+        while let Some(w) = in_the_way(h).into_iter().rev().find(|w| !asked.contains(w)) {
+            asked.push(w);
+            if !wanted() {
+                break;
+            }
+            unsafe {
                 let _ = SetWindowPos(w, Some(h), 0, 0, 0, 0, flags);
             }
         }
         RAISING.store(false, Ordering::SeqCst);
         let _ = done.send(());
-    });
+    };
+    // No thread to be had: as `raise` makes it, not waited for.
+    if std::thread::Builder::new().spawn(asking).is_err() {
+        RAISING.store(false, Ordering::SeqCst);
+        raise(h);
+        return false;
+    }
     let ended = wait.recv_timeout(RAISE_WAIT).is_ok();
     over.store(true, Ordering::SeqCst);
     ended && crate::windows_list::visible(false).contains(&h) && in_the_way(h).is_empty()
