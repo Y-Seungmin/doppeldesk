@@ -3,8 +3,15 @@ window messages a person's input would produce (with ctrl held in that window's 
 reads the test form back through MCP. Hidden desktop; the doppel watch window is kept beside the screens (nothing
 of it shows, and it never takes the focus).
 Run after `cargo build --release`: python scripts/watch_control.py"""
-import ctypes, json, os, re, subprocess, sys, time, winreg
+import atexit, ctypes, json, os, re, shutil, subprocess, sys, tempfile, time, winreg
 from ctypes import wintypes as w
+
+# The test's own session only. The doppel mcp it starts and the doppel watch it opens find sessions under
+# %LOCALAPPDATA%\doppeldesk; with another session there (an agent of yours at work, measured 2026-11-29) the watch
+# window showed that one, which changed more, and the test's ctrl+] and keys took control of it. Both get a folder
+# of their own instead, gone when the test ends.
+os.environ["LOCALAPPDATA"] = tempfile.mkdtemp(prefix="doppel-wc-")
+atexit.register(shutil.rmtree, os.environ["LOCALAPPDATA"], True)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_sandbox import DOPPEL, Client  # noqa: E402
@@ -197,7 +204,7 @@ try:
     time.sleep(0.8)
 
     # The window beats in a slot made before boot (a sandbox guest sees a file the host creates ~20 s late), not in a
-    # file of its own. Exactly one slot beats: another doppel watch running on this PC would make this fail, not pass.
+    # file of its own. Exactly one slot beats (no other doppel watch sees this test's session: see LOCALAPPDATA above).
     slot = lambda i: json.loads(open(os.path.join(mb, "view-jpeg-slot%d.json" % i), "rb").read(256).decode().strip() or "{}")
     b0 = [slot(i) for i in range(4)]; time.sleep(1.5); b1 = [slot(i) for i in range(4)]
     beating = [i for i in range(4) if b1[i].get("viewer") and b1[i].get("beat", 0) > b0[i].get("beat", 0)]
