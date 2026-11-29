@@ -315,14 +315,17 @@ impl Node {
                 .map(|b| b.to_string());
             // A value in the copy is a value, whatever the copy says of the pattern.
             let has_value = value.is_some() || says(UIA_IsValuePatternAvailablePropertyId) == Some(true);
-            // As `refs::secret`, from the copy: what the control says (no default: see `refs::says_password`), and
-            // for a control with a window of its own, whether that window is an edit box with ES_PASSWORD (asked
-            // of the system, not the program).
+            // A Win32 edit or combo box is judged by its style (ES_PASSWORD, of its own window or its inner edit's),
+            // which the copy does not hold: it is read live instead, style and value one after the other as for
+            // any live read, and nothing of the copy's value is used.
+            if el.CachedNativeWindowHandle().ok().filter(|h| !h.is_invalid()).is_some_and(|h| crate::refs::edit_window(HWND(h.0))) {
+                return Node::read(el, true);
+            }
+            // Otherwise as `refs::secret`, from the copy alone: what the control says (no default: see
+            // `refs::says_password`), in the same copy as the value.
             let password = {
                 let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId.0);
-                let own = el.CachedNativeWindowHandle().ok().filter(|h| !h.is_invalid());
-                let by_style = own.is_some_and(|h| crate::refs::password_edit(HWND(h.0)));
-                crate::refs::keeps_secret(edit, by_style, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
+                crate::refs::keeps_secret(edit, false, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
             };
             Node {
                 role: role.unwrap_or("Unknown"),

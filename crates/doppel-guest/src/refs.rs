@@ -245,19 +245,11 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
 /// Put a value straight into a control (Value pattern): no keys, no focus, no clipboard.
 pub fn set_value(r: &str, value: &str) -> Result<String, String> {
     let el = get(r)?;
-    // Asked before the write too: a box that was a password box keeps the value from the viewers' files even if
-    // it is none after the write.
-    let was = is_password(&el);
     let done = set_value_of(r, &el, value)?;
-    // Told to the viewers only once it was done (a value that was refused is in no file), and never the value
-    // of a password box: the note is kept in the mailbox and shown on the viewers' status lines.
-    note(&el, "set_value", shown_value(was || is_password(&el), value));
+    // Told to the viewers once it was done: which box, never what was put in it (of any box, so no box has to be
+    // judged for it). The note is kept in the mailbox and shown on the viewers' status lines.
+    note(&el, "set_value", "");
     Ok(done)
-}
-
-/// What the viewers are told a box was set to.
-fn shown_value(password: bool, value: &str) -> &str {
-    if password { "\u{2022}\u{2022}\u{2022}" } else { value }
 }
 
 /// A box that hides what it holds: it is a Win32 edit with ES_PASSWORD, or UI Automation says so. `by_uia`: what
@@ -291,11 +283,6 @@ fn says_password(el: &IUIAutomationElement) -> (bool, Option<bool>) {
     }
 }
 
-fn is_password(el: &IUIAutomationElement) -> bool {
-    let (by_style, by_uia) = says_password(el);
-    hides(by_style, by_uia)
-}
-
 /// `keeps_secret`, asked of the control as it is now. A control that does not say what kind it is counts as an
 /// edit box. `has_value`: it has a value to ask for (the Value pattern); one that has none and does not say
 /// what it is, is no password box (nothing of it could be told).
@@ -312,10 +299,10 @@ pub(crate) fn secret(el: &IUIAutomationElement, has_value: bool) -> bool {
 }
 
 
-/// A window that is a standard edit box with ES_PASSWORD (the bit means something else in another class).
-pub(crate) fn password_edit(h: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
-    is_edit(h) && unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & ES_PASSWORD != 0
+/// A window that is a standard edit box or a combo box with one (`win32_edit` finds it): what such a window holds
+/// is judged by its style, which only a live read asks for (see `Node::read_cached`).
+pub(crate) fn edit_window(h: HWND) -> bool {
+    is_edit(h) || is_combo_class(&class(h))
 }
 
 fn class(h: HWND) -> String {
@@ -530,10 +517,6 @@ mod tests {
 
     #[test]
     fn a_password_boxs_value_is_not_told() {
-        assert_eq!(super::shown_value(false, "hello"), "hello");
-        let shown = super::shown_value(true, "hunter2");
-        assert!(!shown.contains("hunter2") && !shown.is_empty());
-        assert_eq!(super::shown_value(true, ""), shown, "nor whether it was emptied");
         // A box says it is none: told. It says it is one, has the Win32 style, or does not say: not told.
         assert!(!super::hides(false, Some(false)));
         assert!(super::hides(false, Some(true)) && super::hides(true, Some(false)) && super::hides(false, None));

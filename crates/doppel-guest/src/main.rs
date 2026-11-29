@@ -438,7 +438,8 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
             };
             live::note(kind, Some((*x, *y)), "");
         }
-        Action::TypeText { text } => live::note("type", None, text),
+        // Never what is typed (it may be a password, and nothing tells): only that something was typed.
+        Action::TypeText { .. } => live::note("type", None, ""),
         Action::Key { keys } => live::note("key", None, keys),
         Action::Scroll { x, y, dy } => live::note("scroll", Some((*x, *y)), if *dy > 0 { "down" } else { "up" }),
         Action::Drag { to_x, to_y, .. } => live::note("drag", Some((*to_x, *to_y)), ""),

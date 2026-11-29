@@ -179,7 +179,8 @@ A password box's value is never told: `ui_tree` shows such a box as `password` w
 empty, not how long it is), and no reply says what it reads after `type_text` or `set_value`. A `screenshot` shows
 what the screen shows (the dots). A box whose program does not say it is a password box (UI Automation's
 IsPassword, or a Win32 edit box's ES_PASSWORD style) is not known as one: what it gives, such as one dot per
-character, shows as its value.
+character, shows as its value. What the agent types (`type_text`) or puts in a box (`set_value`), of any box, is not
+in the files `doppel watch` reads: its status line says only that something was typed, or which box was set.
 
 ## Layout
 

@@ -350,8 +350,8 @@ try:
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
     check("ctrl+] again: back to watching, keys stay here", "글Z" not in after)
 
-    # set_value while a viewer watches: the value of a password box, and one a read-only box refused, are in no file
-    # of the mailbox (the viewers are told "set_value" with dots, or nothing); a plain box's value is told.
+    # set_value while a viewer watches: no value is in a file of the mailbox, of a plain box, a password box, or one
+    # a read-only box refused (the viewers are told which box was set, never what it was set to).
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", PW_FORM])
     wait(lambda: any("pw form" in t for t in titles()) or None, 30)
     tree = c.call("ui_tree", window="pw form")[0]["content"][0]["text"]
@@ -363,12 +363,11 @@ try:
         told[value] = (r.get("isError"), [n for n in os.listdir(mb) if n.endswith(".json") and value in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")])
     live = open(os.path.join(mb, "live-jpeg.json"), "rb").read().decode("utf-8", "replace")
     check("set_value: three boxes found (plain, password, read-only)", len(refs) == 3, tree[:200])
-    check("set_value: a plain box's value is told to the viewers", told.get("plain-value-1") and not told["plain-value-1"][0] and told["plain-value-1"][1] == ["live-jpeg.json"], str(told.get("plain-value-1")))
+    check("set_value: a plain box's value is in no file either", told.get("plain-value-1") and not told["plain-value-1"][0] and not told["plain-value-1"][1], str(told.get("plain-value-1")))
     check("set_value: a password box's value is in no file", told.get("hunter2-secret") and not told["hunter2-secret"][0] and not told["hunter2-secret"][1], str(told.get("hunter2-secret")))
     check("set_value: a value that was refused is in no file", told.get("refused-value-3") and told["refused-value-3"][0] and not told["refused-value-3"][1], str(told.get("refused-value-3")))
     c.call("window", action="close", window="pw form")
-    # The same in a browser page: a plain input is told (it must not be taken for a password box because the
-    # browser says nothing), a password input is not.
+    # The same in a browser page: neither value is in a file, and both are set.
     import tempfile
     work = tempfile.mkdtemp(prefix="doppel-watch-")
     page = os.path.join(work, "pw.html")
@@ -384,7 +383,7 @@ try:
         r = c.call("set_value", ref=box(name), value=value)[0]
         time.sleep(0.8)
         web[value] = (r.get("isError"), [n for n in os.listdir(mb) if n.endswith(".json") and value in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")])
-    check("set_value in a browser: a plain input's value is told", web["web-plain-4"] == (None, ["live-jpeg.json"]) or web["web-plain-4"] == (False, ["live-jpeg.json"]), str(web["web-plain-4"]))
+    check("set_value in a browser: a plain input's value is in no file", not web["web-plain-4"][0] and not web["web-plain-4"][1], str(web["web-plain-4"]))
     check("set_value in a browser: a password input's value is in no file", not web["web-secret-5"][0] and not web["web-secret-5"][1], str(web["web-secret-5"]))
     c.call("window", action="close", window="pw page")
 

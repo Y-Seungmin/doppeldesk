@@ -94,7 +94,7 @@ words! {
     Down: "down", "아래로";
     Up: "up", "위로";
     RowTyped: "Type", "입력";
-    RowSetValue: "{target}: \"{value}\"", "{target} 칸에 \"{value}\"";
+    RowSetValue: "{target}", "{target} 칸";
     RowKey: "Key", "키";
     RowLaunch: "Launch", "실행";
     RowWindow: "Window", "창";
@@ -108,12 +108,12 @@ words! {
     DescClick: "Clicked {target}", "{target} 클릭";
     DescRightClick: "Right-clicked {target}", "{target} 오른쪽 클릭";
     DescDoubleClick: "Double-clicked {target}", "{target} 더블클릭";
-    DescType: "Typed: \"{text}\"", "글자 입력: \"{text}\"";
+    DescType: "Typed", "글자 입력";
     DescKey: "Pressed {key}", "키 누름: {key}";
     DescScroll: "Scrolled {way}", "스크롤 {way}";
     DescDrag: "Dragged to {target}", "{target}까지 끌기";
     DescLaunch: "Launched {program}", "프로그램 실행: {program}";
-    DescSetValue: "Set {target} to \"{value}\"", "{target} 칸에 입력: \"{value}\"";
+    DescSetValue: "Set {target}", "{target} 칸에 입력";
     DescWindow: "Window {target} {op}", "{target} 창 {op}";
     ProblemGaveUp: "The agent screen was too busy and your input timed out.", "에이전트 화면이 바빠서 입력이 제때 실행되지 못함, 실행된 것 없음";
     ProblemEarlierSession: "That input was for an earlier session and didn't go through.", "이전 세션에 보낸 입력이라 실행되지 않음";

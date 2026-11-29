@@ -64,8 +64,9 @@ pub(super) fn row_of(event: &Event) -> (char, String, String) {
         "double_click" => (MOUSE, W::RowDoubleClick.s(), target),
         "drag" => (MOUSE, W::RowDrag.s(), target),
         "scroll" => (MOUSE, W::RowScroll.s(), format!("{}{}", a.x.zip(a.y).map(|(x, y)| format!("({x}, {y}) ")).unwrap_or_default(), if a.text == "down" { W::Down } else { W::Up }.s())),
-        "type" => (LETTERS, W::RowTyped.s(), format!("\"{}\"", short(&a.text, 40))),
-        "set_value" => (LETTERS, W::RowTyped.s(), W::RowSetValue.with(&[("target", &target), ("value", &short(value, 40))])),
+        // What was typed or set is never told (see the guest's notes): only where.
+        "type" => (LETTERS, W::RowTyped.s(), String::new()),
+        "set_value" => (LETTERS, W::RowTyped.s(), W::RowSetValue.with(&[("target", &target)])),
         "key" => (KEYS, W::RowKey.s(), a.text.clone()),
         "launch" => (PROGRAM, W::RowLaunch.s(), a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text).to_string()),
         "window" => (WINDOW, W::RowWindow.s(), format!("{target} {}", window_op(value))),
@@ -116,12 +117,12 @@ pub fn describe(a: &LastAction) -> String {
         "click" => W::DescClick.with(&[("target", &target)]),
         "right_click" => W::DescRightClick.with(&[("target", &target)]),
         "double_click" => W::DescDoubleClick.with(&[("target", &target)]),
-        "type" => W::DescType.with(&[("text", &short(&a.text, 40))]),
+        "type" => W::DescType.s().to_string(),
         "key" => W::DescKey.with(&[("key", &a.text)]),
         "scroll" => W::DescScroll.with(&[("way", if a.text == "down" { W::Down } else { W::Up }.s())]),
         "drag" => W::DescDrag.with(&[("target", &target)]),
         "launch" => W::DescLaunch.with(&[("program", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text))]),
-        "set_value" => W::DescSetValue.with(&[("target", &target), ("value", &short(value, 40))]),
+        "set_value" => W::DescSetValue.with(&[("target", &target)]),
         "window" => W::DescWindow.with(&[("target", &target), ("op", window_op(value))]),
         other => other.to_string(),
     }
@@ -140,12 +141,12 @@ mod tests {
     fn describes_actions_in_korean() {
         assert_eq!(describe(&act("click", Some(10), "")), "(10, 10) 클릭");
         assert_eq!(describe(&act("click", Some(10), "Save")), "\"Save\" 클릭");
-        assert_eq!(describe(&act("type", None, "hi\nthere")), "글자 입력: \"hi ⏎ there\"");
+        // What was typed or set is not told, even if a note carried it.
+        assert_eq!(describe(&act("type", None, "hi\nthere")), "글자 입력");
         assert_eq!(describe(&act("key", None, "ctrl+s")), "키 누름: ctrl+s");
-        assert_eq!(describe(&act("set_value", Some(1), "Field\u{1f}값")), "\"Field\" 칸에 입력: \"값\"");
+        assert_eq!(describe(&act("set_value", Some(1), "Field\u{1f}값")), "\"Field\" 칸에 입력");
         assert_eq!(describe(&act("window", None, "메모\u{1f}restore")), "\"메모\" 창 복원");
         assert_eq!(describe(&act("launch", None, r"C:\Program Files\Edge\msedge.exe")), "프로그램 실행: msedge.exe");
-        assert_eq!(describe(&act("type", None, &"가".repeat(50))), format!("글자 입력: \"{}…\"", "가".repeat(40)));
     }
 
     #[test]
@@ -182,8 +183,8 @@ mod tests {
         };
         assert_eq!(row("click", Some(10), ""), "클릭 | (10, 10)");
         assert_eq!(row("double_click", Some(10), "Save"), "더블클릭 | \"Save\"");
-        assert_eq!(row("type", None, "hi\nthere"), "입력 | \"hi ⏎ there\"");
-        assert_eq!(row("set_value", Some(1), "Field\u{1f}값"), "입력 | \"Field\" 칸에 \"값\"");
+        assert_eq!(row("type", None, "hi\nthere"), "입력 | ");
+        assert_eq!(row("set_value", Some(1), "Field\u{1f}값"), "입력 | \"Field\" 칸");
         assert_eq!(row("key", None, "ctrl+s"), "키 | ctrl+s");
         assert_eq!(row("scroll", Some(1), "down"), "스크롤 | (1, 1) 아래로");
         assert_eq!(row("launch", None, r"C:\Program Files\Edge\msedge.exe"), "실행 | msedge.exe");
