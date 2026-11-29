@@ -16,7 +16,8 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationElementArray, IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_MenuControlTypeId, UIA_NamePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_EditControlTypeId, UIA_IsPasswordPropertyId, UIA_MenuControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 
 /// Lines in tree mode: enough for a busy dialog; for more, the agent narrows with depth or find.
@@ -254,6 +255,8 @@ struct Node {
     name: String,
     id: String,
     value: Option<String>,
+    /// A box that hides what it holds (`refs::keeps_secret`): its value is not read, the line says why.
+    password: bool,
     disabled: bool,
     offscreen: bool,
     rect: Option<(i32, i32, i32, i32)>,
@@ -271,11 +274,16 @@ impl Node {
                 ..Default::default()
             };
             if full {
-                if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    && let Ok(v) = p.CurrentValue()
-                    && !v.is_empty()
-                {
-                    n.value = Some(v.to_string());
+                // Whether it hides what it holds is asked first, and of every control with a value to ask for:
+                // a password box says "password" with or without anything in it, and nothing of what is in it.
+                if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                    n.password = crate::refs::secret(el);
+                    if !n.password
+                        && let Ok(v) = p.CurrentValue()
+                        && !v.is_empty()
+                    {
+                        n.value = Some(v.to_string());
+                    }
                 }
                 n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
                 n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
@@ -288,19 +296,35 @@ impl Node {
     /// The same as read(el, true), from the element's cached properties (see `cache_request`): no cross-process call.
     unsafe fn read_cached(el: &IUIAutomationElement) -> Node {
         unsafe {
-            let role = el.CachedControlType().ok().and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            use windows::Win32::System::Variant::{VT_BOOL, VT_BSTR};
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
+            let kind = el.CachedControlType().ok();
+            let role = kind.and_then(|t| ROLES.get((t.0 - 50000) as usize).copied());
+            // Whether it has a value at all (a string, empty or not), as `read` asks for the Value pattern.
             let value = el
-                .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+                .GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true)
                 .ok()
-                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
+                .filter(|v| v.vt() == VT_BSTR)
                 .and_then(|v| windows::core::BSTR::try_from(&v).ok())
-                .map(|b| b.to_string())
-                .filter(|v| !v.is_empty());
+                .map(|b| b.to_string());
+            // As `refs::secret`, from the copy: what the control says (no default: see `refs::says_password`), and
+            // for an edit box with a window of its own that window's style (asked of the system, not the program).
+            // A control that has no value to tell and does not say what it is, is no password box: the line
+            // says "password" of the boxes that are, whether or not their program gives a value at all.
+            let password = {
+                let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId);
+                let by_uia = el.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true).ok().filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
+                let own = el.CachedNativeWindowHandle().ok().filter(|h| edit && !h.is_invalid());
+                let by_style = own.is_some_and(|h| GetWindowLongW(h, GWL_STYLE) as u32 & crate::refs::ES_PASSWORD != 0);
+                crate::refs::keeps_secret(edit, by_style, by_uia.or(value.is_none().then_some(false)))
+            };
+            let value = value.filter(|v| !password && !v.is_empty());
             Node {
                 role: role.unwrap_or("Unknown"),
                 name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
                 id: el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default(),
                 value,
+                password,
                 disabled: el.CachedIsEnabled().is_ok_and(|b| !b.as_bool()),
                 offscreen: el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
                 rect: el.CachedBoundingRectangle().ok().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
@@ -326,6 +350,9 @@ impl Node {
             let cut: String = v.chars().take(MAX_VALUE).collect();
             let more = if cut.len() < v.len() { "..." } else { "" };
             let _ = write!(o, " value={}{more}", serde_json::Value::from(cut));
+        }
+        if self.password {
+            o.push_str(" password");
         }
         if self.disabled {
             o.push_str(" disabled");
@@ -443,6 +470,8 @@ fn cache_request(uia: &IUIAutomation, view: &IUIAutomationCondition) -> Option<I
             UIA_NamePropertyId,
             UIA_AutomationIdPropertyId,
             UIA_ValueValuePropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_NativeWindowHandlePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_BoundingRectanglePropertyId,

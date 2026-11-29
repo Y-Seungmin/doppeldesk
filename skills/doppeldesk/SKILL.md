@@ -45,7 +45,8 @@ Tell the user which backend you got (the `session_start` reply says), because it
    with a `Next:` hint. Unverified means not seen, not failed: the app may act later or show it only in pixels, so
    look (or `wait_for`) before acting again, and do not repeat a click blindly. Other actions end with what changed
    (`→ opened "Save As"`, `"Untitled" is now "notes.txt"`, `closed "..."`, `front: "..."`). When that is not
-   enough: the title in `list_windows`, a control's `value=` in `ui_tree`, or a `screenshot`. Apps take a
+   enough: the title in `list_windows`, a control's `value=` in `ui_tree` (a box marked `password` never
+   shows one, and nothing reads it back), or a `screenshot`. Apps take a
    moment to react: rather than looking again and again, `wait_for` a window `title` (or `title_gone`, or a
    `control`, which also answers with its rectangle), or `idle: true` when you know no name to wait for (it returns
    once the screen has stopped changing), with a `timeout_ms`.

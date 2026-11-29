@@ -210,7 +210,13 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
         let enabled = given(UIA_IsEnabledPropertyId).filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         Some(State {
             name,
-            value: el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string()),
+            // Not of a box that hides what it holds: no line says what it reads now, nor that it changed.
+            value: el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .filter(|_| !crate::refs::secret(el))
+                .and_then(|p| p.CurrentValue().ok())
+                .map(|v| v.to_string()),
             range: {
                 use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
                 el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())

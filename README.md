@@ -174,6 +174,10 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
 
 `session_start`, `session_stop`, `screenshot`, `click` (at a point, or by `ref` from `ui_tree`), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
 
+A password box's value is never read: `ui_tree` shows such a box as `password` with no `value=` (not whether it is
+empty, not how long it is), and no reply says what it reads after `type_text` or `set_value`. A `screenshot` shows
+what the screen shows (the dots).
+
 ## Layout
 
 ```

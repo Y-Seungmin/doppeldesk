@@ -264,18 +264,41 @@ fn hides(by_style: bool, by_uia: Option<bool>) -> bool {
     by_style || by_uia.unwrap_or(true)
 }
 
-fn is_password(el: &IUIAutomationElement) -> bool {
+/// Whether what a control holds is told when it is read (`ui_tree`, the lines about what an action changed):
+/// not for an edit box that `hides`; of any other kind of control (a list, a slider, a link: they hold no
+/// password, and many do not say) only not when the control itself says it is a password.
+pub(crate) fn keeps_secret(edit: bool, by_style: bool, by_uia: Option<bool>) -> bool {
+    if edit { hides(by_style, by_uia) } else { by_uia == Some(true) }
+}
+
+pub(crate) const ES_PASSWORD: u32 = 0x0020;
+
+/// What the control says of itself (`hides`): by its style, by UI Automation.
+fn says_password(el: &IUIAutomationElement) -> (bool, Option<bool>) {
     use windows::Win32::System::Variant::VT_BOOL;
     use windows::Win32::UI::Accessibility::UIA_IsPasswordPropertyId;
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
-    const ES_PASSWORD: u32 = 0x0020;
     unsafe {
         // Not CurrentIsPassword: that gives the default (false) for a control that does not support the property.
         // Asked for without the default, such a control answers with the "not supported" value, which is no bool.
         let by_uia = el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true).ok().filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
         let by_style = win32_edit(el).is_some_and(|h| GetWindowLongW(h, GWL_STYLE) as u32 & ES_PASSWORD != 0);
-        hides(by_style, by_uia)
+        (by_style, by_uia)
     }
+}
+
+fn is_password(el: &IUIAutomationElement) -> bool {
+    let (by_style, by_uia) = says_password(el);
+    hides(by_style, by_uia)
+}
+
+/// `keeps_secret`, asked of the control as it is now. A control that does not say what kind it is counts as an
+/// edit box.
+pub(crate) fn secret(el: &IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_EditControlTypeId;
+    let edit = unsafe { el.CurrentControlType() }.map_or(true, |t| t == UIA_EditControlTypeId);
+    let (by_style, by_uia) = says_password(el);
+    keeps_secret(edit, by_style, by_uia)
 }
 
 fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<String, String> {
@@ -291,6 +314,10 @@ fn set_value_of(r: &str, el: &IUIAutomationElement, value: &str) -> Result<Strin
             return replace_text(r, edit, value);
         }
         p.SetValue(&BSTR::from(value)).map_err(|e| format!("SetValue failed: {e}"))?;
+        // What a password box holds is not read, here or by ui_tree.
+        if is_password(el) {
+            return Ok("value set (a password box cannot be read back)".into());
+        }
         // Chromium and others report the new value a moment later, so an old read-back is not a failure.
         let now = p.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
         Ok(if now == value {
@@ -488,6 +515,12 @@ mod tests {
         // A box says it is none: told. It says it is one, has the Win32 style, or does not say: not told.
         assert!(!super::hides(false, Some(false)));
         assert!(super::hides(false, Some(true)) && super::hides(true, Some(false)) && super::hides(false, None));
+        // What is read of a control: an edit box as above; another kind only when it says it is a password.
+        use super::keeps_secret;
+        assert!(keeps_secret(true, false, Some(true)) && keeps_secret(true, true, Some(false)) && keeps_secret(true, false, None));
+        assert!(!keeps_secret(true, false, Some(false)));
+        assert!(keeps_secret(false, false, Some(true)));
+        assert!(!keeps_secret(false, false, None) && !keeps_secret(false, false, Some(false)));
     }
 
     #[test]
