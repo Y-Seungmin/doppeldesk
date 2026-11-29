@@ -37,7 +37,8 @@ param(
     # or quotes; a folder whose name only begins the same (...\doppeldesk2) is another folder.
     function Edit-PathList([string]$list, [string]$folder, [bool]$present) {
         $want = $folder.TrimEnd('\')
-        $same = { param($e) [Environment]::ExpandEnvironmentVariables($e.Trim().Trim('"')).TrimEnd('\') -ieq $want }
+        # Ordinal, ignoring case as Windows does for paths (-ieq would also ignore characters such as U+00AD).
+        $same = { param($e) [string]::Equals([Environment]::ExpandEnvironmentVariables($e.Trim().Trim('"')).TrimEnd('\'), $want, [StringComparison]::OrdinalIgnoreCase) }
         $parts = @(if ($list) { $list -split ';' })
         $has = @($parts | Where-Object { $_.Trim() -and (& $same $_) }).Count -gt 0
         if ($present) {
@@ -54,12 +55,13 @@ param(
     # its %VARIABLES% expanded, and SetEnvironmentVariable would store that as a plain string, so an entry such as
     # %USERPROFILE%\bin would no longer follow the variable. The kind of value (REG_EXPAND_SZ or REG_SZ) stays.
     # Not setx: it cuts the value at 1024 characters.
+    # True when PATH was changed.
     function Set-UserPath([string]$folder, [bool]$present, [string]$key = 'HKCU:\Environment') {
         $k = Get-Item -LiteralPath $key
         $now = [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
         $kind = if ($k.GetValueNames() -contains 'Path') { [string]$k.GetValueKind('Path') } else { 'ExpandString' }
         $new = Edit-PathList $now $folder $present
-        if ($new -ceq $now) { return }
+        if ($new -ceq $now) { return $false }
         New-ItemProperty -LiteralPath $key -Name 'Path' -Value $new -PropertyType $kind -Force | Out-Null
         if ($key -eq 'HKCU:\Environment') {
             # Programs started from now on (by Explorer, a new terminal) read the new PATH: tell them it changed.
@@ -69,52 +71,51 @@ param(
                 [void][Doppeldesk.Env]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r)
             } catch { Write-Warning "PATH is changed; programs started before a new sign-in may not see it yet ($_)" }
         }
+        return $true
     }
 
-    # A file that is running cannot be written over or deleted, but it can be renamed: it goes aside as
-    # <name>.old<.ext> and is deleted by the next install.
-    function Get-AsideName([string]$path) { [IO.Path]::ChangeExtension($path, '.old' + [IO.Path]::GetExtension($path)) }
+    # The folder holds doppeldesk's files and nothing else: these, the copies an install moved aside while they
+    # were in use (<name>.old<.ext>), and the two folders of the skill. What else is there, a folder in place of
+    # a file, or a link (junction, symbolic link) anywhere, and the folder is not touched at all: no file of
+    # anyone else's can be written over or removed, and nothing outside it can be reached through it.
+    $files = @('doppel.exe', 'doppel-guest.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
+    $folders = @('skills', 'skills\doppeldesk')
+    function Get-AsideName([string]$rel) { [IO.Path]::ChangeExtension($rel, '.old' + [IO.Path]::GetExtension($rel)) }
+    # Only a program can be in use while it is replaced: only the two programs are ever moved aside.
+    $programs = @($files | Where-Object { $_ -like '*.exe' })
+    $mayBe = @($files) + @($programs | ForEach-Object { Get-AsideName $_ })
+    $isLink = { param($item) [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
 
-    # Copies one file of the release over the installed one. One that is in use is moved aside first, and put
-    # back when the copy then fails, so the old one still works.
-    function Install-File([string]$from, [string]$to) {
-        New-Item -ItemType Directory -Path (Split-Path $to) -Force | Out-Null
-        try { Copy-Item -LiteralPath $from -Destination $to -Force; return } catch { if (-not (Test-Path -LiteralPath $to)) { throw } }
-        $old = Get-AsideName $to
-        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $old) { throw "$old is still in use (a doppel started before the last install is still running); close it and run this again" }
-        Rename-Item -LiteralPath $to -NewName (Split-Path $old -Leaf)
-        try { Copy-Item -LiteralPath $from -Destination $to -Force }
-        catch {
-            Rename-Item -LiteralPath $old -NewName (Split-Path $to -Leaf) -ErrorAction SilentlyContinue
-            throw "could not write $to ($_); the version that was there is left as it was"
+    # What in `dir` is not doppeldesk's (empty when all of it is, or it is not there).
+    function Get-Strangers([string]$dir) {
+        if (-not (Test-Path -LiteralPath $dir)) { return @() }
+        $top = Get-Item -LiteralPath $dir -Force
+        if (-not $top.PSIsContainer -or (& $isLink $top)) { return @($dir) }
+        $odd = New-Object Collections.ArrayList
+        foreach ($sub in @('') + $folders) {
+            $here = if ($sub) { Join-Path $dir $sub } else { $dir }
+            if (-not (Test-Path -LiteralPath $here)) { continue }
+            foreach ($item in Get-ChildItem -LiteralPath $here -Force) {
+                $rel = $item.FullName.Substring($dir.TrimEnd('\').Length + 1)
+                $ok = if ($item.PSIsContainer) { $folders -contains $rel } else { $mayBe -contains $rel }
+                if (-not $ok -or (& $isLink $item)) { [void]$odd.Add($rel) }
+            }
         }
+        return @($odd)
     }
 
-    # What an install wrote, one path per line relative to the folder: what -Uninstall removes, and nothing else.
-    $listName = 'install-files.txt'
-    # The files of an install made before that list was kept.
-    $known = @('doppel.exe', 'doppel-guest.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
+    $Dir = [IO.Path]::GetFullPath($Dir)
+    $strangers = @(Get-Strangers $Dir)
+    if ($strangers) {
+        throw "$Dir holds what is not doppeldesk's ($($strangers -join ', ')); nothing was changed. Move that out, or choose another folder with -Dir."
+    }
 
     if ($Uninstall) {
-        $list = Join-Path $Dir $listName
-        if (Test-Path -LiteralPath $list) { $files = @(Get-Content -LiteralPath $list | Where-Object { $_ }) }
-        elseif (Test-Path -LiteralPath (Join-Path $Dir 'doppel.exe')) { $files = $known }
-        else { throw "$Dir holds no doppeldesk install (no doppel.exe, no $listName); nothing was removed" }
-        if (-not $NoPath) { Set-UserPath $Dir $false }
-        try {
-            foreach ($rel in $files + $listName) {
-                foreach ($p in @((Join-Path $Dir $rel), (Get-AsideName (Join-Path $Dir $rel)))) {
-                    if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
-                }
-            }
-        } catch { throw "could not remove everything in $Dir (is doppel still running? close the agents that use it, and any 'doppel watch' window): $_" }
-        # Folders left empty go; anything else that is there stays.
-        foreach ($d in @(Get-ChildItem -LiteralPath $Dir -Recurse -Directory -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath $Dir)) {
-            if (-not (Get-ChildItem -LiteralPath $d.FullName -Force)) { Remove-Item -LiteralPath $d.FullName -Force }
-        }
-        Write-Host "doppeldesk removed from $Dir$(if (-not $NoPath) { ' and from your PATH' })."
-        if (Test-Path -LiteralPath $Dir) { Write-Host "$Dir is left: it holds files that were not installed by this script." }
+        if (-not (Test-Path -LiteralPath (Join-Path $Dir 'doppel.exe') -PathType Leaf)) { throw "$Dir holds no doppeldesk install; nothing was removed" }
+        try { Remove-Item -LiteralPath $Dir -Recurse -Force }
+        catch { throw "could not remove all of $Dir (is doppel still running? close the agents that use it, and any 'doppel watch' window), and PATH was left as it was: $_" }
+        $fromPath = (-not $NoPath) -and (Set-UserPath $Dir $false)
+        Write-Host "doppeldesk removed from $Dir$(if ($fromPath) { ' and from your PATH' })."
         Write-Host "If you registered it with an agent, remove it there too: claude mcp remove doppeldesk / codex mcp remove doppeldesk"
         Write-Host "The agent skill, if installed: delete the doppeldesk folder in your agent's skills folder."
         return
@@ -152,23 +153,44 @@ param(
         }
         Write-Host "sha256 ok: $have"
 
+        # The zip holds exactly the files this script knows, each a file: a release with others needs the
+        # install.ps1 that came with it.
         $out = Join-Path $work 'x'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $out
         $from = @(Get-ChildItem -LiteralPath $out -Directory)[0].FullName
-        foreach ($need in 'doppel.exe', 'doppel-guest.exe') {
-            if (-not $from -or -not (Test-Path -LiteralPath (Join-Path $from $need))) { throw "the zip holds no $need; nothing was installed" }
+        $inZip = @(if ($from) { Get-ChildItem -LiteralPath $from -Recurse -Force | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.FullName.Substring($from.Length + 1) } })
+        $missing = @($files | Where-Object { -not ($from -and (Test-Path -LiteralPath (Join-Path $from $_) -PathType Leaf)) })
+        $extra = @($inZip | Where-Object { $files -notcontains $_ })
+        if ($missing -or $extra) {
+            throw "the zip does not hold what this installer knows (missing: $($missing -join ', '); not known: $($extra -join ', ')); nothing was installed. Use the install.ps1 of that release."
         }
 
-        $files = @(Get-ChildItem -LiteralPath $from -Recurse -File | ForEach-Object { $_.FullName.Substring($from.Length + 1) })
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-        foreach ($rel in $files) { Install-File (Join-Path $from $rel) (Join-Path $Dir $rel) }
-        # What the last install moved aside, of these files only.
-        foreach ($rel in $files) { Remove-Item -LiteralPath (Get-AsideName (Join-Path $Dir $rel)) -Force -ErrorAction SilentlyContinue }
-        Set-Content -LiteralPath (Join-Path $Dir $listName) -Value $files -Encoding ASCII
-        if (-not $NoPath) { Set-UserPath $Dir $true }
+        foreach ($rel in $files) {
+            $to = Join-Path $Dir $rel
+            New-Item -ItemType Directory -Path (Split-Path $to) -Force | Out-Null
+            try { Copy-Item -LiteralPath (Join-Path $from $rel) -Destination $to -Force; continue }
+            catch { if (-not (Test-Path -LiteralPath $to) -or $programs -notcontains $rel) { throw } }
+            # In use (a doppel that runs): renamed aside, then the new one copied in its place.
+            $old = Join-Path $Dir (Get-AsideName $rel)
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $old) { throw "$old is still in use (a doppel started before the last install is still running); close it and run this again" }
+            Rename-Item -LiteralPath $to -NewName (Split-Path $old -Leaf)
+            try { Copy-Item -LiteralPath (Join-Path $from $rel) -Destination $to -Force }
+            catch {
+                $back = $false
+                try { Remove-Item -LiteralPath $to -Force -ErrorAction SilentlyContinue; Rename-Item -LiteralPath $old -NewName (Split-Path $to -Leaf); $back = $true } catch { }
+                if ($back) { throw "could not write $to ($_); the version that was there is back in its place" }
+                throw "could not write $to ($_); the version that was there is ${old}: rename it back to $(Split-Path $to -Leaf)"
+            }
+        }
+        # The copies the last install moved aside, now that nothing of theirs runs any more (one that still runs
+        # stays until the next install).
+        foreach ($rel in $programs) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -Force -ErrorAction SilentlyContinue }
+        $onPath = (-not $NoPath) -and (Set-UserPath $Dir $true)
 
         $exe = Join-Path $Dir 'doppel.exe'
-        Write-Host "Installed to $Dir$(if (-not $NoPath) { ' (on your PATH in terminals opened from now on)' })."
+        Write-Host "Installed to $Dir$(if ($onPath) { ' and added to your PATH (terminals opened from now on find it)' })."
         $failed = New-Object Collections.ArrayList
         $register = { param($name, $cmd)
             if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
