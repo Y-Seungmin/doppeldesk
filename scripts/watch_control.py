@@ -481,6 +481,7 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     # Maximized, and pulled by its title bar: it comes off at the size it had, under the pointer, and follows.
     c.call("window", action="maximize", window="dd pull")
     big = wait(lambda: (lambda r: r if r and r["w"] > now["w"] + 200 else None)(rect_of()), 5)
+    taken = time.time()
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.2)
     # In the middle of the title bar, where the note that says where the input goes lies over the picture's top
@@ -491,13 +492,16 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     left, top, right, _ = body(h)
     under = lambda p: abs(p[0] - (left + right) // 2) < dip(h, 60) and top + dip(h, 24) <= p[1] < top + dip(h, 24 + 37)
     grab_y = next((y for y in range(4, 30) if under(window_point(h, mb, grab_x, y))), None)
+    # The note stays 4 s from when the control is confirmed, which is after it was asked for: the press is made
+    # while it is certainly there.
+    in_time = time.time() - taken < 3.0
     held = pull((grab_x, grab_y or 12), (150, 200))
     at4 = said("at")[-1]
     want_x = (grab_x + 150 - (grab_x - (big["x"] if big else 0)) * now["w"] / (big["w"] if big else 1)) / k
     want_y = 200 / k
     check("a maximized window pulled by its title bar, under the note, comes off at the size it had and follows",
-          bool(big) and grab_y is not None and held >= 3 and (at4[2], at4[3]) == (w3, h3) and abs(at4[0] - want_x) <= 8 and abs(at4[1] - want_y) <= 8,
-          "%d places before the release, then %s (maximized %s, wanted x %d, pressed on the note at row %s)" % (held, at4, big, want_x, grab_y))
+          bool(big) and grab_y is not None and in_time and held >= 3 and (at4[2], at4[3]) == (w3, h3) and abs(at4[0] - want_x) <= 8 and abs(at4[1] - want_y) <= 8,
+          "%d places before the release, then %s (maximized %s, wanted x %d, pressed on the note at row %s, in time %s)" % (held, at4, big, want_x, grab_y, in_time))
     with_ctrl(h, lambda: key(h, 0xDD))
     time.sleep(1.0)
     c.call("hand_off")
