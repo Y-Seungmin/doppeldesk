@@ -281,12 +281,8 @@ impl Node {
                 // anything in it, and nothing of what is in it.
                 let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
                 n.password = crate::refs::secret(el, p.is_some());
-                if !n.password
-                    && let Some(p) = p
-                    && let Ok(v) = p.CurrentValue()
-                    && !v.is_empty()
-                {
-                    n.value = Some(v.to_string());
+                if !n.password && let Some(p) = p {
+                    n.value = crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string())).filter(|v| !v.is_empty());
                 }
                 n.disabled = el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool());
                 n.offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
@@ -329,7 +325,7 @@ impl Node {
     }
 
     fn is_empty_container(&self) -> bool {
-        matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none() && !self.password
+        matches!(self.role, "Pane" | "Group" | "Custom") && self.name.is_empty() && self.id.is_empty() && self.value.is_none() && !self.value_later && !self.password
     }
 
     /// `needle` is already lower case.
@@ -498,12 +494,15 @@ impl TreeSource for UiaSource {
 
     fn value(&self, el: &UEl) -> Option<String> {
         let (UEl::Cached(e, _) | UEl::Live(e, _)) = el;
-        unsafe { e.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true) }
-            .ok()
-            .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
-            .and_then(|v| windows::core::BSTR::try_from(&v).ok())
-            .map(|b| b.to_string())
-            .filter(|v| !v.is_empty())
+        // Asked of the control as it is now, not of the copy: it may have become a password box since.
+        crate::refs::unless_secret(e, || {
+            unsafe { e.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true) }
+                .ok()
+                .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
+                .and_then(|v| windows::core::BSTR::try_from(&v).ok())
+                .map(|b| b.to_string())
+        })
+        .filter(|v| !v.is_empty())
     }
 
     fn brief(&self, el: &UEl) -> Node {
@@ -712,11 +711,13 @@ impl TreeWalk {
             (n.value, n.value_later) = (None, false);
         }
         // A value left for later is read now, unless the control gets no line whatever it holds (offscreen and
-        // not asked for; a container that may fold away is asked: one with a value does not).
-        let unseen = real > 0 && n.offscreen && !self.offscreen && !matches!(n.role, "Pane" | "Group" | "Custom");
-        if std::mem::take(&mut n.value_later) && !unseen {
+        // not asked for: left out, or folded away). A nameless container with a value is not folded (`value_later`
+        // counts as a value), and one whose value turns out empty is folded as before.
+        let unseen = real > 0 && n.offscreen && !self.offscreen;
+        if n.value_later && !unseen {
             n.value = s.value(el);
         }
+        n.value_later = false;
         // Offscreen (scrolled away or hidden): left out unless asked for, counted, its children still walked. The
         // window itself always shows.
         let fold = real > 0 && n.is_empty_container();
@@ -1105,11 +1106,12 @@ mod tests {
         // A password box: marked, not asked. One with no name is still a line (it does not fold away).
         f.add(0, Node { password: true, ..node("Edit", "secret", "") });
         f.add(0, Node { password: true, ..node("Custom", "", "") });
-        // Offscreen and left out: not asked. A link: its value is not shown in a tree.
+        // Offscreen and left out: not asked, a named container either. A link: its value is not shown in a tree.
         f.add(0, Node { value_later: true, ..Fake::off("Edit", "far") });
+        f.add(0, Node { value_later: true, ..Fake::off("Custom", "far box") });
         f.add(0, Node { value_later: true, ..node("Hyperlink", "more", "") });
         let t = walk(&f, 6, false);
-        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"read late\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n  @1.5 Hyperlink \"more\"\n");
+        assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"read late\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n  @1.6 Hyperlink \"more\"\n");
         assert_eq!(f.asked.get(), 1);
     }
 

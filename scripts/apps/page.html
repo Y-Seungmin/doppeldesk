@@ -11,7 +11,7 @@
 <button id="twice">Double me</button>
 <button id="menu">Right-click me</button>
 <br><input id="field" aria-label="Field" placeholder="type here" size="40">
-<input type="password" aria-label="Secret" value="fake-pw-1" size="10">
+<input id="secret" type="password" aria-label="Secret" value="fake-pw-1" size="10">
 <div id="drag" style="width:600px;height:60px;background:#cde;touch-action:none">drag pad</div>
 <div id="pad">scroll area</div>
 <script>
@@ -22,6 +22,8 @@
   twice.ondblclick = () => { s.dbl++; show(); };
   menu.oncontextmenu = e => { e.preventDefault(); s.ctx++; show(); };
   field.oninput = () => { s.text = field.value; show(); };
+  // Whether the password box took what set_value gave it (yes or no: its value is not shown).
+  secret.oninput = () => { s.pw = secret.value === "fake-pw-22" ? 1 : 0; show(); };
   document.onkeydown = e => {
     if (e.ctrlKey && e.key.toLowerCase() === "k") { s.chord = "ctrl+k"; e.preventDefault(); show(); }
   };

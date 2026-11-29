@@ -214,9 +214,7 @@ fn state(el: &IUIAutomationElement) -> Option<State> {
             value: el
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok()
-                .filter(|_| !crate::refs::secret(el, true))
-                .and_then(|p| p.CurrentValue().ok())
-                .map(|v| v.to_string()),
+                .and_then(|p| crate::refs::unless_secret(el, || p.CurrentValue().ok().map(|v| v.to_string()))),
             range: {
                 use windows::Win32::UI::Accessibility::{IUIAutomationRangeValuePattern, UIA_RangeValuePatternId};
                 el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok().and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
