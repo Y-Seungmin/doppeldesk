@@ -67,8 +67,11 @@ fn send(h: HWND, msg: u32, w: usize, l: isize) -> Result<(), String> {
     if r.0 == 0 { Err(format!("the app did not take the input ({})", windows::core::Error::from_thread())) } else { Ok(()) }
 }
 
+/// A point as a mouse message carries it: 16 bits each. One beyond that stays at the edge of what they hold
+/// (cut to 16 bits, a point far to the left arrived as one to the right).
 fn make_lparam(x: i32, y: i32) -> isize {
-    ((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize
+    let fit = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+    (fit(y) << 16 | fit(x)) as i32 as isize
 }
 
 /// Deepest visible child under screen point (x, y) that takes mouse input, and the point in its client coordinates.
@@ -433,9 +436,9 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
     for i in 1..=steps {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let (x, y) = (crate::input::along(from.0, to.0, i, steps), crate::input::along(from.1, to.1, i, steps));
-        post(target, WM_MOUSEMOVE, mk, make_lparam(x - ox, y - oy))?;
+        post(target, WM_MOUSEMOVE, mk, make_lparam(x.saturating_sub(ox), y.saturating_sub(oy)))?;
     }
-    post(target, down + 1, 0, make_lparam(to.0 - ox, to.1 - oy))?;
+    post(target, down + 1, 0, make_lparam(to.0.saturating_sub(ox), to.1.saturating_sub(oy)))?;
     std::thread::sleep(SETTLE);
     Ok(())
 }
@@ -554,6 +557,14 @@ pub fn key(chord: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_point_too_far_for_a_mouse_message_stays_at_its_edge() {
+        assert_eq!(super::make_lparam(10, 20), (20 << 16) | 10);
+        assert_eq!(super::make_lparam(-1, 0) & 0xFFFF, 0xFFFF);
+        assert_eq!(super::make_lparam(i32::MIN, 0) & 0xFFFF, 0x8000); // -32768, not 0
+        assert_eq!((super::make_lparam(0, i32::MAX) >> 16) & 0xFFFF, 0x7FFF);
+    }
     #[test]
     fn a_key_by_itself_does_not_wait_like_a_chord() {
         let ms = |vks: &[u32]| super::key_wait(vks.iter().copied()).as_millis();

@@ -272,8 +272,11 @@ impl Pull {
         }
         let (slip_x, slip_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
         let mut placed = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if slipped(dx, dy, slip_x, slip_y) || unsafe { GetWindowPlacement(h, &mut placed) }.is_err() {
+        if slipped(dx, dy, slip_x, slip_y) {
             return Ok(false);
+        }
+        if let Err(e) = unsafe { GetWindowPlacement(h, &mut placed) } {
+            return Err(format!("{}the maximized window's own size could not be read ({e})", crate::windows_list::NOTHING_DONE));
         }
         // The top of the screen it is on: a maximized window with a sizing border has it above that.
         let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
