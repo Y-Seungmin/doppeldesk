@@ -656,8 +656,9 @@ struct Ctl {
     /// The point of the agent desktop the guest was asked about last (`Action::Hover`): where the pointer is
     /// over the picture with no button held; none while it is anywhere else.
     hover: Option<(i32, i32)>,
-    /// The pointer's shape as it was set last.
+    /// The pointer's shape as it was set last, and the one it had where the button that is held went down.
     shape: Shape,
+    grip: Shape,
 }
 
 /// The pointer's shape over the picture: sizing arrows where a press would size a window of the agent desktop.
@@ -697,25 +698,30 @@ impl Shape {
     }
 }
 
-/// The mouse buttons in the `wParam` of a mouse message: left, right, middle (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON).
-const ANY_BUTTON: usize = 0x1 | 0x2 | 0x10;
+/// The mouse buttons in the `wParam` of a mouse message: left, right, middle and the two at the side (MK_LBUTTON,
+/// MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2).
+const ANY_BUTTON: usize = 0x1 | 0x2 | 0x10 | 0x20 | 0x40;
 
 /// How far (agent desktop pixels, each way) the pointer may be from the point the guest's answer is about for
 /// that answer to count: the answer to where the pointer is now comes a moment later, and the shape must not
 /// flicker while the pointer moves along a border.
 const HOVER_NEAR: i64 = 8;
 
-/// The pointer's shape: of the part a window is being dragged by (`held`), else of what the guest said is under
-/// the point it was asked about (`over`) while the pointer is still near that point (`hover`: where it is now
-/// on the agent desktop; None: not over the picture, or not in control).
-fn pointer_shape(hover: Option<(i32, i32)>, over: Option<doppel_proto::Over>, held: Option<isize>) -> Shape {
-    if let Some(part) = held {
-        return Shape::of(part);
-    }
-    match (hover, over) {
+/// The pointer's shape with no button held: of what the guest said is under the point it was asked about
+/// (`over`) while the pointer is still near that point (`at`: where it is now on the agent desktop; None: not
+/// over the picture, or not in control).
+fn pointer_shape(at: Option<(i32, i32)>, over: Option<doppel_proto::Over>) -> Shape {
+    match (at, over) {
         (Some((x, y)), Some(o)) if (x as i64 - o.at[0] as i64).abs() <= HOVER_NEAR && (y as i64 - o.at[1] as i64).abs() <= HOVER_NEAR => Shape::of(o.part),
         _ => Shape::Arrow,
     }
+}
+
+/// The pointer's shape while a button is held on the picture: the one it had where the left button went down
+/// (`grip`: a border's arrows stay for all of the drag that sizes by it, wherever the pointer goes), the arrow
+/// for any other button. Nothing the guest says during the press changes it: an answer may be a drag's before.
+fn pressed_shape(button: Button, grip: Shape) -> Shape {
+    if button == Button::Left { grip } else { Shape::Arrow }
 }
 
 /// The shape the pointer has now over this window's picture.
@@ -723,13 +729,10 @@ fn shape_now(s: &State) -> Shape {
     if !(s.ctl.on && s.ctl.say.acked) {
         return Shape::Arrow;
     }
-    // A window dragged by a border: the border's arrows for as long as the button is held, wherever the pointer
-    // is. Only the window this drag holds: the guest's answer to the drag before may come during this one.
-    let held = match s.ctl.press {
-        Some((Button::Left, at, .., Some(_))) => s.ctl.say.held.filter(|held| held.from == [at.0, at.1]).map(|held| held.part),
-        _ => None,
-    };
-    pointer_shape(s.ctl.hover, s.ctl.say.over, held)
+    match s.ctl.press {
+        Some((button, ..)) => pressed_shape(button, s.ctl.grip),
+        None => pointer_shape(s.ctl.hover, s.ctl.say.over),
+    }
 }
 
 /// The pointer moved over this window with no button held, at (x, y): while the person is in control and it is
@@ -2148,6 +2151,7 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             s.ctl.clicked = None;
             if let Some(at) = to_agent(s, x, y) {
                 s.ctl.press = Some((button, at, (x, y), second, None));
+                s.ctl.grip = pointer_shape(Some(at), s.ctl.say.over);
                 s.ctl.press_on = on;
                 unsafe { SetCapture(hwnd) };
             }
@@ -2185,12 +2189,12 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     s.ctl.clicked = s.ctl.press_on.map(|on| (button, on));
                 }
                 ctl(s, action);
-                // The pointer rests where the button was let go, over what that press left there: asked anew
-                // (no move comes to ask it), after what was just sent.
+            }
+            // The pointer rests where the last button was let go, over what the press left there: asked anew
+            // (no move comes to ask it), after what was just sent.
+            if wp.0 & ANY_BUTTON == 0 {
                 s.ctl.hover = None;
-                if wp.0 & ANY_BUTTON == 0 {
-                    hover(s, x, y);
-                }
+                hover(s, x, y);
             }
             true
         }
@@ -3090,16 +3094,17 @@ mod tests {
         }
         assert!(Arrow.cursor().is_none() && WestEast.cursor().is_some());
         // The guest's answer counts while the pointer is still near the point it is about.
-        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 11), None), WestEast);
-        assert_eq!(pointer_shape(Some((500, 308)), over(500, 300, 11), None), WestEast);
-        assert_eq!(pointer_shape(Some((500, 309)), over(500, 300, 11), None), Arrow, "the pointer has gone on");
-        assert_eq!(pointer_shape(Some((i32::MAX, 0)), over(i32::MIN, 0, 11), None), Arrow);
-        assert_eq!(pointer_shape(None, over(500, 300, 11), None), Arrow, "not over the picture any more");
-        assert_eq!(pointer_shape(Some((500, 300)), None, None), Arrow, "not answered yet");
-        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 2), None), Arrow, "a title bar");
-        // While a window is dragged by a border: that border's arrows, wherever the pointer is.
-        assert_eq!(pointer_shape(None, None, Some(15)), NorthSouth);
-        assert_eq!(pointer_shape(Some((0, 0)), over(0, 0, 11), Some(2)), Arrow, "dragged by its title bar");
+        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 11)), WestEast);
+        assert_eq!(pointer_shape(Some((500, 308)), over(500, 300, 11)), WestEast);
+        assert_eq!(pointer_shape(Some((500, 309)), over(500, 300, 11)), Arrow, "the pointer has gone on");
+        assert_eq!(pointer_shape(Some((i32::MAX, 0)), over(i32::MIN, 0, 11)), Arrow);
+        assert_eq!(pointer_shape(None, over(500, 300, 11)), Arrow, "not over the picture any more");
+        assert_eq!(pointer_shape(Some((500, 300)), None), Arrow, "not answered yet");
+        assert_eq!(pointer_shape(Some((500, 300)), over(500, 300, 2)), Arrow, "a title bar");
+        // While the left button is held: the shape it went down with; with another button, the arrow.
+        assert_eq!(pressed_shape(Button::Left, NorthSouth), NorthSouth);
+        assert_eq!(pressed_shape(Button::Left, Arrow), Arrow);
+        assert_eq!((pressed_shape(Button::Right, WestEast), pressed_shape(Button::Middle, WestEast)), (Arrow, Arrow));
         // Of the questions that wait to be sent, only the one about where the pointer is now.
         let mut pending = vec![];
         for a in [Action::Hover { x: 1, y: 1 }, Action::Hover { x: 2, y: 2 }, Action::Scroll { x: 2, y: 2, dy: 1 }, Action::Hover { x: 3, y: 3 }] {
