@@ -81,7 +81,7 @@ doppel tray
 ```
 
 puts an icon in the notification area. Its colour says what is going on: the colour of the agent that acted last
-while it works, lighter once it has gone quiet, and a grey outline when no agent has a session. A click opens the
+while it works, light teal once it has gone quiet, and a grey outline when no agent has a session. A click opens the
 `doppel watch` window (or brings it forward); the menu lists the sessions with their agent, backend and when each
 last acted (or that it waits for you, or that you are in control), and has switches for a notice when a new session starts and for starting the tray when Windows starts
 (a `doppeldesk` entry under the user's Run key). Sessions belong to the agents' MCP servers, so the tray only

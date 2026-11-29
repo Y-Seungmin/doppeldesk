@@ -1,5 +1,5 @@
 //! `doppel tray`: an icon in the taskbar's notification area for the person beside the agents. Its colour says
-//! whether an agent is using its desktop (the agent's colour while it acts, faded when it has gone quiet, grey with
+//! whether an agent is using its desktop (the agent's colour while it acts, a light teal when it has gone quiet, grey with
 //! no session); a click opens the window viewer (`doppel watch`), the menu lists the sessions with when each last
 //! acted, and a new session can pop up a notice. Sessions are found the way the viewers find them (the mailbox
 //! folders); a session's last action is when its server last wrote `inbox.json`. Sessions belong to the agents'
@@ -47,6 +47,9 @@ const RUN_VALUE: PCWSTR = w!("doppeldesk");
 pub(crate) const OWN_KEY: PCWSTR = w!("Software\\doppeldesk");
 const NOTIFY_VALUE: PCWSTR = w!("TrayNotify");
 const GREY: (u8, u8, u8) = (140, 140, 140);
+/// The dot of a session that is quiet, whichever agent's: of the teal of Pel's mark, lighter, so that it is not
+/// taken for the pin beside it (the agent's colour made lighter was close to the skin beside it; 2026-11-29).
+const QUIET: (f32, f32, f32) = (120.0, 240.0, 225.0);
 
 const CMD_WATCH: usize = 1;
 const CMD_NOTIFY: usize = 2;
@@ -566,7 +569,7 @@ fn kept(set: &[u8], size: usize) -> Vec<u32> {
 }
 
 /// The tray's icon: Pel's mark, and at its lower right a dot that says how the sessions are, in a dark ring:
-/// in an agent's colour while it works (lighter when it is quiet), an empty grey ring with no session
+/// in an agent's colour while it works, in `QUIET` when it is quiet, an empty grey ring with no session
 /// (`GREY`), so the state shows in the shape as well as the colour. The dot's edges are smoothed from 4 x 4
 /// samples per pixel. Premultiplied BGRA rows, top first.
 fn icon_pixels(size: usize, (r, g, b): (u8, u8, u8), strong: bool) -> Vec<u32> {
@@ -574,7 +577,7 @@ fn icon_pixels(size: usize, (r, g, b): (u8, u8, u8), strong: bool) -> Vec<u32> {
     const DARK: (f32, f32, f32) = (20.0, 20.0, 24.0);
     let f = size as f32 / 16.0;
     let hollow = (r, g, b) == GREY;
-    let ink = if strong || hollow { (r as f32, g as f32, b as f32) } else { (r as f32 * 0.6 + 100.0, g as f32 * 0.6 + 100.0, b as f32 * 0.6 + 100.0) };
+    let ink = if strong || hollow { (r as f32, g as f32, b as f32) } else { QUIET };
     let mut px = kept(MARK, size);
     for y in 0..size {
         for x in 0..size {
@@ -794,7 +797,7 @@ mod tests {
         let dark = 0xff00_0000 | 20 << 16 | 20 << 8 | 24;
         assert_eq!(icon_pixels(32, (217, 119, 87), true)[24 * 32 + 30], dark); // its dark ring
         let faint = icon_pixels(16, (217, 119, 87), false);
-        assert_ne!(faint[12 * 16 + 12], px[12 * 16 + 12]); // quiet: lighter
+        assert_eq!(faint[12 * 16 + 12], 0xff00_0000 | 120 << 16 | 240 << 8 | 225); // quiet: a light teal, whichever agent's
         let hollow = icon_pixels(32, GREY, false);
         assert_eq!(hollow[24 * 32 + 24], dark); // no session: the dot is a ring, dark inside
         assert_eq!(hollow[24 * 32 + 28], 0xff00_0000 | 140 << 16 | 140 << 8 | 140);
