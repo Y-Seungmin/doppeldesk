@@ -125,10 +125,15 @@ if ($Zip) {
         Set-Content -LiteralPath (Join-Path $mine 'doppeldesk\SKILL.md') 'mine'
         Remove-Item -LiteralPath (Join-Path $to 'skills') -Recurse
         New-Item -ItemType Junction -Path (Join-Path $to 'skills') -Target $mine | Out-Null
-        & $refused 'a folder with a junction in it is not touched' $to @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
-        Check '(nothing written through the junction)' ((Get-Content (Join-Path $mine 'doppeldesk\SKILL.md')) -eq 'mine') $true
-        & $refused 'nor removed through it' $to @('-Uninstall', '-Dir', $to, '-NoPath')
-        Check '(nothing removed through the junction)' (Test-Path (Join-Path $mine 'doppeldesk\SKILL.md')) $true
+        # What is under the junction is not even looked at: its target is one this user cannot list.
+        $me = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls $mine /deny "${me}:(RD)" | Out-Null
+        try {
+            & $refused 'a folder with a junction in it is not touched' $to @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
+            Check '(nothing written through the junction)' ((Get-Content (Join-Path $mine 'doppeldesk\SKILL.md')) -eq 'mine') $true
+            & $refused 'nor removed through it' $to @('-Uninstall', '-Dir', $to, '-NoPath')
+            Check '(nothing removed through the junction)' (Test-Path (Join-Path $mine 'doppeldesk\SKILL.md')) $true
+        } finally { & icacls $mine /remove:d $me | Out-Null }
         [IO.Directory]::Delete((Join-Path $to 'skills'))
         $odd = Join-Path $work 'odd'
         New-Item -ItemType Directory -Path (Join-Path $odd 'doppel.exe') | Out-Null
@@ -136,15 +141,40 @@ if ($Zip) {
         Set-Content -LiteralPath (Join-Path $mine 'notes.txt') 'mine'
         & $refused 'uninstall of a folder that is not an install refuses' $mine @('-Uninstall', '-Dir', $mine, '-NoPath')
 
+        # The programs go in as a pair (the ones there made different from the release's, to tell them apart).
+        # When the second new one cannot be written (a copy left by an install that was stopped is held open), the
+        # old pair is as it was.
+        $exes = @('doppel.exe', 'doppel-guest.exe')
+        foreach ($e in $exes) { [IO.File]::AppendAllText((Join-Path $to $e), 'old') }
+        $sums = { ($exes | ForEach-Object { (Get-FileHash -LiteralPath (Join-Path $to $_)).Hash }) -join ' ' }
+        $before = & $sums
+        $lock = [IO.File]::Open((Join-Path $to 'doppel-guest.new.exe'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try { $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath') } finally { $lock.Close() }
+        Check 'a new program that cannot be written leaves the old pair as it was' ($out -match 'is as it was' -and (& $sums) -eq $before -and -not (Test-Path (Join-Path $to 'doppel.new.exe'))) $true
+        # When an old one cannot be moved aside (held open), the one moved already is put back.
+        $lock = [IO.File]::Open((Join-Path $to 'doppel-guest.exe'), 'Open', 'Read', 'Read')
+        try { $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath') } finally { $lock.Close() }
+        Check 'an old program that cannot be moved aside: the old pair is back' ($out -match 'back in its place' -and (& $sums) -eq $before -and -not (Test-Path (Join-Path $to 'doppel.old.exe')) -and -not (Test-Path (Join-Path $to 'doppel-guest.new.exe'))) $true
+
         # The uninstall removes the folder; a folder given relative to where the script runs is made full.
         Start-Sleep -Milliseconds 500
         $out = & $run @('-Zip', $zipPath, '-Dir', $to, '-NoPath')
+        # An uninstall that stops part way (a file held open) leaves the programs, so the next one finishes it.
+        $lock = [IO.File]::Open((Join-Path $to 'THIRD-PARTY-NOTICES.txt'), 'Open', 'Read', 'Read')
+        try { $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath') } finally { $lock.Close() }
+        Check 'an uninstall that stops part way leaves the programs' ($out -match 'could not remove all' -and (Test-Path (Join-Path $to 'doppel.exe')) -and (Test-Path (Join-Path $to 'doppel-guest.exe'))) $true
         $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
         Check 'uninstall removes the install and its folder, and says nothing of PATH it did not touch' ((-not (Test-Path $to)) -and $out -notmatch 'from your PATH') $true
         # Relative to where PowerShell is, not to the process's working folder (run in one session that moves).
         $sb = "Set-Location -LiteralPath '$work'; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$script'))) -Zip '$zipPath' -Dir '.\rel' -NoPath"
         $out = & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
         Check 'a relative -Dir is where PowerShell is' ($out -match [regex]::Escape("Installed to $(Join-Path $work 'rel')")) $true
+        # A '%' is looked for in the full path, the folder PowerShell is in too.
+        $pct = Join-Path $work '%DOPPEL_TEST_X%'
+        New-Item -ItemType Directory -Path $pct | Out-Null
+        $sb = "Set-Location -LiteralPath '$pct'; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$script'))) -Zip '$zipPath' -Dir '.\doppeldesk' -NoPath"
+        $out = & { $ErrorActionPreference = 'Continue'; & powershell -NoProfile -ExecutionPolicy Bypass -Command $sb 2>&1 | Out-String }
+        Check 'a relative -Dir in a folder with a % in its name is refused' ($out -match "has a '%' in it" -and -not (Test-Path -LiteralPath (Join-Path $pct 'doppeldesk'))) $true
         $out = & $run @('-Zip', $zipPath, '-Dir', (Join-Path $work 'a;b'), '-NoPath')
         Check 'a -Dir with a semicolon is refused' ($out -match "has a ';' in it" -and -not (Test-Path -LiteralPath (Join-Path $work 'a;b'))) $true
         # A folder of the person's that holds only a file by one of the release's names is not an install.
@@ -162,6 +192,11 @@ if ($Zip) {
         # The uninstall does not take a folder of the person's that holds only files by the release's other names.
         $out = & $run @('-Uninstall', '-Dir', $readme, '-NoPath')
         Check 'uninstall of a folder with only a README.md of the person''s refuses' ($out -match 'holds no doppel.exe or doppel-guest.exe' -and (Test-Path -LiteralPath (Join-Path $readme 'README.md'))) $true
+        # Nor an empty folder.
+        $empty = Join-Path $work 'empty'
+        New-Item -ItemType Directory -Path $empty | Out-Null
+        $out = & $run @('-Uninstall', '-Dir', $empty, '-NoPath')
+        Check 'uninstall of an empty folder refuses' ($out -match 'holds no doppel.exe or doppel-guest.exe' -and (Test-Path -LiteralPath $empty)) $true
         # A name that differs from the release's only by a character such as U+00AD is not the release's.
         $softDir = Join-Path $work 'soft'
         New-Item -ItemType Directory -Path $softDir | Out-Null

@@ -79,15 +79,16 @@ param(
     }
 
     # The folder holds doppeldesk's files and nothing else: these, the copies an install moved aside while they
-    # were in use (<name>.old<.ext>), and the two folders of the skill. What else is there, a folder in place of
+    # were in use (<name>.old<.ext>) or wrote before putting them in place (<name>.new<.ext>), and the two folders
+    # of the skill. What else is there, a folder in place of
     # a file, or a link (junction, symbolic link) anywhere, and the folder is not touched at all: no file of
     # anyone else's can be written over or removed, and nothing outside it can be reached through it.
     $files = @('doppel.exe', 'doppel-guest.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
     $folders = @('skills', 'skills\doppeldesk')
-    function Get-AsideName([string]$rel) { [IO.Path]::ChangeExtension($rel, '.old' + [IO.Path]::GetExtension($rel)) }
+    function Get-AsideName([string]$rel, [string]$as = 'old') { [IO.Path]::ChangeExtension($rel, ".$as" + [IO.Path]::GetExtension($rel)) }
     # Only a program can be in use while it is replaced: only the two programs are ever moved aside.
     $programs = @($files | Where-Object { $_ -like '*.exe' })
-    $mayBe = @($files) + @($programs | ForEach-Object { Get-AsideName $_ })
+    $mayBe = @($files) + @($programs | ForEach-Object { Get-AsideName $_; Get-AsideName $_ 'new' })
     $isLink = { param($item) [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
     # Whether `list` holds `name`: ordinal, ignoring case as Windows does for file names (-contains would also
     # ignore characters such as U+00AD, so 'README.md' with one in it would pass for README.md).
@@ -100,6 +101,8 @@ param(
         if (-not $top.PSIsContainer -or (& $isLink $top)) { return @($dir) }
         $odd = New-Object Collections.ArrayList
         foreach ($sub in @('') + $folders) {
+            # Nothing is looked into once something is found: not what is under a link.
+            if ($odd.Count) { break }
             $here = if ($sub) { Join-Path $dir $sub } else { $dir }
             if (-not (Test-Path -LiteralPath $here)) { continue }
             foreach ($item in Get-ChildItem -LiteralPath $here -Force) {
@@ -113,11 +116,11 @@ param(
 
     # Relative to where PowerShell is (not the process's working folder), as a full path.
     # Only a folder on disk: not a registry or other PowerShell drive, and not %VARIABLES%, which PATH would expand
-    # into another folder than the one installed to.
-    if ($Dir.Contains('%')) { throw "-Dir '$Dir' has a '%' in it; give the folder as it is, without %VARIABLES%" }
+    # into another folder than the one installed to (looked for in the full path: the folder PowerShell is in too).
     $provider = $null; $drive = $null
     $Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir, [ref]$provider, [ref]$drive)
     if ($provider.Name -ne 'FileSystem') { throw "-Dir must be a folder on disk, not a $($provider.Name) path; nothing was changed" }
+    if ($Dir.Contains('%')) { throw "-Dir '$Dir' has a '%' in it; give the folder as it is, without %VARIABLES%" }
     if ($Dir.Contains(';')) { throw "-Dir '$Dir' has a ';' in it, which PATH cannot hold; choose another folder" }
     $strangers = @(Get-Strangers $Dir)
     if ($strangers) {
@@ -134,14 +137,24 @@ param(
             if ((-not $NoPath) -and (Set-UserPath $Dir $false)) { Write-Host "$Dir was gone already; removed it from your PATH."; return }
             throw "$Dir holds no doppeldesk install; nothing was removed"
         }
-        # Only an install, or what an uninstall that did not finish left: one of the programs (or a copy moved
-        # aside) is there. A folder with only files by the release's other names (README.md, LICENSE) is the person's.
+        # Only an install, or what an uninstall that did not finish left: one of the programs (or a copy of one) is
+        # there. A folder that is empty, or holds only files by the release's other names (README.md, LICENSE), is
+        # the person's.
         $program = @($mayBe | Where-Object { $_ -like '*.exe' } | Where-Object { Test-Path -LiteralPath (Join-Path $Dir $_) -PathType Leaf })
-        if (@(Get-ChildItem -LiteralPath $Dir -Force).Count -gt 0 -and -not $program) {
+        if (-not $program) {
             throw "$Dir holds no doppel.exe or doppel-guest.exe, so it is not taken for an install; nothing was removed"
         }
-        try { Remove-Item -LiteralPath $Dir -Recurse -Force }
-        catch { throw "could not remove all of $Dir (is doppel still running? close the agents that use it, and any 'doppel watch' window), and PATH was left as it was: $_" }
+        # One by one, the programs last: an uninstall that stops part way leaves one of them, so the next one takes
+        # the folder. Nothing recursive: what is removed is only what is named here.
+        try {
+            foreach ($rel in @($mayBe | Where-Object { $_ -notlike '*.exe' }) + @($folders[($folders.Count - 1)..0]) + @($mayBe | Where-Object { $_ -like '*.exe' })) {
+                $p = Join-Path $Dir $rel
+                if (-not (Test-Path -LiteralPath $p)) { continue }
+                if ($folders -contains $rel) { [IO.Directory]::Delete($p) } else { Remove-Item -LiteralPath $p -Force }
+            }
+        } catch { throw "could not remove all of $Dir (is doppel still running? close the agents that use it, and any 'doppel watch' window), and PATH was left as it was: $_" }
+        # The folder, empty now; when something holds it open, doppeldesk is gone all the same.
+        try { [IO.Directory]::Delete($Dir) } catch { Write-Warning "doppeldesk's files are removed, but not the empty folder $Dir ($_); delete it when nothing uses it" }
         $fromPath = (-not $NoPath) -and (Set-UserPath $Dir $false)
         Write-Host "doppeldesk removed from $Dir$(if ($fromPath) { ' and from your PATH' })."
         Write-Host "If you registered it with an agent, remove it there too: claude mcp remove doppeldesk / codex mcp remove doppeldesk"
@@ -201,35 +214,45 @@ param(
         }
 
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-        # The two programs go in as a pair: each one there is first renamed aside (a doppel that runs can be
-        # renamed, not written over), and when either new one cannot be written, both old ones are put back, so
-        # doppel.exe and doppel-guest.exe never come from two releases.
+        # The two programs go in as a pair, so doppel.exe and doppel-guest.exe never come from two releases. First
+        # both new ones are written beside the old (<name>.new<.ext>); when one cannot be, nothing else was touched.
+        # Then only renames: each old one aside (a doppel that runs can be renamed, not written over), doppel.exe
+        # first, and the new ones in, doppel.exe last, so whenever doppel.exe is there its own doppel-guest.exe is
+        # too. When a rename fails, the renames done are undone.
         foreach ($rel in $programs) {
             $old = Join-Path $Dir (Get-AsideName $rel)
             if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
             if (Test-Path -LiteralPath $old) { throw "$old is still in use (a doppel started before the last install is still running); close it and run this again. Nothing was changed." }
         }
+        $dropNew = { foreach ($rel in $programs) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel 'new')) -Force -ErrorAction SilentlyContinue } }
+        try {
+            foreach ($rel in $programs) { Copy-Item -LiteralPath (Join-Path $from $rel) -Destination (Join-Path $Dir (Get-AsideName $rel 'new')) -Force }
+        } catch {
+            $err = $_
+            & $dropNew
+            throw "could not write the programs ($err); the version that was there is as it was"
+        }
         $aside = New-Object Collections.ArrayList
+        $placed = New-Object Collections.ArrayList
         try {
             foreach ($rel in $programs) {
-                $to = Join-Path $Dir $rel
-                if (Test-Path -LiteralPath $to) { Rename-Item -LiteralPath $to -NewName (Split-Path (Get-AsideName $rel) -Leaf); [void]$aside.Add($rel) }
-                Copy-Item -LiteralPath (Join-Path $from $rel) -Destination $to -Force
+                if (Test-Path -LiteralPath (Join-Path $Dir $rel)) { Rename-Item -LiteralPath (Join-Path $Dir $rel) -NewName (Get-AsideName $rel); [void]$aside.Add($rel) }
+            }
+            foreach ($rel in $programs[($programs.Count - 1)..0]) {
+                Rename-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel 'new')) -NewName $rel; [void]$placed.Add($rel)
             }
         } catch {
             $err = $_
             $stuck = New-Object Collections.ArrayList
-            foreach ($rel in $programs) {
-                $to = Join-Path $Dir $rel
-                try {
-                    if ($aside -contains $rel) {
-                        if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force }
-                        Rename-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -NewName $rel
-                    } elseif (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force }  # new here: ours
-                } catch { [void]$stuck.Add("$(Get-AsideName $rel) -> $rel") }
+            foreach ($rel in $placed) {
+                try { Remove-Item -LiteralPath (Join-Path $Dir $rel) -Force } catch { [void]$stuck.Add("remove the new $rel") }
             }
-            if ($stuck) { throw "could not write the programs ($err), and could not put the old ones back: rename $($stuck -join ', ')" }
-            throw "could not write the programs ($err); the version that was there is back in its place"
+            foreach ($rel in $aside) {
+                try { Rename-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -NewName $rel } catch { [void]$stuck.Add("rename $(Get-AsideName $rel) -> $rel") }
+            }
+            & $dropNew
+            if ($stuck) { throw "could not put the programs in place ($err), and could not undo it: $($stuck -join ', ')" }
+            throw "could not put the programs in place ($err); the version that was there is back in its place"
         }
         foreach ($rel in @($files | Where-Object { $programs -notcontains $_ })) {
             $to = Join-Path $Dir $rel
