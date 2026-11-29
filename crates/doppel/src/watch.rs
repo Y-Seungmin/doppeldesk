@@ -323,7 +323,7 @@ fn wall_of(wic: &IWICImagingFactory, b: &Backdrop) -> Wall {
                 let tint = back::load_kept(wic, back::PEL_WALL, TINT_MAX).map(|small| back::tint(&small, look::WIN)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
                 Wall { picture: Some(Frame::new(w, h, bgra)), tint, colour: None }
             }
-            None => Wall { colour: Some(back::desk_colour()), ..Default::default() },
+            None => wall_of(wic, &Backdrop::Auto),
         },
         _ => {
             for path in back::files_of(b) {

@@ -478,6 +478,22 @@ addEventListener('scroll',()=>{y=Math.round(scrollY);say()}); i.addEventListener
     c.call("hand_off")
     now = rect_of()
     check("... and the agent finds the window where the person left it", now and near((now["x"], now["y"], now["w"], now["h"]), [round(v * k) for v in at3]), str(now))
+    # Maximized, and pulled by its title bar: it comes off at the size it had, under the pointer, and follows.
+    c.call("window", action="maximize", window="dd pull")
+    big = wait(lambda: (lambda r: r if r and r["w"] > now["w"] + 200 else None)(rect_of()), 5)
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.2)
+    # (Left of the middle: there the note that says where the input goes lies over the picture's top for a while.)
+    grab_x = big["x"] + big["w"] // 8 if big else 240
+    held = pull((grab_x, 12), (150, 200))
+    at4 = said("at")[-1]
+    want_x = (grab_x + 150 - (grab_x - (big["x"] if big else 0)) * now["w"] / (big["w"] if big else 1)) / k
+    check("a maximized window pulled by its title bar comes off at the size it had and follows", bool(big) and held >= 3 and (at4[2], at4[3]) == (w3, h3) and abs(at4[0] - want_x) <= 8 and abs(at4[1] - 200 / k) <= 8,
+          "%d places before the release, then %s (maximized %s, wanted x %d)" % (held, at4, big, want_x))
+    with_ctrl(h, lambda: key(h, 0xDD))
+    time.sleep(1.0)
+    c.call("hand_off")
+    now = rect_of()
     # Zoomed in: the agent clicks in the window and the camera goes in on it; in control the camera is held
     # there, and what the person presses is what is under the pointer in the zoomed picture. The window writes
     # down both presses: they are as far apart as the two points on the agent desktop.

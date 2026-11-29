@@ -234,6 +234,8 @@ const PULL_WAIT: Duration = Duration::from_millis(100);
 pub struct Pull {
     h: usize,
     part: isize,
+    /// Where the pointer pressed, on the screen.
+    grab: (i32, i32),
     start: [i32; 4],
     limits: [i32; 4],
     /// Where it was asked to be last. The request is posted: the window may not be there yet.
@@ -250,10 +252,35 @@ fn nothing_to_ask(asked: Option<[i32; 4]>, was: [i32; 4], want: [i32; 4]) -> boo
 impl Pull {
     /// A drag begins on `part` of the frame of the top-level window `h`, which comes to the front, once. None:
     /// not a part a window is dragged by (`dragged`); drag in the client area as usual.
-    pub fn begin(h: HWND, part: isize) -> Option<Pull> {
+    pub fn begin(h: HWND, part: isize, grab: (i32, i32)) -> Option<Pull> {
         doppel_proto::dragged([0; 4], part, 0, 0, ANY_SIZE)?;
         raise(h);
-        Some(Pull { h: h.0 as usize, part, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
+        Some(Pull { h: h.0 as usize, part, grab, start: rect(h), limits: if part == HTCAPTION { ANY_SIZE } else { track(h) }, asked: None })
+    }
+
+    /// A maximized window pulled by its title bar comes off the screen's edges, as under a person's mouse: it
+    /// goes back to the size it had, under the pointer (`unzoomed`), and the drag goes on from there. Whether
+    /// the drag may go on: not while the pointer has hardly moved (a press that slips is no drag), and not with
+    /// a window that did not go back.
+    fn unzoom(&mut self, h: HWND, dx: i32, dy: i32) -> Result<bool, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDRAG, WINDOWPLACEMENT};
+        if self.part != HTCAPTION || state(h) != "maximized" {
+            return Ok(true);
+        }
+        let (slip_x, slip_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        let mut placed = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if (dx.abs() <= slip_x && dy.abs() <= slip_y) || unsafe { GetWindowPlacement(h, &mut placed) }.is_err() {
+            return Ok(false);
+        }
+        let (zoomed, normal) = (rect(h), placed.rcNormalPosition);
+        syscommand(h, SC_RESTORE)?;
+        if !wait(|| state(h) == "normal" || !unsafe { IsWindow(Some(h)) }.as_bool()) || state(h) != "normal" {
+            return Ok(false);
+        }
+        let border = unsafe { GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) };
+        self.start = unzoomed(self.grab, zoomed, (normal.right - normal.left, normal.bottom - normal.top), border);
+        self.asked = None;
+        Ok(true)
     }
 
     /// What a viewer needs to draw where the window is going before the picture shows it there: none for a
@@ -273,7 +300,8 @@ impl Pull {
     }
 
     /// The pointer is (dx, dy) from where the drag began: the window is moved or sized to there (Windows' own
-    /// moving reads the real mouse, which is the user's). A maximized window stays as it is.
+    /// moving reads the real mouse, which is the user's). A maximized window stays as it is, but for one pulled
+    /// by its title bar (`unzoom`).
     /// A window that a modal dialog has come to block meanwhile is not moved on, as it is not begun on.
     pub fn to(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         let h = HWND(self.h as *mut _);
@@ -282,6 +310,9 @@ impl Pull {
         }
         if let Some(why) = crate::windows_list::click_blocked(h) {
             return Err(why.replacen("nothing was clicked", "nothing more was dragged", 1));
+        }
+        if !self.unzoom(h, dx, dy)? {
+            return Ok(());
         }
         let (was, Some(want)) = (rect(h), doppel_proto::dragged(self.start, self.part, dx, dy, self.limits)) else { return Ok(()) };
         if state(h) != "normal" || nothing_to_ask(self.asked, was, want) {
@@ -300,8 +331,18 @@ impl Pull {
 
 /// A left drag that began on the frame of the top-level window `h` and ended (dx, dy) from there, in one step.
 /// None: not the frame's, drag in the client area as usual.
-pub fn frame_drag(h: HWND, part: isize, dx: i32, dy: i32) -> Option<Result<(), String>> {
-    Pull::begin(h, part).map(|mut held| held.to(dx, dy))
+pub fn frame_drag(h: HWND, part: isize, from: (i32, i32), dx: i32, dy: i32) -> Option<Result<(), String>> {
+    Pull::begin(h, part, from).map(|mut held| held.to(dx, dy))
+}
+
+/// Where a maximized window (`zoomed`: x, y, width, height) is when a pointer that pressed its title bar at
+/// `grab` pulls it off: at its `normal` size, the pointer as far along its width as it was along the maximized
+/// one, and its top where the maximized one's showed (a maximized window's sizing border, `border` thick, lies
+/// outside the screen).
+fn unzoomed(grab: (i32, i32), zoomed: [i32; 4], normal: (i32, i32), border: i32) -> [i32; 4] {
+    let [x, y, w, _] = zoomed;
+    let along = (grab.0 as i64 - x as i64) * normal.0 as i64 / w.max(1) as i64;
+    [(grab.0 as i64 - along) as i32, y.saturating_add(border), normal.0, normal.1]
 }
 
 /// The windows in front of `h` that it has to pass to be in front of its own kind, front to back: shown, not
@@ -516,6 +557,15 @@ mod tests {
         for part in [client, border, 0, -1, -2] {
             assert_eq!(frame_command(part, false, true, true, true), None, "{part}");
         }
+    }
+
+    #[test]
+    fn a_maximized_window_pulled_by_its_title_bar_comes_off_under_the_pointer() {
+        // Maximized on a 1920 wide screen (its border of 8 outside it), pressed in the middle of its title bar:
+        // the window of 800 x 600 has the pointer in the middle of its width, its top at the screen's.
+        assert_eq!(super::unzoomed((960, 10), [-8, -8, 1936, 1216], (800, 600), 8), [560, 0, 800, 600]);
+        // Pressed near the right end: as near the right end of the smaller one.
+        assert_eq!(super::unzoomed((1800, 10), [-8, -8, 1936, 1216], (800, 600), 8), [1053, 0, 800, 600]);
     }
 
     #[test]

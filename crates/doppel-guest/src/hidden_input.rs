@@ -366,7 +366,7 @@ pub fn drag_live(from: (i32, i32), to: (i32, i32), part: doppel_proto::DragPart)
             return Err(why.replacen("nothing was clicked", "nothing was dragged", 1));
         }
         *LAST_CLICK.lock().unwrap() = target.0 as usize;
-        let held = crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1)).ok_or(target.0 as usize);
+        let held = crate::window_ctl::Pull::begin(target, frame_part(target, from.0, from.1), from).ok_or(target.0 as usize);
         // Told with where its press was: the viewer draws it only for the drag that began there.
         *HELD.lock().unwrap() = held.as_ref().ok().and_then(|held| held.held()).map(|held| doppel_proto::Held { from: [from.0, from.1], ..held });
         *pull = Some((from, held));
@@ -415,7 +415,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
     let part = frame_part(target, from.0, from.1);
     let pressed = part == frame_part(target, to.0, to.1) && crate::window_ctl::is_frame_button(part);
     if button == Button::Left
-        && let Some(done) = if pressed { crate::window_ctl::frame_click(target, part, false) } else { crate::window_ctl::frame_drag(target, part, to.0 - from.0, to.1 - from.1) }
+        && let Some(done) = if pressed { crate::window_ctl::frame_click(target, part, false) } else { crate::window_ctl::frame_drag(target, part, from, to.0 - from.0, to.1 - from.1) }
     {
         done?;
         std::thread::sleep(SETTLE);
