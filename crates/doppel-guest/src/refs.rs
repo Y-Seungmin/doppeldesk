@@ -483,10 +483,18 @@ fn replace_text(r: &str, edit: HWND, value: &str, secret: &dyn Fn() -> bool) -> 
         }
         return Err(format!("{r}: the box reports {len} characters after the change, too many to read back; check it"));
     }
+    // Asked again before the text is asked for, and before anything is said of how the reading went.
+    if hidden() {
+        return Ok("value set (a password box cannot be read back)".into());
+    }
     let mut buf = vec![0u16; len + 1];
     let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(after)?;
+    let held = n == len && send(WM_GETTEXTLENGTH, 0, 0) == Some(len);
+    if hidden() {
+        return Ok("value set (a password box cannot be read back)".into());
+    }
     // The whole text only if the length held while it was read (an app may still be changing it).
-    if n != len || send(WM_GETTEXTLENGTH, 0, 0) != Some(len) {
+    if !held {
         return Err(format!("{r}: the box's text kept changing while it was read back; check it with ui_tree before going on"));
     }
     let now = String::from_utf16_lossy(&buf[..len]);

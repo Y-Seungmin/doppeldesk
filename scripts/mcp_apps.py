@@ -204,7 +204,7 @@ def edge(c):
     took = wait(lambda: (page_state(c) or {}).get("pw") == 1, 5)
     check("edge: a password box's value is told nowhere",
           took and all(re.match(r'Edit "Secret" id="secret" password \[', l) for l in lines) and "cannot be read back" in said
-          and not re.search(r"fake-pw|\u2022|reads", tree + after + said.split("\n", 1)[-1]), "took %s, %s | %s" % (bool(took), lines, said[:120]))
+          and not re.search(r"fake-pw|\u2022", tree + after + said) and "reads" not in said, "took %s, %s | %s" % (bool(took), lines, said[:120]))
     r, _ = c.call("ui_tree", window="dd-test", find="zzz-nothing")
     check("edge: ui_tree find with no match says so", r["content"][0]["text"].startswith("no control"), r["content"][0]["text"].strip())
     if not field:
