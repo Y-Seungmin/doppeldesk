@@ -11,6 +11,29 @@ Status: **early**. All ten v1 tools work end to end on both backends (`scripts/m
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (`doppel-guest`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
+## What it does and does not do
+
+- **No telemetry.** doppeldesk itself opens no network connection: it has no network code and no HTTP library. It
+  talks to its MCP client over stdin/stdout, and to its helper on the agent desktop through files under
+  `%LOCALAPPDATA%\doppeldesk`. The programs the agent starts there use the network as they always do (a browser
+  does); a Windows Sandbox session has network unless it is started with `network: false`.
+- **No code put into other programs.** No DLL injection, no hooks into other processes. On the hidden desktop the
+  agent's clicks and keys reach its windows as window messages and screenshots come from `PrintWindow`; in Windows
+  Sandbox all of it happens inside the sandbox. Your own mouse and keyboard are never moved or pressed.
+- **No administrator rights.** It runs as you. Of its own it writes only `%LOCALAPPDATA%\doppeldesk` (the files
+  of its sessions), `HKCU\Software\doppeldesk` (the settings of `doppel watch`) and, when you run
+  `doppel skill install`, the skill file in your agent's skills folder. Windows Sandbox has to be turned on once as
+  a Windows feature, which needs an administrator; the hidden desktop needs nothing.
+- **Not a security boundary.** On the hidden desktop the agent's programs run as you, with your files and your
+  network. Windows Sandbox is a separate machine that is thrown away.
+- **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More
+  info, Run anyway). To check what you downloaded: `(Get-FileHash doppeldesk-<version>-windows-x64.zip).Hash`
+  must equal the `.sha256` file of the release.
+- **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
+  custom-drawn programs) may ignore the agent's clicks and keys; dragging something from one window into another
+  (OLE drag and drop); Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on
+  Windows 11 Pro only, not yet on Windows Home.
+
 ## Watching the agent
 
 ```
@@ -212,7 +235,7 @@ character and the Select button, read the field back, stop the session.
 | Client | Version | Model | Tool calls | Failed | Time | Run with (the task's text, which each takes as well, left out) |
 |---|---|---|---|---|---|---|
 | Codex | 0.172.0 | its default | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
-| Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`, `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, `agent -p --trust` |
+| Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | the server approved with `agent mcp enable doppeldesk` (once), its tools allowed with `Mcp(doppeldesk:*)` in the folder's `.cursor/cli.json`, then `agent -p --trust` |
 | GitHub Copilot CLI | 1.0.117 | its default | 11 | 0 | 51 s | `copilot -p --allow-tool doppeldesk --additional-mcp-config` and `@` with the path of a file of form A, the two as one argument in quotes: `'@path'` in PowerShell, `"@path"` in cmd |
 | Antigravity CLI | 1.5.18 | its default | 9 | 0 | 124 s | `agy -p --settings file`, the file allowing `mcp(doppeldesk/*)` |
 | Pi | 1.5.2 | claude-opus-4-8 | 11 | 1 | 65 s | `pi -p --approve` |
