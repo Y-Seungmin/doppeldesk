@@ -7,6 +7,7 @@ mod hidden;
 mod mailbox;
 mod sandbox;
 mod skill;
+mod text;
 mod tools;
 mod tray;
 mod view;

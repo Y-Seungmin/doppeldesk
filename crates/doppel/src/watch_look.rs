@@ -4,6 +4,7 @@
 
 use windows::Win32::Foundation::RECT;
 
+use crate::text::W;
 use crate::watch_draw::{Canvas, Font, Pixels, Rgb};
 use crate::watch_move::OUT;
 
@@ -188,7 +189,7 @@ pub fn header(c: &Canvas, l: &Layout, head: &Head) -> Header {
         let inner = RECT { left: outer.left + edge + pad, top: outer.top + edge + pad, right: outer.right - edge - pad, bottom: outer.bottom - edge - pad };
         let first = RECT { right: inner.right - px(k, SWITCH.1) - gap, ..inner };
         let second = RECT { left: first.right + gap, ..inner };
-        for (at, on, sign, word, lock) in [(first, s.follow, "\u{E8B3}", "따라가기", s.frozen), (second, s.all, "\u{E740}", "전체", false)] {
+        for (at, on, sign, word, lock) in [(first, s.follow, "\u{E8B3}", W::Follow.s(), s.frozen), (second, s.all, "\u{E740}", W::All.s(), false)] {
             if on {
                 c.fill_round(at, px(k, 5.0) as f32, WIN3, 1.0);
             }
@@ -205,7 +206,7 @@ pub fn header(c: &Canvas, l: &Layout, head: &Head) -> Header {
         right = outer.left - px(k, 6.0);
     }
     // The button, from the right: [keyboard] label [Ctrl+]]
-    let label = if control { "조작 중" } else { "조작" };
+    let label = if control { W::InControl.s() } else { W::Control.s() };
     let (key, key_font) = ("Ctrl+]", Font::text(11.0, 400));
     let key_w = c.width(key, key_font) + px(k, 10.0) + 2;
     let w = px(k, 12.0) + px(k, 16.0) + px(k, 7.0) + c.width(label, BODY) + px(k, 7.0) + key_w + px(k, 12.0) + 2;
@@ -334,15 +335,15 @@ pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
     c.fill_round(r, 10.0 * k, FLOAT, 1.0);
     c.frame_round(r, 10.0 * k, self::line(k, 1.0), (0x3c, 0x3c, 0x40), 1.0);
     c.clip(r);
-    c.text(line(13.0, 17.4, 17.0, 17.0), "보기 설정", Font::text(12.0, 600), MUT, false);
+    c.text(line(13.0, 17.4, 17.0, 17.0), W::SheetTitle.s(), Font::text(12.0, 600), MUT, false);
     // The camera: what it does, and its switch.
-    c.text(line(42.0, 19.5, 17.0, 67.0), "자동 카메라", BODY, FG, false);
+    c.text(line(42.0, 19.5, 17.0, 67.0), W::AutoCamera.s(), BODY, FG, false);
     let small = |c: &Canvas, top: f32, right: f32, said: &str| {
         for (i, words) in wrapped(said, px(k, 340.0 - 17.0 - right), |s| c.width(s, PRINT)).iter().take(2).enumerate() {
             c.text(line(top + PRINT_LINE * i as f32, PRINT_LINE, 17.0, right), words, PRINT, DIM, false);
         }
     };
-    small(c, 63.9, 67.0, "동작하는 곳으로 확대해 따라감. 꺼도 휠로 직접 확대 가능");
+    small(c, 63.9, 67.0, W::AutoCameraSaid.s());
     let switch = boxed(r.right - px(k, 17.0) - px(k, 40.0), y + px(k, 69.2), px(k, 40.0), px(k, 20.0));
     // Turned on: filled with the agent's colour, its knob at the right and white.
     let on = s.camera.clamp(0.0, 1.0);
@@ -351,8 +352,8 @@ pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
     c.disc((switch.left as f32 + (10.0 + 20.0 * on) * k, mid(switch) as f32), 6.0 * k, mix((0xcf, 0xcf, 0xcf), WHITE, on), 1.0);
     c.fill(RECT { bottom: y + px(k, 108.0) + self::line(k, 1.0) as i32, ..line(108.0, 1.0, 13.0, 13.0) }, EDGE, 1.0);
     // The backdrop: what it is, and the eight to choose from.
-    c.text(line(120.8, 19.5, 17.0, 17.0), "바탕", BODY, FG, false);
-    small(c, 142.45, 17.0, "내 바탕화면은 이 창에서만 그려지고 에이전트 스크린샷엔 안 들어감");
+    c.text(line(120.8, 19.5, 17.0, 17.0), W::Backdrop.s(), BODY, FG, false);
+    small(c, 142.45, 17.0, W::BackdropSaid.s());
     let round = 6.0 * k;
     for (i, (tile, t)) in at.tiles.into_iter().zip(s.tiles).enumerate() {
         // A ring in the agent's colour round the one that is chosen, a little off it (and what is left of
@@ -513,7 +514,7 @@ pub fn chrome(c: &Canvas, l: &Layout, s: &Status) {
 pub fn toast(c: &Canvas, l: &Layout, name: &str, colour: Rgb, place: &str) {
     let k = l.k;
     let (bold, plain, small) = (Font::text(13.5, 700), Font::text(13.5, 400), Font::text(12.0, 400));
-    let said = "가 자기 데스크탑을 열었음";
+    let said = W::ToastOpened.s();
     let (name_w, said_w) = (c.width(name, bold), c.width(said, plain));
     let words = (name_w + said_w).max(c.width(place, small));
     let w = (px(k, 13.0) + px(k, 26.0) + px(k, 10.0) + words + px(k, 15.0)).min((l.head.right - l.head.left - 2 * px(k, 12.0)).max(0));
@@ -635,11 +636,11 @@ pub fn ask_bar(c: &Canvas, l: &Layout, colour: Rgb, reason: &str) {
     c.fill_round(at, px(k, 7.0) as f32, mix(FLOAT, colour, 0.16), 1.0);
     c.frame_round(at, px(k, 7.0) as f32, line(k, 1.0), mix(EDGE, colour, 0.55), 1.0);
     c.fill_round(done, px(k, 5.0) as f32, colour, 1.0);
-    c.text(done, "다 했음", BODY, WHITE, true);
+    c.text(done, W::Done.s(), BODY, WHITE, true);
     let (y, mut x, end) = (mid(at), at.left + px(k, 13.0), done.left - px(k, 10.0));
     c.disc((x as f32 + 4.0 * k, y as f32), 4.0 * k, colour, 1.0);
     x += px(k, 8.0) + px(k, 10.0);
-    let said = "에이전트가 부름";
+    let said = W::AgentAsks.s();
     c.text(row(at, x, end), said, BOLD, FG, false);
     x += c.width(said, BOLD) + px(k, 10.0);
     if x < end {
@@ -696,7 +697,7 @@ pub fn side(c: &Canvas, l: &Layout, colour: Rgb, count: u64, rows: &[Row], foot:
     let counted = count.to_string();
     let counted_left = right - c.width(&counted, BODY);
     c.text(row(title, counted_left, right), &counted, BODY, MUT, false);
-    c.text(row(title, left, counted_left - px(k, 8.0)), "동작 기록", Font::text(13.0, 600), FG, false);
+    c.text(row(title, left, counted_left - px(k, 8.0)), W::LogTitle.s(), Font::text(13.0, 600), FG, false);
     let foot_at = RECT { top: (at.bottom - px(k, LOG_FOOT)).max(title.bottom), ..at };
     c.clip(RECT { top: at.top + px(k, ROWS_FROM), bottom: foot_at.top, ..at });
     // How much the rows above are not yet as high as they will be.
@@ -796,10 +797,10 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
         c.fill_round(badge, 13.0 * k, WIN3, 1.0);
         c.text(badge, "\u{E7F4}", Font::icon(22.0), FG, true);
     });
-    part(1, &|| c.text(at(68.0, 32.0), "에이전트 화면이 여기에 뜸", Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false));
-    part(2, &|| c.text(at(104.0, 21.0), "아래 에이전트가 doppeldesk 세션을 열면 바로 보이고, 동작마다 포인터가 따라 움직임.", Font::text(14.0, 400), MUT, false));
+    part(1, &|| c.text(at(68.0, 32.0), W::EmptyTitle.s(), Font { face: crate::watch_draw::Face::Display, size: 24.0, weight: 600 }, FG, false));
+    part(2, &|| c.text(at(104.0, 21.0), W::EmptySaid.s(), Font::text(14.0, 400), MUT, false));
     let label = Font::text(12.0, 400);
-    part(3, &|| c.text(at(143.0, 18.0), "연결된 에이전트", label, MUT, false));
+    part(3, &|| c.text(at(143.0, 18.0), W::ConnectedAgents.s(), label, MUT, false));
     part(4, &|| {
         let card = at(167.0, card_h);
         c.fill_round(card, 8.0 * k, WIN2, 1.0);
@@ -811,7 +812,7 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
             }
             let y = mid(r);
             c.disc(((x + px(k, 16.0)) as f32, y as f32), 4.0 * k, agent.colour, 1.0);
-            let (said, ink) = if agent.registered { ("doppeldesk 등록됨", MUT) } else { ("doppeldesk 등록 안 됨", DIM) };
+            let (said, ink) = if agent.registered { (W::Registered.s(), MUT) } else { (W::NotRegistered.s(), DIM) };
             let said_left = r.right - px(k, 12.0) - c.width(said, BODY);
             c.text(row(r, said_left, r.right), said, BODY, ink, false);
             if agent.registered {
@@ -822,11 +823,11 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
     });
     let below = 167.0 + card_h;
     part(5, &|| {
-        c.text(at(below + 16.0, 18.0), "에이전트한테 이렇게 말하면 시작됨", label, MUT, false);
+        c.text(at(below + 16.0, 18.0), W::SayThis.s(), label, MUT, false);
         let prompt = at(below + 40.0, 41.0);
         c.fill_round(prompt, 7.0 * k, (0x15, 0x15, 0x17), 1.0);
         c.frame_round(prompt, 7.0 * k, line(k, 1.0), LINE, 1.0);
-        c.text(row(prompt, x + px(k, 13.0), prompt.right - px(k, 13.0)), "doppeldesk로 메모장 열어서 회의록 초안 써 줘", Font::text(14.0, 400), FG, false);
+        c.text(row(prompt, x + px(k, 13.0), prompt.right - px(k, 13.0)), W::ExamplePrompt.s(), Font::text(14.0, 400), FG, false);
     });
     if !last.is_empty() {
         part(6, &|| c.text(at(below + 93.0, 18.0), last, label, DIM, false));

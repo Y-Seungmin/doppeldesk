@@ -25,13 +25,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
-    IsIconic, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    IsIconic, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindowAsync,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
     WM_NULL, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::text::{Lang, W};
 use crate::watch::agent_style;
 
 const CALLBACK: u32 = WM_APP + 1;
@@ -55,6 +56,9 @@ const CMD_WATCH: usize = 1;
 const CMD_NOTIFY: usize = 2;
 const CMD_AUTOSTART: usize = 3;
 const CMD_QUIT: usize = 4;
+const CMD_LANG_WINDOWS: usize = 5;
+const CMD_LANG_EN: usize = 6;
+const CMD_LANG_KO: usize = 7;
 const CMD_SESSION: usize = 100;
 
 /// One running session as the tray shows it.
@@ -313,8 +317,8 @@ fn notice_free(icon: HICON) {
 /// The notice for sessions that just started: one names its agent, several are counted.
 fn announce(fresh: &[&Session]) -> (String, String) {
     match fresh {
-        [one] => (format!("{}가 자기 데스크탑을 열었음", one.agent), format!("{} · 눌러서 보기 창 열기", one.backend)),
-        _ => (format!("에이전트 {}개가 자기 데스크탑을 열었음", fresh.len()), "눌러서 보기 창 열기".into()),
+        [one] => (W::TrayOpened.with(&[("agent", &one.agent)]), W::TrayClickToOpenAfter.with(&[("what", one.backend)])),
+        _ => (W::TrayOpenedMany.with(&[("n", &fresh.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
 }
 
@@ -333,8 +337,8 @@ fn notice_flags(call: bool) -> windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FL
 /// The notice for agents that just started asking for the person.
 fn call_notice(calls: &[&Session]) -> (String, String) {
     match calls {
-        [one] => (format!("{}가 부름", one.agent), format!("{} · 눌러서 보기 창 열기", short(one.asks().unwrap_or_default(), 120))),
-        _ => (format!("에이전트 {}개가 부름", calls.len()), "눌러서 보기 창 열기".into()),
+        [one] => (W::TrayCalls.with(&[("agent", &one.agent)]), W::TrayClickToOpenAfter.with(&[("what", &short(one.asks().unwrap_or_default(), 120))])),
+        _ => (W::TrayCallsMany.with(&[("n", &calls.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
 }
 
@@ -351,7 +355,7 @@ fn menu(hwnd: HWND, pt: POINT) {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
         if sessions.is_empty() {
-            item(MF_STRING | MF_GRAYED, 0, "돌고 있는 세션 없음");
+            item(MF_STRING | MF_GRAYED, 0, W::TrayNoSessions.s());
         }
         // Lines to read, not to choose: the viewer follows whichever session acted last and cannot be pointed at
         // one, so a row that opened it would promise a session it does not show. Not greyed: they are not off.
@@ -359,16 +363,24 @@ fn menu(hwnd: HWND, pt: POINT) {
             item(MF_STRING | MF_DISABLED, CMD_SESSION + i, &line);
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        item(MF_STRING, CMD_WATCH, "보기 창 열기");
+        item(MF_STRING, CMD_WATCH, W::TrayOpenViewer.s());
         let _ = SetMenuDefaultItem(m, CMD_WATCH as u32, 0);
-        item(MF_STRING | if notify_on() { MF_CHECKED } else { Default::default() }, CMD_NOTIFY, "새 세션 알림");
+        item(MF_STRING | if notify_on() { MF_CHECKED } else { Default::default() }, CMD_NOTIFY, W::TrayNotify.s());
         if autostart_fits() {
-            item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, "Windows 시작할 때 켜기");
+            item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, W::TrayAutostart.s());
         } else {
-            item(MF_STRING | MF_GRAYED, 0, "Windows 시작할 때 켜기 (설치 경로가 너무 김)");
+            item(MF_STRING | MF_GRAYED, 0, W::TrayAutostartTooLong.s());
+        }
+        // The language of the tray and of viewers opened from now on: the same as Windows, or one chosen.
+        if let Ok(sub) = CreatePopupMenu() {
+            let chosen = crate::text::chosen();
+            for (id, text, on) in [(CMD_LANG_WINDOWS, W::TrayLanguageWindows, chosen.is_none()), (CMD_LANG_EN, W::TrayEnglish, chosen == Some(Lang::En)), (CMD_LANG_KO, W::TrayKorean, chosen == Some(Lang::Ko))] {
+                let _ = AppendMenuW(sub, MF_STRING | if on { MF_CHECKED } else { Default::default() }, id, &HSTRING::from(text.s()));
+            }
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(W::TrayLanguage.s()));
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        item(MF_STRING, CMD_QUIT, "끝내기");
+        item(MF_STRING, CMD_QUIT, W::TrayQuit.s());
         // Without this the menu stays open when the person clicks elsewhere.
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None).0 as usize;
@@ -378,6 +390,9 @@ fn menu(hwnd: HWND, pt: POINT) {
             CMD_WATCH => open_watch(),
             CMD_NOTIFY => set_notify(!notify_on()),
             CMD_AUTOSTART => set_autostart(!autostart_on()),
+            CMD_LANG_WINDOWS => crate::text::choose(None),
+            CMD_LANG_EN => crate::text::choose(Some(Lang::En)),
+            CMD_LANG_KO => crate::text::choose(Some(Lang::Ko)),
             CMD_QUIT => {
                 let _ = DestroyWindow(hwnd);
             }
@@ -442,7 +457,7 @@ fn scan(local: &Path) -> Vec<Session> {
             .ok()
             .and_then(|raw| acted_ms(&raw, written))
             .map(|t| doppel_proto::now_ms().saturating_sub(t));
-        let backend = if name == "sandbox" { "Sandbox" } else { "숨은 데스크탑" };
+        let backend = if name == "sandbox" { "Sandbox" } else { W::HiddenDesktop.s() };
         let hold = crate::view::read_alive(&dir).and_then(|a| a.hold);
         out.push(Session { dir, backend, agent, colour, idle, named, ready, hold });
     }
@@ -502,23 +517,23 @@ fn look(sessions: &[Session]) -> ((u8, u8, u8), bool) {
 /// "방금", "40초 전", "3분 전", "2시간 전".
 fn ago(secs: u64) -> String {
     match secs {
-        0..5 => "방금".into(),
-        5..60 => format!("{secs}초 전"),
-        60..3600 => format!("{}분 전", secs / 60),
-        _ => format!("{}시간 전", secs / 3600),
+        0..5 => W::AgoNow.s().into(),
+        5..60 => W::AgoSecs.with(&[("n", &secs.to_string())]),
+        60..3600 => W::AgoMins.with(&[("n", &(secs / 60).to_string())]),
+        _ => W::AgoHours.with(&[("n", &(secs / 3600).to_string())]),
     }
 }
 
 fn session_line(s: &Session) -> String {
     match &s.hold {
-        Some(h) if h.person => return format!("{} · {} · 사람이 조작 중 (에이전트는 멈춤)", s.agent, s.backend),
-        Some(h) => return format!("{} · {} · 사람을 기다림: {}", s.agent, s.backend, short(h.reason.as_deref().unwrap_or_default(), 40)),
+        Some(h) if h.person => return W::SessionByPerson.with(&[("agent", &s.agent), ("backend", s.backend)]),
+        Some(h) => return W::SessionWaits.with(&[("agent", &s.agent), ("backend", s.backend), ("reason", &short(h.reason.as_deref().unwrap_or_default(), 40))]),
         None => {}
     }
     let when = match s.idle {
-        Some(i) if i < BUSY.as_millis() as u64 => format!("작업 중 · {} 동작", ago(i / 1000)),
-        Some(i) => format!("조용함 · 마지막 동작 {}", ago(i / 1000)),
-        None => "아직 동작 없음".into(),
+        Some(i) if i < BUSY.as_millis() as u64 => W::SessionBusy.with(&[("ago", &ago(i / 1000))]),
+        Some(i) => W::SessionQuiet.with(&[("ago", &ago(i / 1000))]),
+        None => W::NoActionsYet.s().into(),
     };
     format!("{} · {} · {}", s.agent, s.backend, when)
 }
@@ -527,12 +542,12 @@ fn tip(sessions: &[Session]) -> String {
     let busy = sessions.iter().filter(|s| s.idle.is_some_and(|i| i < BUSY.as_millis() as u64)).count();
     let calls = sessions.iter().filter(|s| s.asks().is_some()).count();
     if calls > 0 {
-        return format!("doppeldesk · 세션 {}개, 사람을 기다리는 세션 {calls}개", sessions.len());
+        return W::TipCalls.with(&[("n", &sessions.len().to_string()), ("calls", &calls.to_string())]);
     }
     match (sessions.len(), busy) {
-        (0, _) => "doppeldesk · 돌고 있는 세션 없음".into(),
-        (n, 0) => format!("doppeldesk · 세션 {n}개, 모두 조용함"),
-        (n, b) => format!("doppeldesk · 세션 {n}개, 작업 중 {b}개"),
+        (0, _) => W::TipNone.s().into(),
+        (n, 0) => W::TipQuiet.with(&[("n", &n.to_string())]),
+        (n, b) => W::TipBusy.with(&[("n", &n.to_string()), ("b", &b.to_string())]),
     }
 }
 

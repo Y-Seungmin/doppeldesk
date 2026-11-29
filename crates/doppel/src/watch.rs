@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
+use crate::text::W;
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
 use crate::watch_back as back;
 use crate::watch_cam::{self as cam, Camera};
@@ -96,7 +97,7 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
     } else if c.contains("gemini") {
         ("Gemini".into(), (66, 133, 244))
     } else if c.is_empty() {
-        ("에이전트".into(), (29, 158, 117))
+        (W::Agent.s().into(), (29, 158, 117))
     } else {
         const OTHERS: [(u8, u8, u8); 4] = [(29, 158, 117), (212, 83, 126), (186, 117, 23), (55, 138, 221)];
         let h = c.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
@@ -407,12 +408,12 @@ fn set_icons(hwnd: HWND) {
 /// What the note under the backdrops says of the one that is chosen.
 fn note_of(b: &Backdrop) -> &'static str {
     match b {
-        Backdrop::Auto => "자동 = Windows 바탕화면. 고른 그림이 지워지면 자동으로 돌아감.",
-        Backdrop::Pel => "펠 = doppeldesk 기본 바탕.",
-        Backdrop::Builtin(_) => "Windows 기본 배경 (C:\\Windows\\Web\\Wallpaper).",
-        Backdrop::File(_) => "고른 파일 경로를 기억함. 파일이 없어지면 자동으로 돌아감.",
-        Backdrop::Colour(_) => "색을 한 번 더 누르면 다른 색을 고를 수 있음.",
-        Backdrop::None => "에이전트 데스크탑의 실제 바탕(단색)을 그대로 보여 줌.",
+        Backdrop::Auto => W::NoteAuto.s(),
+        Backdrop::Pel => W::NotePel.s(),
+        Backdrop::Builtin(_) => W::NoteBuiltin.s(),
+        Backdrop::File(_) => W::NoteFile.s(),
+        Backdrop::Colour(_) => W::NoteColour.s(),
+        Backdrop::None => W::NoteNone.s(),
     }
 }
 
@@ -435,7 +436,7 @@ fn ask_person(hwnd: HWND, want: Want) -> Option<Backdrop> {
     match want {
         Want::File => {
             let mut file = [0u16; 1024];
-            let filter: Vec<u16> = "그림\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic\0모든 파일\0*.*\0\0".encode_utf16().collect();
+            let filter: Vec<u16> = format!("{}\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic\0{}\0*.*\0\0", W::FilterPictures.s(), W::FilterAll.s()).encode_utf16().collect();
             let mut asked = OPENFILENAMEW {
                 lStructSize: size_of::<OPENFILENAMEW>() as u32,
                 hwndOwner: hwnd,
@@ -1045,25 +1046,25 @@ fn row_of(event: &Event) -> (char, String, String) {
     const PROGRAM: char = '\u{E756}';
     const WINDOW: char = '\u{E737}';
     let a = match event {
-        Event::Began { desk, started } => return (SCREEN, if *started { "세션 시작" } else { "보기 시작" }.into(), desk.clone()),
+        Event::Began { desk, started } => return (SCREEN, if *started { W::RowSessionStarted } else { W::RowWatchStarted }.s().into(), desk.clone()),
         Event::Did(a) => a,
     };
     let (name, value) = a.text.split_once('\u{1f}').unwrap_or((a.text.as_str(), ""));
     let target = if name.is_empty() { a.x.zip(a.y).map(|(x, y)| format!("({x}, {y})")).unwrap_or_default() } else { format!("\"{}\"", short(name, 30)) };
     let (sign, what, detail) = match a.kind.as_str() {
-        "click" => (MOUSE, "클릭", target),
-        "right_click" => (MOUSE, "오른쪽 클릭", target),
-        "double_click" => (MOUSE, "더블클릭", target),
-        "drag" => (MOUSE, "끌기", target),
-        "scroll" => (MOUSE, "스크롤", format!("{}{}", a.x.zip(a.y).map(|(x, y)| format!("({x}, {y}) ")).unwrap_or_default(), if a.text == "down" { "아래로" } else { "위로" })),
-        "type" => (LETTERS, "입력", format!("\"{}\"", short(&a.text, 40))),
-        "set_value" => (LETTERS, "입력", format!("{target} 칸에 \"{}\"", short(value, 40))),
-        "key" => (KEYS, "키", a.text.clone()),
-        "launch" => (PROGRAM, "실행", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text).to_string()),
-        "window" => (WINDOW, "창", format!("{target} {}", window_op(value))),
+        "click" => (MOUSE, W::RowClick.s(), target),
+        "right_click" => (MOUSE, W::RowRightClick.s(), target),
+        "double_click" => (MOUSE, W::RowDoubleClick.s(), target),
+        "drag" => (MOUSE, W::RowDrag.s(), target),
+        "scroll" => (MOUSE, W::RowScroll.s(), format!("{}{}", a.x.zip(a.y).map(|(x, y)| format!("({x}, {y}) ")).unwrap_or_default(), if a.text == "down" { W::Down } else { W::Up }.s())),
+        "type" => (LETTERS, W::RowTyped.s(), format!("\"{}\"", short(&a.text, 40))),
+        "set_value" => (LETTERS, W::RowTyped.s(), W::RowSetValue.with(&[("target", &target), ("value", &short(value, 40))])),
+        "key" => (KEYS, W::RowKey.s(), a.text.clone()),
+        "launch" => (PROGRAM, W::RowLaunch.s(), a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text).to_string()),
+        "window" => (WINDOW, W::RowWindow.s(), format!("{target} {}", window_op(value))),
         other => (MOUSE, other, target),
     };
-    (sign, if a.is_failed() { format!("{what} 실패") } else { what.to_string() }, detail)
+    (sign, if a.is_failed() { W::RowFailed.with(&[("what", what)]) } else { what.to_string() }, detail)
 }
 
 /// What becomes of "not heard from since" (`lost`) as the guest of the session on screen beats or not: since
@@ -1294,7 +1295,7 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class,
-            &HSTRING::from("doppeldesk - 에이전트 화면"),
+            &HSTRING::from(W::WindowTitle.s()),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1586,30 +1587,31 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
 }
 
 /// A problem as the status line says it. Those from the agent desktop and from sending (`view::send_control`) are
-/// English texts, shared with `doppel view`; this window speaks Korean. One that is not known is shown as it is.
-fn problem_ko(p: &str) -> String {
-    const KNOWN: [(&str, &str); 13] = [
-        ("the viewer had already given up on it", "에이전트 화면이 바빠서 입력이 제때 실행되지 못함, 실행된 것 없음"),
-        ("that input was meant for an earlier session", "이전 세션에 보낸 입력이라 실행되지 않음"),
-        ("another viewer is in control", "다른 보기 창이 조작 중이라 실행되지 않음"),
-        ("your control of the agent desktop had ended", "조작이 이미 끝나 있었음(5초 동안 소식이 없었거나 세션이 넘어감), 실행된 것 없음 · Ctrl+]로 다시 잡기"),
-        ("this viewer was given control already", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기"),
-        ("the agent is stopping this session", "에이전트가 세션을 끝내는 중이라 조작을 잡지 못함"),
-        ("input is run only from the viewer in control", "조작 중인 창의 입력만 실행됨 · Ctrl+]로 먼저 잡기"),
-        ("expired before it could run", "에이전트 화면이 바빠서 입력이 실행되지 못함"),
-        ("this session's helper is from an older doppeldesk", "이 세션의 도우미가 예전 버전이라 조작을 잡지 못함(이 버전으로 세션을 다시 시작)"),
-        ("the agent desktop did not give this viewer control", "에이전트 화면이 이 창에 조작을 주지 않음"),
-        ("some input got no answer", "입력에 답이 없음"),
-        ("could not write to the agent desktop's input file", "에이전트 화면에 입력을 보내지 못함"),
-        ("an input too big to send was dropped", "너무 큰 입력이라 보내지 않음"),
+/// English texts, shared with `doppel view`; this window says them in its own words (`text`). One that is not
+/// known is shown as it is.
+fn problem_text(p: &str) -> String {
+    const KNOWN: [(&str, W); 13] = [
+        ("the viewer had already given up on it", W::ProblemGaveUp),
+        ("that input was meant for an earlier session", W::ProblemEarlierSession),
+        ("another viewer is in control", W::ProblemOtherViewer),
+        ("your control of the agent desktop had ended", W::ProblemControlEnded),
+        ("this viewer was given control already", W::ProblemNotReleased),
+        ("the agent is stopping this session", W::ProblemStopping),
+        ("input is run only from the viewer in control", W::ProblemNotInControl),
+        ("expired before it could run", W::ProblemExpired),
+        ("this session's helper is from an older doppeldesk", W::ProblemOldHelper),
+        ("the agent desktop did not give this viewer control", W::ProblemNotGiven),
+        ("some input got no answer", W::ProblemNoAnswer),
+        ("could not write to the agent desktop's input file", W::ProblemNotWritten),
+        ("an input too big to send was dropped", W::ProblemTooBig),
     ];
     match KNOWN.iter().find(|(en, _)| p.starts_with(en)) {
         // The system's own words for why the file could not be written come after the last ": ".
-        Some((en, ko)) if en.starts_with("could not write") => match p.rsplit_once("): ") {
-            Some((_, why)) => format!("{ko}: {why}"),
-            None => ko.to_string(),
+        Some((en, said)) if en.starts_with("could not write") => match p.rsplit_once("): ") {
+            Some((_, why)) => format!("{}: {why}", said.s()),
+            None => said.s().to_string(),
         },
-        Some((_, ko)) => ko.to_string(),
+        Some((_, said)) => said.s().to_string(),
         None => p.to_string(),
     }
 }
@@ -1846,7 +1848,7 @@ fn tick(s: &mut State, hwnd: HWND) -> bool {
     // What goes on and on, drawn with this timer: the ring that turns and the light that comes and goes
     // while the session is not heard from, the ring from the dot of an agent at work. (The screen that waits
     // for a session is still once its parts have come.)
-    let turning = s.lost.is_some() || (!mv::still() && s.shown.is_some() && s.mv.status.get().word == WORKING);
+    let turning = s.lost.is_some() || (!mv::still() && s.shown.is_some() && s.mv.status.get().word == W::Working.s());
     // Once a second, what says how long ago something was: the last action, the session that is heard from
     // again, the one that ended.
     // (Told by the whole seconds each is old, not by where in a second a tick falls: a late tick skips none.)
@@ -2000,7 +2002,7 @@ fn toggle_control(s: &mut State) {
         s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
         s.ctl.since = Some(Instant::now());
     } else {
-        s.ctl.problem = Some("조작할 에이전트 화면이 아직 없음".into());
+        s.ctl.problem = Some(W::NoScreenToControl.s().into());
     }
     // The camera stops with the key, not with the next tick: a paint between the two would show it farther on.
     s.cam.freeze(s.ctl.on || s.lost.is_some(), Instant::now());
@@ -2249,7 +2251,7 @@ fn control_tick(s: &mut State) -> bool {
     if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
         s.ctl.on = false;
         s.ctl.say.clear();
-        s.ctl.problem = Some("조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴".into());
+        s.ctl.problem = Some(W::BackToWatching.s().into());
     }
     if s.ctl.pending_for != here {
         s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
@@ -2409,13 +2411,10 @@ struct Line {
     held: bool,
 }
 
-/// The word for an agent that did something just now.
-const WORKING: &str = "작업 중";
-
 impl Line {
     /// The line while nothing shows.
     fn waiting() -> Line {
-        Line { dot: look::DIM, ink: look::FG, word: "대기 중", said: String::new(), when: None, problem: None, held: false }
+        Line { dot: look::DIM, ink: look::FG, word: W::Idle.s(), said: String::new(), when: None, problem: None, held: false }
     }
 
     /// What is said after the word.
@@ -2436,25 +2435,25 @@ impl Line {
 fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
     let agent = s.agent.1;
     let (dot, ink, word, said) = match (&s.shown, &s.action) {
-        (None, _) => (look::DIM, look::FG, "대기 중", String::new()),
-        _ if s.lost.is_some() => (look::AMBER, look::AMBER, "끊김", "마지막 화면 · 게스트 응답 없음".to_string()),
-        _ if s.ctl.on && !s.ctl.say.acked => (agent, agent, "넘겨받는 중", "에이전트 화면의 답을 기다림".to_string()),
-        _ if s.ctl.on => (agent, agent, "조작 중", "클릭·휠·키가 에이전트 화면으로 감 · 에이전트는 멈춰 있음".to_string()),
-        _ if asking.is_some() => (agent, agent, "부름", format!("{} · Ctrl+]로 조작 시작", asking.and_then(|h| h.reason.as_deref()).unwrap_or("(이유 없음)"))),
-        _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, "다른 창에서 조작 중", "에이전트는 멈춰 있음".to_string()),
-        (_, Some((_, Some(t)))) if t.elapsed() < AT_WORK => (look::OK, look::OK, WORKING, String::new()),
-        _ => (look::DIM, look::FG, "대기 중", String::new()),
+        (None, _) => (look::DIM, look::FG, W::Idle.s(), String::new()),
+        _ if s.lost.is_some() => (look::AMBER, look::AMBER, W::Lost.s(), W::LostSaid.s().to_string()),
+        _ if s.ctl.on && !s.ctl.say.acked => (agent, agent, W::TakingOver.s(), W::TakingOverSaid.s().to_string()),
+        _ if s.ctl.on => (agent, agent, W::InControl.s(), W::InControlSaid.s().to_string()),
+        _ if asking.is_some() => (agent, agent, W::Asking.s(), W::AskingSaid.with(&[("reason", asking.and_then(|h| h.reason.as_deref()).unwrap_or(W::NoReason.s()))])),
+        _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, W::OtherWindowInControl.s(), W::AgentPaused.s().to_string()),
+        (_, Some((_, Some(t)))) if t.elapsed() < AT_WORK => (look::OK, look::OK, W::Working.s(), String::new()),
+        _ => (look::DIM, look::FG, W::Idle.s(), String::new()),
     };
     // Heard from again: said first for a while, whatever the state (what the agent asks is in its bar too).
     // Then what the agent did last, where nothing more pressing is said.
     let (said, when) = match (&s.shown, &s.action, s.back) {
         (None, ..) => (said, None),
-        (_, _, Some(t)) if s.lost.is_none() && t.elapsed() < BACK_SAID => ("다시 붙음".to_string(), Some(t)),
+        (_, _, Some(t)) if s.lost.is_none() && t.elapsed() < BACK_SAID => (W::Reconnected.s().to_string(), Some(t)),
         _ if !said.is_empty() => (said, None),
-        (_, Some((a, t)), _) => (if a.is_failed() { format!("실패 · {}", describe(a)) } else { describe(a) }, *t),
-        _ => ("아직 한 일 없음".to_string(), None),
+        (_, Some((a, t)), _) => (if a.is_failed() { W::FailedSaid.with(&[("what", &describe(a))]) } else { describe(a) }, *t),
+        _ => (W::NothingDoneYet.s().to_string(), None),
     };
-    Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_ko), held: s.ctl.on }
+    Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_text), held: s.ctl.on }
 }
 
 /// How much of the toast of a session that opened at `since` is there at `now`: it comes, stays, and goes.
@@ -2519,7 +2518,7 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     let mut more = None;
     let in_control = s.ctl.on && s.ctl.say.acked;
     let asking = asked(s).filter(|_| s.shown.is_some());
-    let last = s.last.as_ref().map(|(who, t)| format!("마지막 세션: {who} · {} 끝남", ago(t.elapsed()))).unwrap_or_default();
+    let last = s.last.as_ref().map(|(who, t)| W::LastSession.with(&[("who", who.as_str()), ("ago", &ago(t.elapsed()))])).unwrap_or_default();
     if let (Some(f), Some((name, _, live))) = (&s.frame, &s.shown) {
         let lost = s.lost.is_some();
         // A session that is not heard from: its picture, and what is drawn on it, is dimmed (`dim`: how
@@ -2553,9 +2552,9 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         // Under it, how many actions there were: said anew with each.
         let (counted, foot_level) = s.mv.foot.shown(now);
         let foot = match (&s.action, *counted) {
-            (Some((_, Some(t))), n) if n > 0 => format!("{n}번 동작 · 마지막 {}", ago(t.elapsed())),
-            (Some(_), n) if n > 0 => format!("{n}번 동작"),
-            _ => "아직 동작 없음".to_string(),
+            (Some((_, Some(t))), n) if n > 0 => (if n == 1 { W::FootOneAgo } else { W::FootManyAgo }).with(&[("n", &n.to_string()), ("ago", &ago(t.elapsed()))]),
+            (Some(_), n) if n > 0 => (if n == 1 { W::FootOne } else { W::FootMany }).with(&[("n", &n.to_string())]),
+            _ => W::NoActionsYet.s().to_string(),
         };
         look::side(&canvas, &l, s.agent.1, s.action.as_ref().map_or(0, |(a, _)| a.n), &rows, (&foot, foot_level));
         let pr = picture_rect(l.room, desk_px);
@@ -2782,19 +2781,19 @@ fn paint(s: &State, hwnd: HWND) -> bool {
             // Where nothing moves the ring stands.
             let turn = s.lost.and_then(|t| mv::turn(t, now, 700)).unwrap_or(0.0);
             let (ground, edge) = Bar::WARN;
-            look::info_bar(&canvas, &l, &Bar { lead: Lead::Spinner(turn), bold: "화면이 끊김.", text: "게스트가 응답 없음 · 다시 붙는 중…", link: "", ground, edge });
+            look::info_bar(&canvas, &l, &Bar { lead: Lead::Spinner(turn), bold: W::LostBold.s(), text: W::LostText.s(), link: "", ground, edge });
         };
         if lost {
             comes(s.mv.unheard.level(now), &unheard);
         } else if let Some(hold) = asking {
             let level = s.mv.asks.level(now);
             let (_, done) = look::ask_rects(l.scr, k);
-            comes(level, &|| look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or("(이유 없음)")));
+            comes(level, &|| look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or(W::NoReason.s())));
             // Its button is pressed where it is drawn: once the bar has come.
             buttons.done = (level >= 1.0 && done.right > done.left).then(|| (done, hold.clone()));
         } else if control_bar(&s.ctl, now) {
             let (ground, edge) = Bar::PLAIN;
-            let bar = Bar { lead: Lead::Icon('\u{E946}'), bold: "", text: "이 창의 클릭·휠·키가 에이전트 화면으로 감", link: "보기로 돌아가기", ground, edge };
+            let bar = Bar { lead: Lead::Icon('\u{E946}'), bold: "", text: W::ControlBar.s(), link: W::BackLink.s(), ground, edge };
             buttons.back = look::info_bar(&canvas, &l, &bar).1;
         } else {
             comes(s.mv.unheard.level(now), &unheard);
@@ -2823,8 +2822,8 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     // The status line: what it says no more goes, then what it says now comes; its dot is that of now.
     let (line, level) = s.mv.status.shown(now);
     let dot = s.mv.status.get().dot;
-    let ping = s.action.as_ref().filter(|_| s.mv.status.get().word == WORKING).and_then(|(_, t)| mv::turn((*t)?, now, PING));
-    look::chrome(&canvas, &l, &look::Status { dot, ink: line.ink, word: line.word, act: &line.text(), hint: if s.ctl.on { "Ctrl+] 돌려주기" } else { "Ctrl+] 조작" }, level, ping });
+    let ping = s.action.as_ref().filter(|_| s.mv.status.get().word == W::Working.s()).and_then(|(_, t)| mv::turn((*t)?, now, PING));
+    look::chrome(&canvas, &l, &look::Status { dot, ink: line.ink, word: line.word, act: &line.text(), hint: if s.ctl.on { W::HintGiveBack.s() } else { W::HintTake.s() }, level, ping });
     // The toast of a session that just opened, over the header.
     if let (Some(level), Some((name, _, live))) = (s.mv.toast.map(|t| toast_level(t, now)).filter(|level| *level > 0.0), &s.shown) {
         let top = ((area.left + area.right) as f32 / 2.0, (l.head.top + px(k, 24.0)) as f32);
@@ -2843,14 +2842,14 @@ fn paint(s: &State, hwnd: HWND) -> bool {
         let windows = |i: usize| tile(tiles[i].as_ref(), look::WIN, None, "", "", tiles[i].is_none());
         let file = tiles[5].as_ref();
         let shown = [
-            tile(tiles[0].as_ref(), back::desk_colour(), None, "", "자동", false),
-            tile(tiles[1].as_ref(), look::WIN, None, "", "펠", false),
+            tile(tiles[0].as_ref(), back::desk_colour(), None, "", W::TileAuto.s(), false),
+            tile(tiles[1].as_ref(), look::WIN, None, "", W::TilePel.s(), false),
             windows(2),
             windows(3),
             windows(4),
-            tile(file, look::WIN, file.is_none().then_some('\u{E8E5}'), if file.is_none() { "파일에서\n고르기" } else { "" }, "", false),
-            tile(None, s.plain, None, "단색", "", false),
-            tile(None, (0x26, 0x2a, 0x33), None, "에이전트\n화면 그대로", "", false),
+            tile(file, look::WIN, file.is_none().then_some('\u{E8E5}'), if file.is_none() { W::TileFile.s() } else { "" }, "", false),
+            tile(None, s.plain, None, W::TilePlain.s(), "", false),
+            tile(None, (0x26, 0x2a, 0x33), None, W::TileAsIs.s(), "", false),
         ];
         // The ring of the one that is chosen comes as that of the one before goes.
         let ring = s.mv.chose.map_or(1.0, |(_, t)| mv::EASE.at(mv::share(t, now, CHOSEN)));
@@ -2939,7 +2938,7 @@ fn draw_pointer(canvas: &Canvas, k: f32, x: i32, y: i32, fill: Rgb, outline: Rgb
 }
 
 fn place(source: &str) -> String {
-    if source == "sandbox" { "샌드박스".into() } else { "숨은 데스크탑".into() }
+    if source == "sandbox" { W::Sandbox.s().into() } else { W::HiddenDesktop.s().into() }
 }
 
 /// Where a session's desktop is and how big, as the header says it.
@@ -2950,24 +2949,24 @@ fn desk(source: &str, live: &Live) -> String {
     }
 }
 
-/// What was done to a window, in Korean.
+/// What was done to a window, in the viewer's words.
 fn window_op(op: &str) -> &str {
     match op {
-        "restore" => "복원",
-        "minimize" => "최소화",
-        "maximize" => "최대화",
-        "front" => "앞으로",
-        "close" => "닫기",
-        "move" => "옮기기",
+        "restore" => W::OpRestore.s(),
+        "minimize" => W::OpMinimize.s(),
+        "maximize" => W::OpMaximize.s(),
+        "front" => W::OpFront.s(),
+        "close" => W::OpClose.s(),
+        "move" => W::OpMove.s(),
         other => other,
     }
 }
 
 fn ago(d: Duration) -> String {
     match d.as_secs() {
-        0 => "방금".into(),
-        s if s < 60 => format!("{s}초 전"),
-        s => format!("{}분 전", s / 60),
+        0 => W::AgoNow.s().into(),
+        s if s < 60 => W::AgoSecs.with(&[("n", &s.to_string())]),
+        s => W::AgoMins.with(&[("n", &(s / 60).to_string())]),
     }
 }
 
@@ -2977,7 +2976,7 @@ fn short(s: &str, n: usize) -> String {
     if cut.chars().count() < one.chars().count() { format!("{cut}…") } else { cut }
 }
 
-/// The status line's words for an action, in Korean for the person watching.
+/// The status line's words for an action, for the person watching.
 pub fn describe(a: &LastAction) -> String {
     let (name, value) = match a.text.split_once('\u{1f}') {
         Some((n, v)) => (n, v),
@@ -2989,16 +2988,16 @@ pub fn describe(a: &LastAction) -> String {
         format!("\"{}\"", short(name, 30))
     };
     match a.kind.as_str() {
-        "click" => format!("{target} 클릭"),
-        "right_click" => format!("{target} 오른쪽 클릭"),
-        "double_click" => format!("{target} 더블클릭"),
-        "type" => format!("글자 입력: \"{}\"", short(&a.text, 40)),
-        "key" => format!("키 누름: {}", a.text),
-        "scroll" => format!("스크롤 {}", if a.text == "down" { "아래로" } else { "위로" }),
-        "drag" => format!("{target}까지 끌기"),
-        "launch" => format!("프로그램 실행: {}", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text)),
-        "set_value" => format!("{target} 칸에 입력: \"{}\"", short(value, 40)),
-        "window" => format!("{target} 창 {}", window_op(value)),
+        "click" => W::DescClick.with(&[("target", &target)]),
+        "right_click" => W::DescRightClick.with(&[("target", &target)]),
+        "double_click" => W::DescDoubleClick.with(&[("target", &target)]),
+        "type" => W::DescType.with(&[("text", &short(&a.text, 40))]),
+        "key" => W::DescKey.with(&[("key", &a.text)]),
+        "scroll" => W::DescScroll.with(&[("way", if a.text == "down" { W::Down } else { W::Up }.s())]),
+        "drag" => W::DescDrag.with(&[("target", &target)]),
+        "launch" => W::DescLaunch.with(&[("program", a.text.rsplit(['\\', '/']).next().unwrap_or(&a.text))]),
+        "set_value" => W::DescSetValue.with(&[("target", &target), ("value", &short(value, 40))]),
+        "window" => W::DescWindow.with(&[("target", &target), ("op", window_op(value))]),
         other => other.to_string(),
     }
 }
@@ -3285,13 +3284,13 @@ mod tests {
             "some input got no answer",
             "an input too big to send was dropped",
         ] {
-            let ko = problem_ko(en);
+            let ko = problem_text(en);
             assert!(!ko.is_ascii() && !ko.contains("viewer") && !ko.contains("control"), "{en} -> {ko}");
         }
-        assert_eq!(problem_ko("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
+        assert_eq!(problem_text("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
                    "에이전트 화면에 입력을 보내지 못함: 지정된 경로를 찾을 수 없습니다. (os error 3)");
-        assert_eq!(problem_ko("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
-        assert_eq!(problem_ko("something new"), "something new");
+        assert_eq!(problem_text("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
+        assert_eq!(problem_text("something new"), "something new");
     }
 
     #[test]
