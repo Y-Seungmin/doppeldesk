@@ -47,7 +47,7 @@ use crate::watch_set::{self as set, Backdrop};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -1518,7 +1518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_IME_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
                 let (used, want) = STATE.with_borrow_mut(|s| {
@@ -2112,7 +2112,10 @@ fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             }
             msg == WM_SYSKEYDOWN // let a plain key go on to become WM_CHAR
         }
-        WM_CHAR => {
+        // A character the IME composed comes as WM_IME_CHAR when the key that ends the composition (Enter, an
+        // arrow, a space) is handled; left to DefWindowProc it would come back as a WM_CHAR posted behind that key
+        // (measured 2026-11-29: "가" then Enter reached the agent desktop as Enter then "가"). Sent as it comes.
+        WM_CHAR | WM_IME_CHAR => {
             if let Some(c) = typed(&mut s.ctl.high, wp.0 as u16) {
                 ctl(s, Action::TypeText { text: c.to_string() });
             }

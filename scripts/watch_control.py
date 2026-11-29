@@ -13,7 +13,7 @@ from mcp_tools import FORM, form, wait  # noqa: E402
 u = ctypes.windll.user32
 k32 = ctypes.windll.kernel32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
-WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x100, 0x101, 0x102, 0x201, 0x202
+WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_IME_CHAR = 0x100, 0x101, 0x102, 0x201, 0x202, 0x286
 results = []
 
 
@@ -309,8 +309,12 @@ try:
     ex, ey = window_point(h, mb, fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2)
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(ex, ey)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(ex, ey))
     time.sleep(0.5)
-    for ch in "zqxj 한글":
+    for ch in "zqxj ":
         u.PostMessageW(h, WM_CHAR, ord(ch), 1)
+    # A syllable the IME composed, and the Enter that committed it (it comes first, the key behind it), then one
+    # more: the agent desktop gets them in that order.
+    u.PostMessageW(h, WM_IME_CHAR, ord("한"), 1); key(h, 0x0D)
+    u.PostMessageW(h, WM_IME_CHAR, ord("글"), 1)
     time.sleep(0.5)
     with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
     time.sleep(1.5)
@@ -332,12 +336,12 @@ try:
     with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
-    check("typed characters and ctrl+s go to the agent desktop", saved and "zqxj 한글" in typed, typed.splitlines()[1][:80] if typed else "")
+    check("typed characters, composed ones before the Enter that committed them, and ctrl+s go to the agent desktop", saved and "zqxj 한\\r\\n글" in typed, typed.splitlines()[1][:80] if typed else "")
 
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
-    check("ctrl+] again: back to watching, keys stay here", "zqxj 한글Z" not in after)
+    check("ctrl+] again: back to watching, keys stay here", "글Z" not in after)
 
     # set_value while a viewer watches: the value of a password box, and one a read-only box refused, are in no file
     # of the mailbox (the viewers are told "set_value" with dots, or nothing); a plain box's value is told.
