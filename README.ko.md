@@ -1,0 +1,283 @@
+<div align="center">
+
+[English](README.md) · 한국어
+
+<img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
+
+# doppeldesk
+
+**AI 에이전트를 위한 두 번째 Windows 데스크탑.**
+
+에이전트는 자기 데스크탑에서 일합니다. 마우스, 키보드, 화면은 그대로 사용자의 것입니다.
+
+<img src="https://img.shields.io/badge/license-MIT-yellow" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-11-blue" alt="Windows 11">
+
+[백엔드](#백엔드) · [하는 일과 하지 않는 일](#하는-일과-하지-않는-일) · [에이전트 지켜보기](#에이전트-지켜보기) · [빌드](#빌드) · [v1 도구](#v1-도구)
+
+</div>
+
+AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트는 MCP로 자기 데스크탑을 보고 조작하고, 사용자의 데스크탑은 건드리지 않습니다: 마우스를 뺏지 않고, 창이 튀어나오지 않습니다.
+
+상태: **초기**. v1 도구 열 개 모두 두 백엔드에서 처음부터 끝까지 동작합니다(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py [hidden]`). Windows 11 Pro PC 한 대에서만 시험했습니다.
+
+## 백엔드
+
+| Windows 에디션 | 백엔드 | 무엇인지 |
+|---|---|---|
+| Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel-guest`)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
+| Home (또는 `backend: "hidden"`) | 숨은 데스크탑 | 사용자 세션 안의 두 번째 데스크탑 객체(`CreateDesktop`)로, 약 0.1초면 준비됩니다. 스크린샷은 `PrintWindow`로 합성하고, 입력은 창 메시지로 들어가며 실제 마우스나 키보드는 쓰지 않습니다. 클릭은 웹/Electron과 표준 Win32 컨트롤에서 동작하고, 실제 커서를 읽는 앱(Tk, 게임)에서는 동작하지 않습니다. 층(layered) 오버레이 창의 비치는 부분도 거기서는 클릭을 받습니다. 주 모니터만 됩니다. 보안 경계가 아닙니다: 프로그램은 사용자 권한으로 돕니다. 사용자 데스크탑에 이미 열려 있는 프로그램(같은 프로필의 브라우저)은 창을 거기에 열 수 있습니다. 그 위에서 시작한 것은 모두 job object에 들어가서 세션과 함께 끝납니다. |
+
+## 하는 일과 하지 않는 일
+
+- **텔레메트리 없음.** doppeldesk에는 네트워크 코드도 HTTP 라이브러리도 없고, 아무것도 보고하지 않습니다(텔레메트리도,
+  업데이트 확인도 없음). MCP 클라이언트와는 stdin/stdout으로, 에이전트 데스크탑의 도우미와는
+  `%LOCALAPPDATA%\doppeldesk` 아래 파일로 주고받습니다. 사용자가 넘긴 파일은 있는 자리에서 읽습니다(네트워크 공유에서
+  고른 바탕 그림은 그 공유에서 읽음). 에이전트가 시작한 프로그램은 평소처럼 네트워크를 씁니다(브라우저처럼).
+  Windows Sandbox 세션은 `network: false`로 시작하거나 Windows 정책이 Windows Sandbox의 네트워크를 끄지 않는 한
+  네트워크가 있습니다.
+- **다른 프로그램에 코드를 넣지 않음.** DLL 주입도, 다른 프로세스에 거는 훅도 없습니다. 숨은 데스크탑에서는 에이전트의
+  클릭과 키가 창 메시지로 그 창들에 들어가고 스크린샷은 `PrintWindow`에서 나옵니다. Windows Sandbox에서는 전부 샌드박스
+  안에서 일어납니다. 사용자의 마우스와 키보드를 움직이거나 누르는 일은 없습니다.
+- **관리자 권한 없음.** 사용자 권한으로 돕니다. 스스로 쓰는 곳은 `%LOCALAPPDATA%\doppeldesk`(세션 파일),
+  `HKCU\Software\doppeldesk`(`doppel watch` 설정), 그리고 `doppel skill install`을 실행했을 때 에이전트 스킬 폴더의
+  스킬 파일뿐입니다. Windows Sandbox는 Windows 기능으로 한 번 켜야 하고 그때 관리자가 필요합니다. 숨은 데스크탑은
+  아무것도 필요 없습니다.
+- **보안 경계가 아님.** 숨은 데스크탑에서 에이전트의 프로그램은 사용자의 파일과 네트워크를 가진 사용자 권한으로 돕니다.
+  Windows Sandbox는 별도의 기계이고 쓰고 나면 버려집니다.
+- **서명 안 됨.** `doppel.exe`를 처음 실행할 때 Windows SmartScreen이 경고할 수 있습니다("Windows의 PC 보호": 추가
+  정보, 실행). 받은 파일을 확인하려면 그 해시를 릴리스의 `.sha256` 파일 첫 칸과 비교하세요(소문자로 되어 있고,
+  PowerShell의 `-eq`는 대소문자를 가리지 않음). zip 경로가 `$z`에 있으면
+  `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]`이 맞는 파일에서
+  `True`를 냅니다.
+- **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
+  에이전트의 클릭과 키를 무시할 수 있습니다. 한 창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
+  PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서만 해 봤고, Windows Home에서는
+  아직 안 해 봤습니다.
+
+## 에이전트 지켜보기
+
+```
+doppel watch
+```
+
+를 실행하면 원격 데스크탑처럼 에이전트의 데스크탑을 보여 주는 창이 열립니다: 풀컬러 화면(초당 최대 약 10장), 에이전트가
+클릭하는 곳으로 미끄러져 가는 포인터와 클릭마다 생기는 고리, 그리고 방금 한 일을 말하는 아래쪽 줄(예: "저장" 클릭,
+글자 입력: ...). 포인터와 에이전트 이름표는 MCP 클라이언트가 알려 주는 이름에서 고른 에이전트 색을 따릅니다(Claude Code는
+주황, Codex는 보라, 나머지는 이름별). 곧 클릭할 곳에는 모서리 괄호가 좁혀 들어옵니다. 머리줄에는 에이전트와 그
+데스크탑이 나오고, 아래쪽 줄은 상태를 한 단어로 시작합니다(작업 중, 대기 중, 조작 중, 끊김). 화면 오른쪽에는 창이 그
+세션을 보여 주기 시작한 뒤 에이전트가 한 일의 기록이 최신순으로 각각 얼마 전인지와 함께 나옵니다(폭이 760보다 좁은 창에는
+자리가 없음). 화면은 카메라처럼 에이전트를 따라갑니다: 에이전트가 일하는 창으로 다가가고(최대 2.4배, 글자를 치는 곳에는 더
+가까이), 동작이 화면 가운데를 벗어날 때만 움직이며, 동작 없이 4초가 지나면 데스크탑 전체를 다시 보여 줍니다. 오른쪽 아래
+작은 지도가 지금 화면이 데스크탑의 어디인지 보여 줍니다. 머리줄의 스위치로 따라가기와 데스크탑 전체 중에서 고릅니다.
+지켜보는 동안 화면 위에서 휠을 굴리면 포인터를 중심으로 확대되고, 더블클릭하면 둘 사이를 오갑니다.
+**Ctrl+]**(또는 그 스위치 왼쪽의 버튼)로 조작을 잡습니다(그동안 카메라는 그 자리에 섭니다): 창 안에서 한 클릭, 끌기, 휠,
+키가 에이전트 데스크탑으로 갑니다(화면 테두리가 에이전트 색이 됨). Ctrl+]를 다시 누를 때까지입니다. 제목 표시줄이나 테두리를
+잡고 끄는 창은 포인터를 따라오고, 창 안에서 끄는 것은 버튼을 놓을 때 만들어집니다. 로그인이나 "로봇이 아닙니다" 확인처럼
+에이전트가 사용자에게 남긴 일에 쓰세요.
+
+에이전트와 사용자는 차례를 주고받습니다. 사용자가 조작하는 동안 에이전트는 멈춥니다: 모든 도구가 거절되고 데스크탑을 볼
+수도 없으니, 사용자가 친 암호는 사용자의 것으로 남습니다. Ctrl+]를 다시 누르면 데스크탑을 돌려주고, 에이전트는 사용자가
+얼마나 잡고 있었는지와 어느 창이 바뀌었는지 듣습니다. 에이전트가 먼저 사용자를 부를 수도 있습니다(`hand_off` 도구): 그러면
+화면 위 띠에 필요한 것이 나오고, 트레이에 알림이 뜨며, 에이전트는 사용자가 돌려줄 때까지 기다립니다. 조작을 잡은 뒤 Ctrl+]로
+돌려주거나, 할 일이 없었다면 "다 했음" 버튼으로 돌려줍니다. 조작하는 중에 창을 닫으면 5초 뒤 에이전트가 차례를 돌려받습니다
+(에이전트의 요청은 열린 채 남음). 조작은 한 번에 보기 창 하나만 가집니다: 두 번째 창이나 터미널이 잡으려 하면 그렇다고
+듣고 지켜보기로 남습니다. 조작하는 동안 친 것은 남지 않습니다: 보기 창이 읽는 파일에도, 상태 줄에도 없습니다. 사용자가
+조작하는 동안이나 에이전트가 사용자를 기다리는 동안 에이전트는 세션을 멈출 수 없습니다(`session_stop`). 에이전트 프로그램
+자체를 닫으면 그 데스크탑도 끝납니다.
+
+열린 세션이 없으면 창은 거기에 무엇이 나타날지와 Claude Code, Codex에 doppeldesk가 등록되어 있는지 보여 줍니다
+(`~/.claude.json`과 `~/.codex/config.toml`에서 doppeldesk 항목을 찾고, 그 밖의 것은 남기지 않음). 세션의 데스크탑이
+응답하지 않으면 마지막 화면이 흐리게 남아 있다가, 다시 응답하거나 세션이 없어지면 사라집니다.
+
+숨은 데스크탑에는 바탕화면이 없어서 창이 에이전트 창들 뒤에 바탕을 그립니다: 다른 것을 고르기 전까지는 doppeldesk의 그림
+(마스코트 펠)입니다. 머리줄 오른쪽의 "..." 버튼은 설정을 엽니다: 카메라가 혼자 에이전트를 따라갈지(꺼도 휠 확대는 됨),
+그리고 바탕: Windows 바탕화면("자동"), 펠, Windows 11에 딸려 오는 그림 중 하나, 고른 그림 파일, 단색, 또는 없음
+(에이전트 데스크탑 그대로). 창 자체의 부분들은 그 바탕의 옅은 색을 띱니다. 바탕은 이 창에서만 그려지고 에이전트의
+스크린샷에는 절대 들어가지 않습니다. 두 선택은 저장됩니다(HKCU\Software\doppeldesk, `WatchCamera`와 `WatchBackdrop`).
+
+창에서 나타나고 사라지는 것은 잠깐에 걸쳐 그렇게 합니다: 세션 화면은 한 줄에서 펼쳐지고, 기록은 미끄러져 들어오며, 기록의 새
+줄은 밝아지고, 포인터는 에이전트가 동작하는 곳으로 미끄러집니다. Windows 설정에서 "애니메이션 효과"를 끄면 그중 아무것도
+움직이지 않습니다.
+
+창 대신 터미널 안에서 보려면(같은 Ctrl+] 조작으로):
+
+```
+doppel view
+```
+
+에이전트가 세션을 연 동안 Windows Terminal 1.22 이상(또는 Sixel을 지원하는 터미널)에서 실행하세요: 에이전트의 데스크탑이
+터미널에 나타나 따라가고, 새 그림은 뭔가 바뀌었을 때만 나옵니다(초당 최대 4장). `q`로 끝냅니다. 지켜보기로만 시작합니다.
+**Ctrl+]**로 조작을 잡습니다: 클릭(왼쪽, 오른쪽, 가운데), 끌기, 휠, 키가 에이전트 데스크탑으로 갑니다(클릭이나 끌기는 버튼을
+놓을 때 보냄). Ctrl+]를 다시 누를 때까지입니다. 상태 줄이 어느 모드인지 말하고, 에이전트가 사용자에게 요청하는 것을
+보여 줍니다. 조작하는 동안 에이전트는 `doppel watch`에서처럼 멈춥니다. 색이 216개로 줄어서 따라가며 보는 용도이고, 작은
+글씨를 읽는 용도는 아닙니다. 에이전트 자신의 스크린샷은 원래 화질의 JPEG입니다.
+
+창을 열지 않고 에이전트들을 지켜보려면:
+
+```
+doppel tray
+```
+
+를 실행하면 알림 영역에 아이콘이 생깁니다. 아이콘 색이 상황을 말합니다: 일하는 동안은 마지막으로 동작한 에이전트의 색,
+조용해지면 밝은 청록, 세션을 가진 에이전트가 없으면 회색 윤곽입니다. 클릭하면 `doppel watch` 창이 열립니다(또는 앞으로
+나옴). 메뉴에는 세션마다 에이전트, 백엔드, 마지막 동작이 언제였는지(또는 사용자를 기다리는지, 사용자가 조작 중인지)가
+나오고, 새 세션 알림과 Windows 시작 때 트레이 켜기 스위치가 있습니다(사용자 Run 키 아래 `doppeldesk` 항목). 세션은
+에이전트의 MCP 서버 것이라 트레이는 지켜보기만 하고 세션을 멈추지 않습니다. 에이전트가 사용자를 부르면 아이콘이 그 색을 띠고
+알림이 필요한 것을 말합니다. 새 세션 알림을 꺼 둬도 그렇습니다. Windows 11은 새 아이콘을 처음에 "숨겨진 아이콘 표시" 화살표
+뒤에 둡니다: 작업 표시줄로 끌어 놓거나, 설정 > 개인 설정 > 작업 표시줄 > 기타 시스템 트레이 아이콘에서 켜세요.
+
+창과 트레이는 영어나 한국어로 말합니다: Windows가 자기 글을 보여 주는 언어를 따르고, 트레이 메뉴의 언어에서 다른 것을
+고르면 그것을 씁니다(HKCU\Software\doppeldesk, `Language`에 저장). 이미 열려 있는 창은 다시 열 때까지 그 언어를
+유지합니다.
+
+## 숨은 데스크탑에서 앱 실행하기
+
+숨은 데스크탑은 사용자 세션을 같이 쓰므로, 사용자 데스크탑에서 이미 돌고 있는 프로그램이 새 창을 가져갑니다: 사용자의
+Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아니라 사용자 화면에 나타납니다. 브라우저와 Electron 앱에는 빈
+프로필 폴더를 따로 주면 별도 인스턴스가 됩니다:
+
+| 앱 | `launch` 인자 |
+|---|---|
+| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (`--inprivate`가 없으면 새 Edge 프로필이 사용자의 Windows Microsoft 계정으로 스스로 로그인하고 사용자 데이터를 동기화해 들여옴) |
+| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
+| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
+| 그 밖의 Electron 앱(Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (로그아웃 상태: 새 프로필에는 사용자의 로그인이 하나도 없음) |
+
+탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 이것들에는 Sandbox 백엔드를 쓰세요.
+
+Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
+MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`). `sandbox`와 `auto`(기본값)도 됩니다.
+`session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
+사용자의 실제 파일에 일어납니다.
+
+숨은 데스크탑은 클립보드도 같이 씁니다(같은 window station에 있음): 에이전트가 복사하면 사용자가 복사해 둔 것이 바뀌고,
+붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
+붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
+`DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
+`claude mcp add doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows Sandbox에는 자기 클립보드가 있어서
+(doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
+중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
+프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
+Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Code를 이렇게 실행하고 사용자 데스크탑에 아무것도
+닿지 않는지 확인합니다.
+
+## v1 도구
+
+`session_start`, `session_stop`, `screenshot`, `click` (좌표, 또는 `ui_tree`의 `ref`로), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
+
+## 구성
+
+```
+crates/doppel         MCP 서버(stdio) + CLI          -> doppel.exe
+crates/doppel-guest   Windows Sandbox 안의 도우미     -> doppel-guest.exe
+crates/doppel-proto   둘이 같이 쓰는 mailbox 프로토콜
+scripts/smoke.py      빌드된 바이너리의 처음부터 끝까지 확인(샌드박스 필요 없음)
+scripts/mcp_*.py      MCP를 거친 처음부터 끝까지 확인(mcp_tools.py [hidden], mcp_apps.py; Pillow 필요)
+scripts/view_frames.py   터미널 없이 보는 viewer의 프레임
+scripts/view_control.py  의사 콘솔(ConPTY) 안에서 doppel view로 조작
+scripts/watch_control.py doppel watch 창에서 조작
+scripts/handoff.py       에이전트와 사용자가 차례를 주고받기(hand_off, hold, 돌려주기), 대역 viewer로
+scripts/tray.py          트레이 아이콘: 메뉴, 클릭하면 viewer 열기, 끝내기
+scripts/viewers_both.py  한 세션에 두 종류의 viewer 여러 개
+scripts/mcp_dialog.py    MCP로 조작하는 다른 이름으로 저장 대화상자
+scripts/soak.py          섞인 동작 N개, 누수 지켜보기
+```
+
+## 빌드
+
+Rust(stable, MSVC 대상)와 Visual Studio Build Tools가 필요합니다.
+
+```
+cargo build --release
+cargo test
+python scripts/smoke.py release
+```
+
+MCP 클라이언트에서 쓰기: 명령 `doppel.exe`, 인자 `mcp`. Claude Code에서, 보기-동작-확인 순서와 백엔드마다의 한계를
+가르치는 에이전트 스킬과 함께:
+
+```
+claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+doppel skill install
+```
+
+`doppel skill install --dir <folder>`는 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.
+같은 파일이 여기와 릴리스 zip의 `skills/doppeldesk/SKILL.md`입니다.
+
+### 다른 클라이언트
+
+로컬(stdio) 서버를 시작하는 MCP 클라이언트라면 무엇이든 쓸 수 있습니다. 아래 클라이언트가 서버를 어디에 두는지와, 그에 관한
+각자의 문서:
+
+| 클라이언트 | 서버를 적는 곳 | 그쪽 문서 |
+|---|---|---|
+| Codex | `codex mcp add doppeldesk -- "C:\path\to\doppel.exe" mcp` | [MCP](https://developers.openai.com/codex/mcp) |
+| Cursor (에디터와 CLI) | 프로젝트의 `.cursor/mcp.json` 또는 `~/.cursor/mcp.json`, 형식 A | [MCP](https://cursor.com/docs/cli/mcp), [permissions](https://cursor.com/docs/cli/reference/permissions), [parameters](https://cursor.com/docs/cli/reference/parameters) |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json`, 형식 A에 `"type": "local", "tools": ["*"]` 추가 | [MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
+| Antigravity CLI | `agy mcp add doppeldesk "C:\path\to\doppel.exe" mcp` | [MCP](https://antigravity.google/docs/mcp) |
+| Pi (0.99 이상) | Pi에 신뢰하라고 한 프로젝트의 `.pi/mcp.json`, 또는 `~/.pi/agent/mcp.json`, 형식 A | [mcp.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) |
+| OpenCode | `opencode.jsonc`, 형식 B | [MCP servers](https://opencode.ai/docs/mcp-servers/) |
+| Hermes Agent | `config.yaml` (Windows에서는 `%LOCALAPPDATA%\hermes`), 형식 C | [MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) |
+| Kiro CLI | 작업 공간의 `.kiro/settings/mcp.json`, 형식 A | [MCP](https://kiro.dev/docs/mcp/), [headless mode](https://kiro.dev/docs/cli/headless/) |
+
+형식 A (JSON):
+
+```json
+{ "mcpServers": { "doppeldesk": { "command": "C:/path/to/doppel.exe", "args": ["mcp"] } } }
+```
+
+형식 B (OpenCode):
+
+```json
+{ "mcp": { "doppeldesk": { "type": "local", "command": ["C:/path/to/doppel.exe", "mcp"], "enabled": true } } }
+```
+
+형식 C (Hermes, YAML):
+
+```yaml
+mcp_servers:
+  doppeldesk:
+    command: C:\path\to\doppel.exe
+    args: [mcp]
+```
+
+대부분은 MCP 서버의 도구를 쓰기 전에 묻고, 물을 사람 없이 실행하면(`codex exec`, `agent -p`, `copilot -p`, `agy -p`,
+`kiro-cli chat --no-interactive`) 미리 허락하지 않은 것을 거절합니다. 무엇을 허락할지, 그리고 허락하는 방법마다 doppeldesk
+말고 무엇이 같이 열리는지는 위 각자의 문서에 있습니다.
+
+2026년 11월 28일 숨은 데스크탑에서 실행한 것: 클라이언트마다 작업 하나, 그 작업용으로 만든 빈 폴더에서. 세션을 시작하고,
+문자표를 열고, 창 목록을 보고, 스크린샷을 찍어 무엇이 있는지 말하고, 컨트롤을 읽고, 문자 하나와 선택 버튼을 클릭하고, 칸을
+다시 읽고, 세션을 멈춤.
+
+| 클라이언트 | 버전 | 모델 | 도구 호출 | 실패 | 시간 | 실행 방법(각자 함께 받는 작업 글은 뺌) |
+|---|---|---|---|---|---|---|
+| Codex | 0.172.0 | 기본값 | 9 | 0 | 36 s | `codex exec -c mcp_servers.doppeldesk.default_tools_approval_mode="approve"` |
+| Cursor CLI | 2026.11.22 | "Auto" | 9 | 0 | 50 s | `agent mcp enable doppeldesk`로 서버 승인(한 번), 폴더의 `.cursor/cli.json`에 `Mcp(doppeldesk:*)`로 도구 허용, 그다음 `agent -p --trust` |
+| GitHub Copilot CLI | 1.0.117 | 기본값 | 11 | 0 | 51 s | `copilot -p --allow-tool doppeldesk --additional-mcp-config`와 형식 A 파일 경로 앞에 `@`, 둘을 따옴표로 묶은 인자 하나로: PowerShell에서는 `'@path'`, cmd에서는 `"@path"` |
+| Antigravity CLI | 1.5.18 | 기본값 | 9 | 0 | 124 s | `agy -p --settings file`, 그 파일이 `mcp(doppeldesk/*)` 허용 |
+| Pi | 1.5.2 | claude-opus-4-8 | 11 | 1 | 65 s | `pi -p --approve` |
+| OpenCode | 2.3.0 | claude-opus-4-8 | 11 | 2 | 50 s | `opencode run --standalone -m anthropic/claude-opus-4-8` |
+| Hermes Agent | 0.23.5 | claude-opus-5-5 | 12 | 2 | 121 s | `hermes chat -Q -q` |
+| Kiro CLI | 3.7.0 | 기본값 | 9 | 0 | 56 s | `kiro-cli chat --no-interactive --trust-tools=` 도구 18개를 `@doppeldesk/<tool>`로 |
+
+실패한 호출 다섯은 에이전트 자신의 것이었고, 각각 다음 호출에서 바로잡혔습니다: 넷은 한국어 Windows에서 "문자표"인 창을 영어
+이름 "Character Map"으로 찾았고(그런 제목의 창이 없다는 답과, `wait_for`라면 마지막으로 본 창 제목들이 나옴), 하나는
+`launch`에 `command` 대신 `path`를 줬습니다. 모든 실행에서 칸은 제대로 다시 읽혔습니다. 스크린샷에는 그림을 받는 모델이
+필요합니다: OpenCode는 처음 시작한 무료 모델로 컨트롤만 가지고 작업을 했고 "Cannot read image (this model does not
+support image input)"라고 했습니다. 그 폴더에서 `opencode mcp list`는 "No MCP servers configured"라고 했지만 실행은
+`opencode.jsonc`의 서버를 썼습니다. 각자 짧은 작업 하나라서, 도구에 닿고 그림을 읽는다는 것만 말하고 각 에이전트가 더 긴
+일을 얼마나 잘하는지는 말하지 않습니다.
+
+릴리스 zip(두 프로그램, README, LICENSE, THIRD-PARTY-NOTICES.txt, 그리고 .sha256 파일)을 `dist/`에:
+
+```
+python scripts/package.py
+```
+
+GitHub Actions(`.github/workflows/build.yml`)가 push와 pull request마다 clippy, 단위 시험, 같은 패키징을 돌리고 zip을
+artifact로 남깁니다. `Cargo.toml`과 맞는 태그 `v<version>`을 push하면 zip과 `.sha256`이 든 GitHub 릴리스가 나갑니다.
+
+## 라이선스
+
+MIT, [LICENSE](LICENSE)를 보세요.

@@ -1,5 +1,7 @@
 <div align="center">
 
+English · [한국어](README.ko.md)
+
 <img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
 
 # doppeldesk
@@ -81,7 +83,7 @@ The agent and you take turns. While you are in control the agent is stopped: eve
 cannot look at the desktop either, so a password you type stays yours. Ctrl+] again hands the desktop back, and the
 agent is told how long you had it and which windows changed. The agent can ask for you first (its `hand_off` tool):
 a bar over the picture then shows what it needs, the tray shows a notice, and
-the agent waits until you hand back, with Ctrl+] after taking control or with the "다 했음" (done) button if there
+the agent waits until you hand back, with Ctrl+] after taking control or with the "Done" button if there
 was nothing to do. If the window is closed while you are in control, the agent gets its turn back after 5 seconds
 (a request of its stays open). One viewer has control at a time: a second window or terminal that tries is told so
 and stays watching. What you type while in control is not kept: not in the files the viewers read, not in the
@@ -96,7 +98,7 @@ the session is gone.
 The hidden desktop has no wallpaper of its own, so the window draws one behind the agent's windows: doppeldesk's
 own picture (Pel, its mascot), unless you choose another. The "..." button at the right of the header opens the
 settings: whether the camera follows the agent by itself (turned off, the wheel still zooms), and the backdrop:
-your Windows wallpaper ("자동"), Pel ("펠"), one of the pictures that come with Windows 11, a picture file you
+your Windows wallpaper ("Auto"), Pel, one of the pictures that come with Windows 11, a picture file you
 pick, a plain colour, or nothing (the agent desktop as it is). The window's own parts take a soft tint of that backdrop. It is drawn in this window only: the agent's
 screenshots never have it. Both choices are kept (HKCU\Software\doppeldesk, `WatchCamera` and `WatchBackdrop`).
 
@@ -131,6 +133,10 @@ last acted (or that it waits for you, or that you are in control), and has switc
 watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
+
+The window and the tray speak English or Korean: the language Windows shows its own words in, unless another is
+chosen under Language in the tray's menu (kept in HKCU\Software\doppeldesk, `Language`). A window already open
+keeps its language until it is opened again.
 
 ## Launching apps on the hidden desktop
 

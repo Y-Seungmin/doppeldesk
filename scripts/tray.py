@@ -95,8 +95,10 @@ try:
     check("a second tray quits at once", second.returncode == 0 and tray_p.poll() is None)
 
     before = [t for t, _, _ in menu_lines(tray)]
-    check("no session: the menu says so", before and before[0] == "돌고 있는 세션 없음", str(before))
-    check("the menu has its commands", all(x in before for x in ("보기 창 열기", "새 세션 알림", "Windows 시작할 때 켜기", "끝내기")), str(before))
+    # The tray speaks Korean or English (crates/doppel/src/text.rs): either is right here.
+    check("no session: the menu says so", before and before[0] in ("돌고 있는 세션 없음", "No sessions running"), str(before))
+    commands = (("보기 창 열기", "새 세션 알림", "Windows 시작할 때 켜기", "언어", "끝내기"), ("Open the viewer", "Notify me of new sessions", "Start with Windows", "Language", "Quit"))
+    check("the menu has its commands", any(all(x in before for x in names) for names in commands), str(before))
 
     c = Client("tray-test")
     c.call("session_start", backend="hidden")
@@ -106,7 +108,7 @@ try:
     items = menu_lines(tray)
     lines = [t for t, grey, _ in items if not grey]
     mine = [t for t in lines if t.startswith("tray-test")]
-    check("the session is listed with its agent, backend and work", len(mine) == 1 and "숨은 데스크탑" in mine[0] and "작업 중" in mine[0], str(lines))
+    check("the session is listed with its agent, backend and work", len(mine) == 1 and (("숨은 데스크탑" in mine[0] and "작업 중" in mine[0]) or ("Hidden desktop" in mine[0] and "Working" in mine[0])), str(lines))
     # The viewer cannot be pointed at one session, so its row must not look like a choice that opens it.
     check("the session row is a line to read, not a choice", all(off for t, _, off in items if t.startswith("tray-test")), str(items))
 
