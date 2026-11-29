@@ -245,10 +245,13 @@ pub fn click(r: &str, button: Button, double: bool, hidden: bool) -> Result<Stri
 /// Put a value straight into a control (Value pattern): no keys, no focus, no clipboard.
 pub fn set_value(r: &str, value: &str) -> Result<String, String> {
     let el = get(r)?;
+    // Asked before the write too: a box that was a password box keeps the value from the viewers' files even if
+    // it is none after the write.
+    let was = is_password(&el);
     let done = set_value_of(r, &el, value)?;
     // Told to the viewers only once it was done (a value that was refused is in no file), and never the value
     // of a password box: the note is kept in the mailbox and shown on the viewers' status lines.
-    note(&el, "set_value", shown_value(is_password(&el), value));
+    note(&el, "set_value", shown_value(was || is_password(&el), value));
     Ok(done)
 }
 
@@ -265,10 +268,11 @@ fn hides(by_style: bool, by_uia: Option<bool>) -> bool {
 }
 
 /// Whether what a control holds is told when it is read (`ui_tree`, the lines about what an action changed):
-/// not for an edit box that `hides`; of any other kind of control (a list, a slider, a link: they hold no
-/// password, and many do not say) only not when the control itself says it is a password.
+/// not for a Win32 edit box with ES_PASSWORD, whatever UI Automation calls it; not for an edit box that `hides`;
+/// of any other kind of control (a list, a slider, a link: they hold no password, and many do not say) only not
+/// when the control itself says it is a password.
 pub(crate) fn keeps_secret(edit: bool, by_style: bool, by_uia: Option<bool>) -> bool {
-    if edit { hides(by_style, by_uia) } else { by_uia == Some(true) }
+    by_style || if edit { hides(by_style, by_uia) } else { by_uia == Some(true) }
 }
 
 pub(crate) const ES_PASSWORD: u32 = 0x0020;
@@ -464,11 +468,15 @@ fn replace_text(r: &str, edit: HWND, value: &str, secret: bool) -> Result<String
     }
     // Read back to compare, never to be told: nothing of what the box holds (not its length) is in the reply.
     let len = send(WM_GETTEXTLENGTH, 0, 0).ok_or_else(after)?;
-    let mut buf = vec![0u16; len.min(MAX_READ) + 1];
+    let whole = || format!("{r}: the box could not be read back whole; check it with ui_tree before going on");
+    if len > MAX_READ {
+        return Err(whole());
+    }
+    let mut buf = vec![0u16; len + 1];
     let n = send(WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).ok_or_else(after)?;
     // The whole text only if the length held while it was read (an app may still be changing it).
-    if len > MAX_READ || n != len || send(WM_GETTEXTLENGTH, 0, 0) != Some(len) {
-        return Err(format!("{r}: the box could not be read back whole; check it with ui_tree before going on"));
+    if n != len || send(WM_GETTEXTLENGTH, 0, 0) != Some(len) {
+        return Err(whole());
     }
     if String::from_utf16_lossy(&buf[..len]) == value {
         Ok("value set and read back".into())
@@ -534,6 +542,7 @@ mod tests {
         assert!(keeps_secret(true, false, Some(true)) && keeps_secret(true, true, Some(false)) && keeps_secret(true, false, None));
         assert!(!keeps_secret(true, false, Some(false)));
         assert!(keeps_secret(false, false, Some(true)));
+        assert!(keeps_secret(false, true, Some(false)), "ES_PASSWORD whatever the type UI Automation gives");
         assert!(!keeps_secret(false, false, None) && !keeps_secret(false, false, Some(false)));
     }
 

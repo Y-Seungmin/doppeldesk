@@ -307,22 +307,23 @@ impl Node {
                 .filter(|v| v.vt() == windows::Win32::System::Variant::VT_I4)
                 .and_then(|v| i32::try_from(&v).ok());
             let says = |id| el.GetCachedPropertyValueEx(id, true).ok().filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok());
-            let has_value = says(UIA_IsValuePatternAvailablePropertyId) == Some(true);
-            // As `refs::secret`, from the copy: what the control says (no default: see `refs::says_password`), and
-            // for an edit box with a window of its own that window's class and style (asked of the system, not
-            // the program).
-            let password = {
-                let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId.0);
-                let own = el.CachedNativeWindowHandle().ok().filter(|h| edit && !h.is_invalid());
-                let by_style = own.is_some_and(|h| crate::refs::password_edit(HWND(h.0)));
-                crate::refs::keeps_secret(edit, by_style, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
-            };
             let value = el
                 .GetCachedPropertyValueEx(UIA_ValueValuePropertyId, true)
                 .ok()
                 .filter(|v| v.vt() == windows::Win32::System::Variant::VT_BSTR)
                 .and_then(|v| windows::core::BSTR::try_from(&v).ok())
                 .map(|b| b.to_string());
+            // A value in the copy is a value, whatever the copy says of the pattern.
+            let has_value = value.is_some() || says(UIA_IsValuePatternAvailablePropertyId) == Some(true);
+            // As `refs::secret`, from the copy: what the control says (no default: see `refs::says_password`), and
+            // for a control with a window of its own, whether that window is an edit box with ES_PASSWORD (asked
+            // of the system, not the program).
+            let password = {
+                let edit = kind.is_none_or(|t| t == UIA_EditControlTypeId.0);
+                let own = el.CachedNativeWindowHandle().ok().filter(|h| !h.is_invalid());
+                let by_style = own.is_some_and(|h| crate::refs::password_edit(HWND(h.0)));
+                crate::refs::keeps_secret(edit, by_style, says(UIA_IsPasswordPropertyId).or((!has_value).then_some(false)))
+            };
             Node {
                 role: role.unwrap_or("Unknown"),
                 name: el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
