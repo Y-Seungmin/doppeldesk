@@ -18,7 +18,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::text::{Lang, W};
+use crate::skill::Installed;
 use crate::tray_menu::Item;
 use crate::watch_agent::agent_style;
 
@@ -57,6 +58,7 @@ const CMD_QUIT: usize = 4;
 const CMD_LANG_WINDOWS: usize = 5;
 const CMD_LANG_EN: usize = 6;
 const CMD_LANG_KO: usize = 7;
+const CMD_SKILL: usize = 8;
 const CMD_SESSION: usize = 100;
 
 /// One running session as the tray shows it.
@@ -369,8 +371,8 @@ fn short_units(text: &str, n: usize) -> String {
 }
 
 /// The items of the tray's menu (`tray_menu`): the sessions first, each a line that opens it in the viewer, then
-/// the commands.
-fn menu_items(sessions: &[Session]) -> Vec<Item> {
+/// the commands. `skill`: whether the agent skill is in the Claude Code skills folder (None: no such folder known).
+fn menu_items(sessions: &[Session], skill: Option<Installed>) -> Vec<Item> {
     let checked = |id, text: &str, on: bool| Item::cmd(id, None, text).checked(on);
     let off = |text: &str| Item::cmd(0, None, text).off();
     let mut items = vec![Item::Heading(W::TraySessions.s().into())];
@@ -385,6 +387,15 @@ fn menu_items(sessions: &[Session]) -> Vec<Item> {
     items.push(Item::cmd(CMD_WATCH, Some(crate::tray_menu::EYE), W::TrayOpenViewer.s()));
     items.push(checked(CMD_NOTIFY, W::TrayNotify.s(), notify_on()));
     items.push(if autostart_fits() { checked(CMD_AUTOSTART, W::TrayAutostart.s(), autostart_on()) } else { off(W::TrayAutostartTooLong.s()) });
+    // Installed only when chosen here, into Claude Code's folder only (`doppel skill install`'s); nothing to do
+    // when it is there as this version has it.
+    let (value, can) = match skill {
+        Some(Installed::No) => (W::TraySkillNo, true),
+        Some(Installed::Same) => (W::TraySkillSame, false),
+        Some(Installed::Differs) => (W::TraySkillDiffers, true),
+        None => (W::TraySkillNo, false),
+    };
+    items.push(Item::Cmd { id: CMD_SKILL, icon: Some(crate::tray_menu::DOWNLOAD), text: W::TraySkill.s().into(), check: false, value: value.s().into(), more: Vec::new(), on: can });
     // The language of the tray and of viewers opened from now on: the same as Windows, or one chosen. The value
     // shown is the language in use.
     let chosen = crate::text::chosen();
@@ -404,7 +415,8 @@ fn menu(hwnd: HWND, pt: POINT) {
     unsafe {
         // The shell let this window come to the front for the click on the icon: the menu takes that over.
         let _ = SetForegroundWindow(hwnd);
-        let cmd = crate::tray_menu::show(pt, menu_items(&sessions)).unwrap_or(0);
+        let skill = crate::skill::default_dir().ok().map(|d| crate::skill::installed(&d));
+        let cmd = crate::tray_menu::show(pt, menu_items(&sessions, skill)).unwrap_or(0);
         match cmd {
             CMD_SESSION.. => {
                 if let Some(s) = sessions.get(cmd - CMD_SESSION) {
@@ -414,6 +426,7 @@ fn menu(hwnd: HWND, pt: POINT) {
             CMD_WATCH => open_watch(),
             CMD_NOTIFY => set_notify(!notify_on()),
             CMD_AUTOSTART => set_autostart(!autostart_on()),
+            CMD_SKILL => install_skill(hwnd),
             // The sessions' lines and the tooltip in the new language now, not at the next scan.
             CMD_LANG_WINDOWS | CMD_LANG_EN | CMD_LANG_KO => {
                 crate::text::choose([None, Some(Lang::En), Some(Lang::Ko)][cmd - CMD_LANG_WINDOWS]);
@@ -424,6 +437,22 @@ fn menu(hwnd: HWND, pt: POINT) {
             }
             _ => {}
         }
+    }
+}
+
+/// Put the agent skill in Claude Code's skills folder (`doppel skill install`), and say in a notice how it went.
+fn install_skill(hwnd: HWND) {
+    let (title, body, error) = match crate::skill::default_dir().and_then(|d| crate::skill::install(&d).map(|_| d.join("doppeldesk"))) {
+        Ok(folder) => (W::TraySkillDone.s().to_string(), W::TraySkillWhere.with(&[("path", &folder.display().to_string())]), false),
+        Err(e) => (W::TraySkillFailed.s().to_string(), e, true),
+    };
+    let mut nid = base_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    fill(&mut nid.szInfoTitle, &title);
+    fill(&mut nid.szInfo, &body);
+    nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -833,13 +862,19 @@ mod tests {
         assert_eq!(session_parts(&new), ("아직 동작 없음 · 숨은 데스크탑".to_string(), String::new()));
         assert_eq!(dot(&new), GREY);
         // The menu: the sessions under their heading, each a line that opens it; then the commands.
-        let items = menu_items(&[busy.clone(), quiet]);
+        let items = menu_items(&[busy.clone(), quiet], Some(Installed::No));
         assert_eq!(items[0], Item::Heading("세션".into()));
         assert!(matches!(&items[1], Item::Session { id, name, .. } if *id == CMD_SESSION && name == "Claude Code"));
         assert!(matches!(&items[2], Item::Session { id, .. } if *id == CMD_SESSION + 1));
         assert!(matches!(&items[4], Item::Cmd { id, .. } if *id == CMD_WATCH));
         assert!(matches!(items.last(), Some(Item::Cmd { id, .. }) if *id == CMD_QUIT));
-        let empty = menu_items(&[]);
+        // The skill: chosen only when there is something to install, and its state on the right.
+        let skill = |state| menu_items(&[], state).into_iter().find_map(|i| match i { Item::Cmd { id: CMD_SKILL, value, on, .. } => Some((value, on)), _ => None }).unwrap();
+        assert_eq!(skill(Some(Installed::No)), ("안 깔림".to_string(), true));
+        assert_eq!(skill(Some(Installed::Same)), ("깔림".to_string(), false));
+        assert_eq!(skill(Some(Installed::Differs)), ("이 버전 것과 다름".to_string(), true));
+        assert_eq!(skill(None), ("안 깔림".to_string(), false));
+        let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
         assert_eq!(tip(&[session("codex", Some(2)), session("claude-code", Some(900))]), "doppeldesk · 세션 2개, 작업 중 1개");
@@ -948,7 +983,7 @@ fn menu_preview() {
     let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex"));
     let session = |(agent, colour): &mut (String, (u8, u8, u8)), idle| Session { dir: PathBuf::from(&*agent), backend: W::HiddenDesktop.s(), agent: std::mem::take(agent), colour: *colour, idle, named: true, ready: SystemTime::UNIX_EPOCH, hold: None };
     let sessions = [session(&mut busy, Some(1_000)), session(&mut quiet, Some(24 * 60_000))];
-    let items = menu_items(&sessions);
+    let items = menu_items(&sessions, Some(Installed::Differs));
     let lang = if crate::text::lang() == Lang::Ko { "ko" } else { "en" };
     let more = items.iter().find_map(|i| match i { Item::Cmd { more, .. } if !more.is_empty() => Some(more.clone()), _ => None }).unwrap();
     for (k, size) in [(1.0, "100"), (1.5, "150")] {

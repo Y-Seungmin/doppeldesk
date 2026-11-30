@@ -1,7 +1,7 @@
 //! `doppel skill`: the agent skill that teaches the look-act-check loop and the backends' limits, built into the
 //! binary so it always matches this version's tools.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const SKILL_MD: &str = include_str!("../../../skills/doppeldesk/SKILL.md");
 
@@ -17,26 +17,59 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let dir = match args.get(1).map(String::as_str) {
                 Some("--dir") => PathBuf::from(args.get(2).ok_or("--dir needs a folder")?),
                 Some(other) => return Err(format!("unknown option {other:?}")),
-                None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?).join(".claude").join("skills"),
+                None => default_dir()?,
             };
-            let target = dir.join("doppeldesk").join("SKILL.md");
-            let before = std::fs::read_to_string(&target).ok();
-            if before.as_deref() == Some(SKILL_MD) {
-                println!("already up to date: {}", target.display());
-                return Ok(());
-            }
-            std::fs::create_dir_all(target.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
-            std::fs::write(&target, SKILL_MD).map_err(|e| format!("{}: {e}", target.display()))?;
-            println!("{} {}", if before.is_some() { "updated" } else { "installed" }, target.display());
+            println!("{}", install(&dir)?);
             Ok(())
         }
         Some(other) => Err(format!("unknown subcommand {other:?}; use `doppel skill` or `doppel skill install [--dir DIR]`")),
     }
 }
 
+/// The Claude Code skills folder, ~/.claude/skills: where `doppel skill install` and the tray put the skill.
+pub fn default_dir() -> Result<PathBuf, String> {
+    Ok(PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?).join(".claude").join("skills"))
+}
+
+fn target(dir: &Path) -> PathBuf {
+    dir.join("doppeldesk").join("SKILL.md")
+}
+
+/// Write DIR/doppeldesk/SKILL.md (what `doppel skill install` does): what was done, in a line.
+pub fn install(dir: &Path) -> Result<String, String> {
+    let target = target(dir);
+    let before = std::fs::read_to_string(&target).ok();
+    if before.as_deref() == Some(SKILL_MD) {
+        return Ok(format!("already up to date: {}", target.display()));
+    }
+    std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
+    std::fs::write(&target, SKILL_MD).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(format!("{} {}", if before.is_some() { "updated" } else { "installed" }, target.display()))
+}
+
+/// Whether the skill is in DIR as this version has it (the tray's menu says so).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    No,
+    Same,
+    /// There, but not this version's text (an older or newer version, or changed by hand).
+    Differs,
+}
+
+pub fn installed(dir: &Path) -> Installed {
+    // Read up to a little more than this version's skill: a bigger file is not this one, whatever it holds.
+    let limit = SKILL_MD.len() as u64 + 1;
+    match doppel_proto::read_capped(&target(dir), limit) {
+        Ok(raw) if raw == SKILL_MD.as_bytes() => Installed::Same,
+        Ok(_) => Installed::Differs,
+        Err(_) if target(dir).exists() => Installed::Differs,
+        Err(_) => Installed::No,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SKILL_MD;
+    use super::*;
 
     /// The skill must name only tools the server really has, with the arguments it really takes.
     #[test]
@@ -49,5 +82,22 @@ mod tests {
         for arg in ["find: \"Save\"", "scale: 0.5", "network: false", "backend: \"hidden\"", "dy", "--user-data-dir", "--inprivate", "ref: \"@4.12\"", "DOPPEL_BACKEND", "title_gone", "timeout_ms", "steps: ["] {
             assert!(SKILL_MD.contains(arg), "{arg} is missing from SKILL.md");
         }
+    }
+
+    #[test]
+    fn the_skill_is_told_missing_the_same_or_different() {
+        let dir = std::env::temp_dir().join(format!("doppel-skill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(installed(&dir), Installed::No);
+        assert!(install(&dir).unwrap().starts_with("installed "));
+        assert_eq!(installed(&dir), Installed::Same);
+        assert!(install(&dir).unwrap().starts_with("already up to date: "));
+        std::fs::write(target(&dir), "older").unwrap();
+        assert_eq!(installed(&dir), Installed::Differs);
+        std::fs::write(target(&dir), format!("{SKILL_MD}more")).unwrap();
+        assert_eq!(installed(&dir), Installed::Differs, "longer than this version's: not read whole, and not the same");
+        assert!(install(&dir).unwrap().starts_with("updated "));
+        assert_eq!(installed(&dir), Installed::Same);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

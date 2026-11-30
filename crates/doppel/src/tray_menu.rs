@@ -95,6 +95,7 @@ enum End {
 
 /// Glyphs of Segoe Fluent Icons (also in Segoe MDL2 Assets).
 pub const EYE: char = '\u{E890}';
+pub const DOWNLOAD: char = '\u{E896}';
 const CHECK: char = '\u{E73E}';
 const CHEVRON: char = '\u{E76C}';
 
