@@ -587,8 +587,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (changed, moving, given_up) = STATE.with_borrow_mut(|s| {
                     s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()), s.ime.settle(s.ctl.on && s.ctl.say.acked))).unwrap_or((false, false, false))
                 });
-                // A composition of a control that ended, or of another than the one confirmed now: the IME gives it
-                // up (it answers at once, so not while the state is in use).
+                // A composition of a control that ended: the IME gives it up too (it answers at once, so not
+                // while the state is in use).
                 if given_up {
                     ime::cancel(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -689,7 +689,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     {
                         let (typed, changed) = match msg {
                             WM_IME_STARTCOMPOSITION => {
-                                s.ime.started(s.ctl.on);
+                                s.ime.started();
                                 (None, false)
                             }
                             WM_IME_ENDCOMPOSITION => (None, s.ime.ended()),
@@ -736,8 +736,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
-                let (used, want) = STATE.with_borrow_mut(|s| {
-                    s.as_mut().map_or((false, None), |s| {
+                let (used, want, give_up) = STATE.with_borrow_mut(|s| {
+                    s.as_mut().map_or((false, None, false), |s| {
                         let used = input(s, hwnd, msg, wp, lp);
                         // Also the hand-back ("done" without control): control is off then, the word still goes.
                         if used && (s.ctl.on || s.ctl.say.release) {
@@ -746,9 +746,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if used {
                             settle(s, Instant::now());
                         }
-                        (used, s.want.take())
+                        (used, s.want.take(), std::mem::take(&mut s.ime.give_up))
                     })
                 });
+                // Control taken with a composition going on: the IME gives it up now (it answers at once, so not
+                // while the state is in use), before anything it commits of it could come into this control.
+                if give_up {
+                    ime::cancel(hwnd);
+                }
                 // A picture or a colour to ask the person for: with a dialog of Windows, which runs until it
                 // is answered, while the state is free for the timer and the painting.
                 if let Some(want) = want {

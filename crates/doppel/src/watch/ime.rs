@@ -21,15 +21,10 @@ pub(super) struct Ime {
     /// Whether the IME has a composition going (kept or not): from its WM_IME_STARTCOMPOSITION to its
     /// WM_IME_ENDCOMPOSITION.
     open: bool,
-    /// Counts the times this window took control (`took`): each control has a number of its own, never used again.
-    control: u64,
-    /// The control the composition going on, or the last one until a result after its end, began in; 0: it began
-    /// outside one. None: none since control was last taken, or the last one's result after its end came.
-    began: Option<u64>,
     /// Whether control was confirmed at the last tick (`settle`).
     held: bool,
-    /// The control in which the IME was told to give up a composition of another (`settle`): once in each.
-    asked: Option<u64>,
+    /// The IME is to give up what it composes, as soon as the state is free (`took`).
+    pub(super) give_up: bool,
     /// Where the composition was drawn at the last paint (window pixels), and where the IME was last told it is
     /// (`to_tell`).
     pub(super) drawn: std::cell::Cell<Option<RECT>>,
@@ -44,37 +39,27 @@ impl Ime {
         (drawn != self.told.replace(drawn)).then_some(drawn).flatten()
     }
 
-    /// This window took control: a control of a new number. A composition that ended before is of no control
-    /// from now on (one still going is still of the one it began in).
+    /// This window took control: a composition going on now (begun while watching, or one the IME did not give up
+    /// when a control ended) is not to come into this one: the IME is to give it up (`give_up`), at once.
     pub(super) fn took(&mut self) {
-        self.control += 1;
-        if !self.open {
-            self.began = None;
-        }
+        self.give_up = self.open;
     }
 
-    /// The IME begins a composition (`WM_IME_STARTCOMPOSITION`): in this control if there is one (`on`), else
-    /// outside any.
-    pub(super) fn started(&mut self, on: bool) {
-        (self.began, self.open) = (Some(if on { self.control } else { 0 }), true);
+    /// The IME begins a composition (`WM_IME_STARTCOMPOSITION`).
+    pub(super) fn started(&mut self) {
+        self.open = true;
     }
 
     /// A `WM_IME_COMPOSITION`: `result` is what the IME committed with it, if it did; `now` what it composes after
     /// it (None: that could not be read, what is drawn stays). The one place that decides what goes on to the
     /// agent desktop: what was committed, at once (the key that made the IME commit comes after this message),
-    /// only in control (`on`), and not when its composition began outside this control (in one before it, or
-    /// outside any: the IME may not have given it up when that ended), also when it comes after that composition's
-    /// end (Microsoft's Korean IME ends one, then commits it): the first result after an end is that composition's,
-    /// one after it is alone. One alone (some IMEs commit without composing) is of this control. Control characters
-    /// are not typed text (keys bring
-    /// them). What is composed is kept only while this window's control is confirmed (`live`). What goes on, and
-    /// whether what is drawn changes.
+    /// while in control (`on`), whenever it comes (before or after its composition's end, or alone: some IMEs
+    /// commit without composing). A composition going on when control is taken is given up then (`took`); known:
+    /// where the IME does not give it up, what it commits of it goes on (what the person typed while watching).
+    /// Control characters are not typed text (keys bring them). What is composed is kept only while this window's
+    /// control is confirmed (`live`). What goes on, and whether what is drawn changes.
     pub(super) fn composed(&mut self, result: Option<String>, now: Option<String>, on: bool, live: bool) -> (Option<String>, bool) {
-        let ours = on && self.began.is_none_or(|b| b == self.control);
-        if result.is_some() && !self.open {
-            self.began = None;
-        }
-        let sent = result.map(|r| r.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|r| ours && !r.is_empty());
+        let sent = result.map(|r| r.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|r| on && !r.is_empty());
         let Some(now) = now else { return (sent, false) };
         let now = if live { now } else { String::new() };
         let changed = now != self.text;
@@ -82,8 +67,7 @@ impl Ime {
         (sent, changed)
     }
 
-    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. Whose it was is kept, for the
-    /// result the IME may commit after its end (`composed`). True when what is drawn changes.
+    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. True when what is drawn changes.
     pub(super) fn ended(&mut self) -> bool {
         self.open = false;
         !std::mem::take(&mut self.text).is_empty()
@@ -91,21 +75,10 @@ impl Ime {
 
     /// Looked at with every tick. Control is not this window's (any more): what was being composed is not drawn,
     /// and the last press is of the control that ended. True once, as control ends with a composition going: the
-    /// IME is to give it up (`cancel`). Control is (confirmed): a composition of another (begun while watching, or
-    /// one the IME did not give up) is given up too, once, while it goes on (else what the person types into it
-    /// now would be dropped as its); once it ended it is forgotten, its result too having come by then (an IME
-    /// commits with the end, within one key: no tick comes between), so what comes alone next is this control's.
+    /// IME is to give it up (`cancel`).
     pub(super) fn settle(&mut self, live: bool) -> bool {
         let ended = std::mem::replace(&mut self.held, live) && !live;
         if live {
-            if self.began.is_some_and(|b| b != self.control) {
-                if !self.open {
-                    self.began = None;
-                } else if self.asked != Some(self.control) {
-                    self.asked = Some(self.control);
-                    return true;
-                }
-            }
             return false;
         }
         self.pressed = None;
@@ -216,8 +189,8 @@ pub(super) fn windows_at(hwnd: HWND, r: RECT) {
     }
 }
 
-/// Tell the IME of this window to give up what it is composing (once: whether it does or not, what it commits
-/// of it does not go on, `Ime::composed`). Not while the state is in use: the IME answers with composition
+/// Tell the IME of this window to give up what it is composing (once: where it does not, what it commits of it
+/// goes where control is then, `Ime::composed`). Not while the state is in use: the IME answers with composition
 /// messages at once.
 pub(super) fn cancel(hwnd: HWND) {
     unsafe {
@@ -369,7 +342,7 @@ mod tests {
         let now = |ime: &mut Ime, s: &str, live: bool| ime.composed(None, Some(s.into()), true, live).1;
         ime.took();
         // Begun, changed, committed (or given up: the same message without what is composed).
-        ime.started(true);
+        ime.started();
         assert!(now(&mut ime, "ㅅ", true) && ime.text == "ㅅ");
         assert!(now(&mut ime, "세", true) && ime.text == "세");
         assert!(!now(&mut ime, "세", true), "the same: nothing to draw anew");
@@ -377,12 +350,12 @@ mod tests {
         assert!(now(&mut ime, "", true) && ime.text.is_empty());
         assert!(!ime.ended());
         // Not this window's control (asked for, not confirmed yet): nothing is drawn.
-        ime.started(true);
+        ime.started();
         assert!(!now(&mut ime, "가", false) && ime.text.is_empty());
         ime.ended();
         // Control ends while composing: dropped, and the IME is told to give it up, once.
         assert!(!ime.settle(true));
-        ime.started(true);
+        ime.started();
         now(&mut ime, "가", true);
         ime.pressed = Some((1, 2));
         assert!(!ime.settle(true) && ime.text == "가");
@@ -394,7 +367,7 @@ mod tests {
         assert!(!ime.settle(false));
         // The composition drawn ends: drawn anew without it.
         ime.settle(true);
-        ime.started(true);
+        ime.started();
         now(&mut ime, "가", true);
         assert!(ime.ended() && ime.text.is_empty());
     }
@@ -450,11 +423,11 @@ mod tests {
         End,
         /// A key or a press, as `ctl::input` passes it on in control.
         Key(&'static str),
-        /// Control taken (ctrl+], the header's button) and confirmed at the next tick, and handed back (the timer
-        /// then sees it, `settle`).
+        /// Control taken (ctrl+], the header's button: a composition going on is given up at once, `took`) and
+        /// confirmed at the next tick, and handed back (the timer then sees it, `settle`).
         Take,
         Leave,
-        /// The timer, between messages of different keys (never between an IME's end and its result).
+        /// The timer.
         Tick,
     }
 
@@ -464,13 +437,13 @@ mod tests {
         let (mut sent, mut cancel) = (vec![], 0);
         for m in msgs {
             match *m {
-                Got::Start => ime.started(*on),
+                Got::Start => ime.started(),
                 Got::Comp(result, now) => sent.extend(ime.composed(result.map(String::from), now.map(String::from), *on, *on).0),
                 Got::End => _ = ime.ended(),
                 Got::Key(k) => sent.extend(on.then(|| format!("<{k}>"))),
                 Got::Take => {
                     (*on, _) = (true, ime.took());
-                    cancel += ime.settle(true) as usize;
+                    cancel += std::mem::take(&mut ime.give_up) as usize + ime.settle(true) as usize;
                 }
                 Got::Leave => (*on, cancel) = (false, cancel + ime.settle(false) as usize),
                 Got::Tick => cancel += ime.settle(*on) as usize,
@@ -508,54 +481,29 @@ mod tests {
     }
 
     #[test]
-    fn what_the_ime_commits_goes_on_only_for_a_composition_begun_in_this_control() {
+    fn what_the_ime_commits_goes_on_in_control_and_a_composition_going_on_when_it_is_taken_is_given_up() {
         use Got::*;
+        // Handed back with one going on: the IME is told to give it up (at the next tick). Taken again before it
+        // did: told again, at once. It gave it up: the next composition goes on.
         let (mut ime, mut on) = (Ime::default(), false);
-        // Handed back with it going on: the IME is told to give it up. It did not, control is taken again at
-        // once: what it commits now is of the control before, and does not go on, however soon control came back,
-        // and whatever was read meanwhile (not read: as it was).
         assert_eq!(run(&mut ime, &mut on, &[Take, Start, Comp(None, Some("가")), Leave]), (vec![], 1));
-        assert_eq!(run(&mut ime, &mut on, &[Take, Comp(None, None), Comp(Some("가"), None), Comp(Some("각"), Some("")), End]).0, Vec::<String>::new());
-        // The next composition is this control's.
-        assert_eq!(run(&mut ime, &mut on, &[Start, Comp(Some("한"), Some("")), End]).0, ["한"]);
-        // Begun outside any control (typed before control was taken, the press that took it committed it): not.
-        let msgs = [Start, Comp(None, Some("ㅎ")), Take, Comp(Some("하"), Some("")), End];
-        assert_eq!(sent(&msgs), Vec::<String>::new());
-        // A result that comes alone, with no composition (some IMEs, the emoji panel), is this control's, also
-        // after a composition of the control before ended.
-        assert_eq!(sent(&[Take, Start, Comp(Some("한"), Some("")), End, Leave, Take, Comp(Some("글"), None), Key("enter")]), ["한", "글", "<enter>"]);
-        // Committed after its end (Microsoft's Korean IME): judged by the composition it came from, of this control
-        // (b) or of none; a result after that one is alone, and of this control (a).
-        assert_eq!(sent(&[Take, Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Key("enter")]), ["가", "<enter>"]);
-        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some("겨 "), None), Start, Comp(Some("나"), Some("")), End]), ["나"]);
-        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some("겨"), Some("")), Comp(Some("😀"), None)]), ["😀"]);
-        // (e) A syllable committed while watching, the composition going on into control, its last one after its end.
-        let msgs = [Start, Comp(None, Some("아")), Comp(Some("안"), Some("ㄴ")), Take, Comp(None, Some("녀")), End, Comp(Some("녕"), Some("")), Comp(Some("다"), None)];
-        assert_eq!(sent(&msgs), ["다"]);
-        // Committed, then ended (most IMEs), then one alone: this control's.
-        assert_eq!(sent(&[Take, Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), ["가", "나"]);
-        // A result after its end that could not be read (empty) is that composition's all the same: the next is alone.
-        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some(""), None), Comp(Some("😀"), None)]), ["😀"]);
-        // Begun and ended while watching (its result went by then), control taken: what comes alone now is this
-        // control's.
-        assert_eq!(sent(&[Start, Comp(None, Some("가")), Comp(Some("가"), Some("")), End, Take, Comp(Some("나"), None)]), ["나"]);
-        assert_eq!(sent(&[Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Take, Comp(Some("나"), None)]), ["나"]);
-        // (d) Begun while watching and going on when control is taken: the IME is told to give it up, once (also
-        // at the ticks after); its end (with no result) is forgotten at the next tick, so what comes alone after is
-        // this control's.
+        assert_eq!(run(&mut ime, &mut on, &[Take, End, Start, Comp(Some("한"), Some("")), End]), (vec!["한".into()], 1));
+        // Begun while watching and going on when control is taken (the header's button): given up at once, so what
+        // comes alone right after, before any tick, goes on (the emoji panel).
         let (mut ime, mut on) = (Ime::default(), false);
-        assert_eq!(run(&mut ime, &mut on, &[Start, Comp(None, Some("ㄱ")), Take, Tick, Tick]), (vec![], 1));
-        assert_eq!(run(&mut ime, &mut on, &[End, Tick, Comp(Some("😀"), None), Comp(Some("😀"), None)]), (vec!["😀".into(), "😀".into()], 0));
-        // The IME did not give it up (the call failed): what it commits of it is still dropped, and what the person
-        // types into it, until it ends; after that, their own.
-        let msgs = [Start, Comp(None, Some("ㄱ")), Take, Tick, Comp(Some("가"), Some("ㄴ")), Comp(Some("나"), Some("")), End, Tick, Start, Comp(Some("다"), Some("")), End];
-        assert_eq!(run(&mut Ime::default(), &mut false, &msgs), (vec!["다".into()], 1));
+        assert_eq!(run(&mut ime, &mut on, &[Start, Comp(None, Some("ㄱ")), Take, End, Comp(Some("😀"), None), Tick]), (vec!["😀".into()], 1));
+        // Committed by the key that took control (ctrl+]: the IME commits before the key): it came while watching,
+        // nothing is left to give up, what comes next goes on.
+        assert_eq!(run(&mut Ime::default(), &mut false, &[Start, Comp(Some("하"), Some("")), End, Take, Comp(Some("나"), None)]), (vec!["나".into()], 0));
+        // Known: the IME did not give it up (the call failed): what it commits of it goes on, what the person typed
+        // while watching.
+        assert_eq!(run(&mut Ime::default(), &mut false, &[Start, Comp(None, Some("겨")), Take, Comp(Some("겨"), Some("")), End]), (vec!["겨".into()], 1));
+        // In control: a result before its composition's end (most IMEs), after it (Microsoft's Korean IME), alone.
+        assert_eq!(sent(&[Take, Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), ["가", "나"]);
+        assert_eq!(sent(&[Take, Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Key("enter")]), ["가", "<enter>"]);
+        assert_eq!(sent(&[Take, Start, Comp(Some("한"), Some("")), End, Leave, Take, Comp(Some("글"), None), Key("enter")]), ["한", "글", "<enter>"]);
         // Not in control: nothing goes on, a composition's or one alone.
         assert_eq!(sent(&[Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), Vec::<String>::new());
-        // Each control has a number of its own.
-        let before = ime.control;
-        ime.took();
-        assert_ne!(ime.control, before);
     }
 
     #[test]
