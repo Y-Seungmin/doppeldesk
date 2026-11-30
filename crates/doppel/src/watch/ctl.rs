@@ -189,13 +189,14 @@ pub(super) fn capture_lost(s: &mut State) -> bool {
 }
 
 /// The person leaves control: the desktop is handed back to the agent with the next thing sent. What they typed
-/// and the IME committed before, not sent yet (a batch before still waits for its answer), goes with it: the
-/// hand-back goes with the last of the input, and the guest runs a batch's input before its hand-back.
+/// and was not sent yet (a batch before still waits for its answer) is dropped, as `doppel view` drops it: input
+/// does not outlive the control it was typed in. The status line says so.
 fn leave(ctl: &mut Ctl) {
     ctl.on = false;
     ctl.say.turn(false);
+    let dropped = !std::mem::take(&mut ctl.pending).is_empty();
     let_go(ctl);
-    ctl.problem = None;
+    ctl.problem = dropped.then(|| W::UnsentDropped.s().into());
 }
 
 /// The press that is held is one no more, and the mouse it took (`SetCapture`) is let go of with it: its
@@ -357,7 +358,10 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 // the session asks, nothing is answered and the window is drawn anew with what it does ask.
                 let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
                 let fresh = here.as_ref().and_then(|(d, session)| read_hold(d, *session));
-                if s.ctl.hold_of == here && done_answers(Some(&shown), fresh.as_ref()) {
+                if !may_take(&s.ctl) {
+                    // (A hand-back still on its way would be overwritten, as by taking control again.)
+                    s.ctl.problem = Some(W::HandBackOnItsWay.s().into());
+                } else if s.ctl.hold_of == here && done_answers(Some(&shown), fresh.as_ref()) {
                     s.ctl.say.release = true;
                     s.ctl.pending_for = here;
                 } else {
@@ -554,10 +558,7 @@ pub(super) fn control_tick(s: &mut State) -> bool {
         s.ctl.say.release = false;
     }
     if !s.ctl.on {
-        // (What was typed before a hand-back goes with it: `leave`.)
-        if !s.ctl.say.release {
-            s.ctl.pending.clear();
-        }
+        s.ctl.pending.clear();
         // Nothing half done is carried into the next control (of this session or another): a part of a wheel
         // notch, half a character, a click waiting for its second press, a button still held down (its
         // release would be a click at the place it was pressed, on whatever is controlled by then).
@@ -706,12 +707,16 @@ mod tests {
     }
 
     #[test]
-    fn what_was_typed_before_the_hand_back_goes_with_it() {
+    fn what_was_not_sent_is_dropped_with_the_hand_back_and_said() {
+        let mut ctl = Ctl { on: true, ..Default::default() };
+        ctl.say.acked = true;
+        leave(&mut ctl);
+        assert!(!ctl.on && ctl.say.release && ctl.problem.is_none(), "nothing dropped: nothing said");
         let mut ctl = Ctl { on: true, ..Default::default() };
         ctl.say.acked = true;
         ctl.pending = vec![Action::TypeText { text: "가".into() }];
         leave(&mut ctl);
-        assert!(!ctl.on && ctl.say.release && ctl.pending == [Action::TypeText { text: "가".into() }]);
+        assert!(!ctl.on && ctl.say.release && ctl.pending.is_empty() && ctl.problem.as_deref() == Some(W::UnsentDropped.s()));
         // Control is not taken again until it has gone (it would take the hand-back's place).
         assert!(!may_take(&ctl));
         ctl.say.release = false;

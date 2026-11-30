@@ -141,6 +141,7 @@ words! {
     ProblemMayNotHave: "Some of your input may not have gone through. Check the screen.", "입력 일부가 실행되지 않았을 수 있음, 화면을 확인하기";
     NoScreenToControl: "There's no agent screen to control yet", "조작할 에이전트 화면이 아직 없음";
     HandBackOnItsWay: "Your hand-back is still on its way. Take control again in a moment.", "반납이 아직 가는 중이라 다시 잡지 않음, 잠시 뒤 다시 잡기";
+    UnsentDropped: "Input that hadn't been sent yet was dropped when you handed back.", "아직 안 보낸 입력은 반납하면서 버림";
     BackToWatching: "The session changed or ended, so you're back to watching.", "조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴";
     Working: "Working", "작업 중";
     Idle: "Idle", "대기 중";

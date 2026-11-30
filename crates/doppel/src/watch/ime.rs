@@ -150,7 +150,8 @@ pub(super) fn composing(hwnd: HWND, lp: LPARAM) -> Option<String> {
     read(hwnd, GCS_COMPSTR)
 }
 
-/// What the IME committed with a `WM_IME_COMPOSITION` (`lp`): when it says it did, and it could be read.
+/// What the IME committed with a `WM_IME_COMPOSITION` (`lp`), when it says it did: empty where it could not be
+/// read (a result came all the same: `Ime::composed` judges whose).
 pub(super) fn committed(hwnd: HWND, lp: LPARAM) -> Option<String> {
     if !carries(lp, GCS_RESULTSTR) {
         return None;
@@ -161,9 +162,9 @@ pub(super) fn committed(hwnd: HWND, lp: LPARAM) -> Option<String> {
     if let Ok(t) = std::env::var("DOPPEL_TEST_COMMITTED") {
         thread_local! { static NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
         let n = NEXT.with(|n| n.replace(n.get() + 1));
-        return t.split('|').nth(n).map(str::to_string);
+        return Some(t.split('|').nth(n).unwrap_or_default().to_string());
     }
-    read(hwnd, GCS_RESULTSTR)
+    Some(read(hwnd, GCS_RESULTSTR).unwrap_or_default())
 }
 
 /// One of the strings of this window's IME context (`what`): None when it could not be read (no context, an
@@ -240,6 +241,13 @@ pub(super) fn ink_on((r, g, b): Rgb) -> Rgb {
 /// as Windows and browsers set a line of it, and as high as their caret.
 const LINE: f32 = 2724.0 / 2048.0;
 
+/// Where the ground of the caret `c`'s line is read (agent desktop pixels), in a picture made `by` (across, down)
+/// as small as the desktop: two of its pixels right of the caret, one below the caret's top.
+fn ground_beside(c: [i32; 4], by: (f64, f64)) -> (i32, i32) {
+    let step = |by: f64| (1.0 / by.clamp(0.01, 1.0)).ceil() as i32;
+    (c[2].saturating_add(2 * step(by.0)), c[1].saturating_add(step(by.1)))
+}
+
 /// The ink of letters whose pixels show `p` on `back` in a picture made smaller than the desktop (their strokes
 /// thinner than its pixels there, mixed with the ground): as far from the ground as it goes, the same way.
 fn full(p: Rgb, back: Rgb) -> Rgb {
@@ -297,11 +305,12 @@ pub(super) fn draw(canvas: &Canvas, wic: &IWICImagingFactory, (text, colour): (&
             let font = Font::typed(high as f32 / LINE);
             let wide = canvas.width_on_desktop(text, font).saturating_add(1);
             let (a, z) = (spot((c[0] as f64, c[1] as f64)), spot((c[0] as f64 + wide as f64, c[3] as f64)));
-            // The line's own ground, a little right of the caret near its top (where letters seldom reach).
-            let back = ground((c[2].saturating_add(2), c[1].saturating_add(1))).unwrap_or(look::WHITE);
+            let by = (f.w as f64 / part[2].max(1) as f64, f.h as f64 / part[3].max(1) as f64);
+            // The line's own ground, right of the caret near its top (where letters seldom reach): two pixels of the
+            // picture away from it, not one the caret is mixed into where the picture is smaller than the desktop.
+            let back = ground(ground_beside(c, by)).unwrap_or(look::WHITE);
             // In the colour of the letters before it on the line, as it will be once committed; in a picture made
             // smaller than the desktop that is lighter than their ink, which then is as strong as it goes.
-            let by = (f.w as f64 / part[2].max(1) as f64, f.h as f64 / part[3].max(1) as f64);
             let ink = ink_beside(&ground, c, back).map(|p| if by.0 < 1.0 { full(p, back) } else { p }).unwrap_or(ink_on(back));
             canvas.text_as_pictured(wic, [a.0 as f32, a.1 as f32, z.0 as f32, z.1 as f32], (wide, high as u32), by, (text, font), (ink, back));
             let r = RECT { left: near(a.0), top: near(a.1), right: near(z.0), bottom: near(z.1) };
@@ -495,6 +504,12 @@ mod tests {
         assert_eq!(sent(&msgs), ["다"]);
         // Committed, then ended (most IMEs), then one alone: this control's.
         assert_eq!(sent(&[Take, Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), ["가", "나"]);
+        // A result after its end that could not be read (empty) is that composition's all the same: the next is alone.
+        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some(""), None), Comp(Some("😀"), None)]), ["😀"]);
+        // Begun and ended while watching (its result went by then), control taken: what comes alone now is this
+        // control's.
+        assert_eq!(sent(&[Start, Comp(None, Some("가")), Comp(Some("가"), Some("")), End, Take, Comp(Some("나"), None)]), ["나"]);
+        assert_eq!(sent(&[Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Take, Comp(Some("나"), None)]), ["나"]);
         // (d) Known: begun while watching, given up after control was taken (no result): the next one alone is taken
         // for its result, once.
         assert_eq!(sent(&[Start, Comp(None, Some("가")), Take, End, Comp(Some("😀"), None), Comp(Some("😀"), None)]), ["😀"]);
@@ -576,6 +591,11 @@ mod tests {
         assert_eq!(ink_on((0x1e, 0x1e, 0x1e)), (0xf2, 0xf2, 0xf2));
         // A box of Malgun Gothic 16 pt (21.3 pixels a em) has a caret 28 to 29 high: a line of it.
         assert!((28.4 / LINE - 21.35).abs() < 0.01);
+        // The line's ground: two of the picture's pixels right of the caret (at a third of the desktop's size, a
+        // pixel of it is three of the desktop's), one below its top.
+        assert_eq!(ground_beside([100, 10, 101, 38], (1.0, 1.0)), (103, 11));
+        assert_eq!(ground_beside([100, 10, 101, 38], (0.345, 0.345)), (107, 13));
+        assert_eq!(ground_beside([100, 10, 101, 38], (2.0, 0.0)), (103, 110), "never more than the desktop's own, never less than one");
         // Letters in a picture made smaller: as strong as they go, the same way from the ground.
         let white = (255, 255, 255);
         assert_eq!(full((90, 90, 90), white), (0, 0, 0));

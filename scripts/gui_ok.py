@@ -12,9 +12,10 @@ class LASTINPUTINFO(ctypes.Structure):
 
 
 def idle_seconds():
+    """Seconds since the person's last input; None when Windows could not be asked."""
     li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
-        return 0.0
+        return None
     ctypes.windll.kernel32.GetTickCount.restype = w.DWORD
     return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000
 
@@ -54,7 +55,8 @@ def main(argv):
     open_ = watches()
     saver = screensaver()
     idle = idle_seconds()
-    why = [r for r, bad in (("you used the PC %.0f s ago (less than %.0f)" % (idle, need), idle < need),
+    why = [r for r, bad in (("when you last used the PC could not be asked", idle is None),
+                            ("you used the PC %.0f s ago (less than %.0f)" % (idle or 0, need), idle is not None and idle < need),
                             ("the screensaver runs", screen and saver),
                             ("whether a screensaver runs could not be asked", screen and saver is None),
                             ("the processes could not be listed", open_ is None),
