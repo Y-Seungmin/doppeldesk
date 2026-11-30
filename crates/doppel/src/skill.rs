@@ -45,19 +45,16 @@ fn target(dir: &Path) -> PathBuf {
 
 /// Put the skill in DIR/doppeldesk/SKILL.md only when nothing is there by that name (the tray's line, the user's
 /// decision 2026-11-30): a skill that is there, of any version, is left alone, and so is anything else of that name, a
-/// symbolic link (also one that points nowhere) or a folder. Returns the file it made. (`doppel skill install`
-/// writes over one that is there.)
+/// symbolic link (also one that points nowhere) or a folder. Returns the file it made. A write that fails leaves what
+/// it wrote: not removed by its name (by then that name may be another file's); the tray then says it is not this
+/// version's, and `doppel skill install` writes over it.
 pub fn install_new(dir: &Path) -> Result<PathBuf, String> {
     let target = target(dir);
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
     // Made new or not at all: CREATE_NEW fails on whatever has that name, a link that points nowhere too, and makes
     // nothing where a link points (measured 2026-11-30: os error 80).
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-    if let Err(e) = std::io::Write::write_all(&mut file, SKILL_MD.as_bytes()) {
-        drop(file);
-        let _ = std::fs::remove_file(&target); // the file made here, half written
-        return Err(format!("{}: {e}", target.display()));
-    }
+    std::io::Write::write_all(&mut file, SKILL_MD.as_bytes()).map_err(|e| format!("{}: {e}", target.display()))?;
     Ok(target)
 }
 
