@@ -43,7 +43,12 @@ pub fn install(dir: &Path) -> Result<String, String> {
         return Ok(format!("already up to date: {}", target.display()));
     }
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
-    std::fs::write(&target, SKILL_MD).map_err(|e| format!("{}: {e}", target.display()))?;
+    // Written beside it, then put in its place: a write that fails (a full disk) leaves the file there as it was.
+    let new = target.with_extension("md.new");
+    if let Err(e) = std::fs::write(&new, SKILL_MD).and_then(|()| std::fs::rename(&new, &target)) {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("{}: {e}", target.display()));
+    }
     Ok(format!("{} {}", if before.is_some() { "updated" } else { "installed" }, target.display()))
 }
 
@@ -98,6 +103,12 @@ mod tests {
         assert_eq!(installed(&dir), Installed::Differs, "longer than this version's: not read whole, and not the same");
         assert!(install(&dir).unwrap().starts_with("updated "));
         assert_eq!(installed(&dir), Installed::Same);
+        assert!(!target(&dir).with_extension("md.new").exists(), "nothing left beside it");
+        // A write that fails leaves the file as it was (here the file beside it cannot be made: a folder is there).
+        std::fs::write(target(&dir), "changed by hand").unwrap();
+        std::fs::create_dir(target(&dir).with_extension("md.new")).unwrap();
+        assert!(install(&dir).is_err());
+        assert_eq!(std::fs::read_to_string(target(&dir)).unwrap(), "changed by hand");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
