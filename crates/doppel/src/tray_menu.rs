@@ -155,6 +155,11 @@ fn fill(menu: HMENU, items: &[Item], entries: &mut Vec<Box<Entry>>) {
 /// Show the menu at `at` (screen pixels: where the icon was clicked), owned by `owner` (which passes on
 /// WM_MEASUREITEM and WM_DRAWITEM to `measure` and `draw`), and wait until it is left. The id chosen, if any.
 pub fn show(owner: HWND, at: POINT, items: &[Item]) -> Option<usize> {
+    // One at a time: asked again while one is open (the icon's message comes in its loop), its items' data, which it
+    // still uses, must not be let go of.
+    if OPEN.with_borrow(Option::is_some) {
+        return None;
+    }
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let mut entries = Vec::new();
@@ -345,6 +350,22 @@ mod tests {
             // The item data is the entry itself: its MSAAMENUINFO is at its start.
             assert_eq!(&e.msaa as *const MSAAMENUINFO as usize, &**e as *const Entry as usize);
         }
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    fn a_menu_asked_for_while_one_is_open_is_not_opened() {
+        let menu = unsafe { CreatePopupMenu() }.unwrap();
+        let mut entries = Vec::new();
+        fill(menu, &[Item::cmd(1, None, "Open the viewer")], &mut entries);
+        let first = &*entries[0] as *const Entry as usize;
+        OPEN.set(Some(Open { entries, canvas: Canvas::new().unwrap(), k: 1.0 }));
+        assert_eq!(show(HWND::default(), POINT::default(), &[Item::cmd(2, None, "Quit")]), None);
+        // The open one's items are where they were: not let go of, not replaced.
+        assert!(OPEN.with_borrow(|o| o.as_ref().is_some_and(|o| o.entries.len() == 1 && &*o.entries[0] as *const Entry as usize == first)));
+        OPEN.set(None);
         unsafe {
             let _ = DestroyMenu(menu);
         }
