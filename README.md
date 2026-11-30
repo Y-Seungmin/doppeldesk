@@ -135,7 +135,8 @@ its agent, what it does, its backend and when it last acted (or that it waits fo
 choosing one opens the window, which follows the sessions by itself. Under them: switches for a notice when a new session starts and for
 starting the tray when Windows starts (a `doppeldesk` entry under the user's Run key), and "Install the Claude Code
 skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, into
-`~/.claude/skills`, as `doppel skill install` does). Sessions belong to the agents' MCP servers, so the tray only
+`~/.claude/skills`, as `doppel skill install` does; another version there is written over, with any changes you
+made to it). Sessions belong to the agents' MCP servers, so the tray only
 watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.

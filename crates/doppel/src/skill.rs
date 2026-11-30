@@ -38,29 +38,35 @@ fn target(dir: &Path) -> PathBuf {
 /// Write DIR/doppeldesk/SKILL.md (what `doppel skill install` does): what was done, in a line.
 pub fn install(dir: &Path) -> Result<String, String> {
     let target = target(dir);
-    let before = std::fs::read_to_string(&target).ok();
-    if before.as_deref() == Some(SKILL_MD) {
+    if installed(dir) == Installed::Same {
         return Ok(format!("already up to date: {}", target.display()));
     }
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
-    // Written beside it, in a file made new for this (never one that was there), then put in its place: a write that
-    // fails (a full disk) leaves the skill there as it was, and only the file made here is removed.
-    let new = target.with_file_name(format!("SKILL.md.{}.tmp", std::process::id()));
+    // Into the file that is there (its hard links, streams and permissions stay its own), first made as long as both
+    // texts need: a full disk fails then, before any of it is written over, and leaves it as it was. Then this text
+    // from its start, and the rest cut off. A power cut or an I/O error in the middle can leave it half written: it is
+    // the file this program puts there, the tray says it is not this version's, and installing again mends it.
     let mut made = false;
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
-        made = true;
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(file) => {
+                made = true;
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new().write(true).open(&target)?,
+            Err(e) => return Err(e),
+        };
+        file.set_len(file.metadata()?.len().max(SKILL_MD.len() as u64))?;
         std::io::Write::write_all(&mut file, SKILL_MD.as_bytes())?;
-        drop(file);
-        std::fs::rename(&new, &target)
+        file.set_len(SKILL_MD.len() as u64)
     })();
     if let Err(e) = written {
         if made {
-            let _ = std::fs::remove_file(&new);
+            let _ = std::fs::remove_file(&target); // made here: nothing of the person's is lost
         }
         return Err(format!("{}: {e}", target.display()));
     }
-    Ok(format!("{} {}", if before.is_some() { "updated" } else { "installed" }, target.display()))
+    Ok(format!("{} {}", if made { "installed" } else { "updated" }, target.display()))
 }
 
 /// Whether the skill is in DIR as this version has it (the tray's menu says so).
@@ -113,21 +119,25 @@ mod tests {
         std::fs::write(target(&dir), format!("{SKILL_MD}more")).unwrap();
         assert_eq!(installed(&dir), Installed::Differs, "longer than this version's: not read whole, and not the same");
         assert!(install(&dir).unwrap().starts_with("updated "));
-        assert_eq!(installed(&dir), Installed::Same);
-        let beside = target(&dir).with_file_name(format!("SKILL.md.{}.tmp", std::process::id()));
-        assert!(!beside.exists(), "nothing left beside it");
-        // A file of the person's beside it is not touched.
-        std::fs::write(target(&dir).with_extension("md.new"), "a copy of mine").unwrap();
-        std::fs::write(target(&dir), "changed by hand").unwrap();
+        assert_eq!(installed(&dir), Installed::Same, "cut to this version's length");
+        // Written into the file that is there: a hard link to it and a stream of it stay.
+        std::fs::write(target(&dir), "older").unwrap();
+        let (link, stream) = (dir.join("my-copy.md"), format!("{}:notes", target(&dir).display()));
+        std::fs::hard_link(target(&dir), &link).unwrap();
+        std::fs::write(&stream, "mine").unwrap();
         assert!(install(&dir).unwrap().starts_with("updated "));
-        assert_eq!(std::fs::read_to_string(target(&dir).with_extension("md.new")).unwrap(), "a copy of mine");
-        // A write that fails leaves the skill as it was, and what was there is not removed (here the file beside it
-        // cannot be made new: one of that name is there).
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), SKILL_MD);
+        assert_eq!(std::fs::read_to_string(&stream).unwrap(), "mine");
+        // A file that cannot be written (read-only) is left as it was.
         std::fs::write(target(&dir), "changed by hand").unwrap();
-        std::fs::write(&beside, "not ours").unwrap();
+        let mut perms = std::fs::metadata(target(&dir)).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(target(&dir), perms.clone()).unwrap();
         assert!(install(&dir).is_err());
         assert_eq!(std::fs::read_to_string(target(&dir)).unwrap(), "changed by hand");
-        assert_eq!(std::fs::read_to_string(&beside).unwrap(), "not ours");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(target(&dir), perms).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
