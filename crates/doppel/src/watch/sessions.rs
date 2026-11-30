@@ -82,6 +82,13 @@ fn keeps_chosen(control: bool, on_screen: bool, age: Duration) -> bool {
     !control && !on_screen && age < CHOSEN_WAITS
 }
 
+/// Whether the session on screen is heard from: its guest beats (`beats`) and it runs (`runs`: in `State::running`; a
+/// Sandbox's guest goes on beating when only the host's server ended). Not heard from, it stays with its last
+/// picture, said to be disconnected, and no new picture of it is taken.
+fn heard(beats: bool, runs: bool) -> bool {
+    beats && runs
+}
+
 /// The folders of the sessions found that run (`tray::running`: what the tray lists, a hidden desktop's and a
 /// Sandbox's alike). Made with each beat, the only place this window looks at processes (`State::running`).
 fn running_of(sources: &[Source]) -> Vec<PathBuf> {
@@ -143,14 +150,14 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // Still there, but its guest does not beat: the picture is the last one it sent. (A session that does
         // not name itself is of a helper from before the beat: never said to be lost.)
         if let Some((_, d, l)) = s.shown.as_ref().filter(|(_, _, l)| l.session != 0) {
-            let (lost, back) = hearing(s.lost, beating(d, l.session), now);
+            let (lost, back) = hearing(s.lost, heard(beating(d, l.session), s.running.contains(d)), now);
             changed |= lost != s.lost;
             s.lost = lost;
             if back {
                 s.back = Some(now);
             }
         }
-        quiet = !s.ctl.on && s.shown.as_ref().is_none_or(|(_, d, l)| !s.sources.iter().any(|x| x.dir == *d) || !beating(d, l.session));
+        quiet = !s.ctl.on && s.shown.as_ref().is_none_or(|(_, d, l)| !s.sources.iter().any(|x| x.dir == *d) || !heard(beating(d, l.session), s.running.contains(d)));
         if quiet {
             s.sources.sort_by_key(|x| asking(&x.dir));
         }
@@ -193,6 +200,9 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         let kept = current_alive && Some(&dir) != current.as_ref();
         if began && !comes_on(s.running.contains(&dir), wanted, handing_back, kept, l.key() != seen_frame, quiet, || beating(&dir, l.session)) {
             continue;
+        }
+        if !began && !s.running.contains(&dir) {
+            continue; // the session on screen whose server ended: its last picture stays (`heard`)
         }
         if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
             continue; // read before and refused (too big, not a JPEG): not read again
@@ -498,6 +508,25 @@ mod tests {
         refresh(&mut sources, &local, true);
         let running = running_of(&sources);
         assert!(running.contains(&hidden) && running.contains(&mailbox) && !running.contains(&gone), "{running:?}");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn the_session_on_screen_is_disconnected_when_only_its_server_ended() {
+        let local = std::env::temp_dir().join(format!("doppel-heard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local);
+        // A Sandbox on screen: its guest goes on beating (session 7), its host's `doppel mcp` ended.
+        let mailbox = session_at(&local, true, ended_pid());
+        std::fs::write(mailbox.join(doppel_proto::GUEST_ALIVE_NAME), r#"{"session":7}"#).unwrap();
+        let mut sources = Vec::new();
+        refresh(&mut sources, &local, true);
+        assert!(beating(&mailbox, 7));
+        assert!(!heard(beating(&mailbox, 7), running_of(&sources).contains(&mailbox)), "said to be disconnected, no new picture taken");
+        // Its server running: heard from.
+        std::fs::write(local.join("sandbox").join(doppel_proto::SERVER_PID_NAME), std::process::id().to_string()).unwrap();
+        assert!(heard(beating(&mailbox, 7), running_of(&sources).contains(&mailbox)));
+        // Its guest silent, server or not: not heard from (as before).
+        assert!(!heard(beating(&mailbox, 8), true));
         let _ = std::fs::remove_dir_all(&local);
     }
 
