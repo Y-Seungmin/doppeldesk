@@ -1012,6 +1012,42 @@ mod tests {
     }
 }
 
+/// Two sessions to show in the menu by hand: Claude Code working, Codex quiet for 24 minutes.
+#[cfg(test)]
+fn sample_sessions() -> [Session; 2] {
+    let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex"));
+    let session = |(agent, colour): &mut (String, (u8, u8, u8)), idle| Session { dir: PathBuf::from(&*agent), backend: W::HiddenDesktop.s(), agent: std::mem::take(agent), colour: *colour, idle, named: true, ready: SystemTime::UNIX_EPOCH, hold: None };
+    [session(&mut busy, Some(1_000)), session(&mut quiet, Some(24 * 60_000))]
+}
+
+/// `cargo test menu_live -- --ignored` opens the real menu (with `sample_sessions`) near the lower right corner of
+/// the screen it runs on, owned by a window of its own, and prints what was chosen: for a person, or an agent on a
+/// desktop of its own, to look at and work it (DOPPEL_TEST_LANG=en for English). It changes nothing.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn menu_live() {
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXSCREEN, SM_CYSCREEN};
+    unsafe extern "system" fn owner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_MEASUREITEM if crate::tray_menu::measure(lp) => LRESULT(1),
+            WM_DRAWITEM if crate::tray_menu::draw(lp) => LRESULT(1),
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(None).unwrap();
+        let wc = WNDCLASSW { lpfnWndProc: Some(owner), hInstance: instance.into(), lpszClassName: w!("DoppeldeskMenuTest"), ..Default::default() };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(Default::default(), w!("DoppeldeskMenuTest"), w!("doppeldesk menu test"), Default::default(), 0, 0, 0, 0, None, None, Some(instance.into()), None).unwrap();
+        // The primary screen's size in its own pixels (the process is per-monitor aware).
+        let at = POINT { x: windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_CXSCREEN) - 60, y: windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_CYSCREEN) - 60 };
+        println!("chosen: {:?}", crate::tray_menu::show(hwnd, at, &menu_items(&sample_sessions(), Some(Installed::Differs))));
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 /// `DOPPEL_MENU_PICTURES=<folder> cargo test menu_preview -- --ignored` draws the menu with two sessions, the
 /// first lit, and its language menu, at 100 % and 150 %, as BMP files for a person to look at (no window, nothing
 /// on a screen; DOPPEL_TEST_LANG=en for English).
@@ -1020,10 +1056,7 @@ mod tests {
 #[ignore]
 fn menu_preview() {
     let Some(folder) = std::env::var_os("DOPPEL_MENU_PICTURES").map(PathBuf::from) else { return };
-    let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex"));
-    let session = |(agent, colour): &mut (String, (u8, u8, u8)), idle| Session { dir: PathBuf::from(&*agent), backend: W::HiddenDesktop.s(), agent: std::mem::take(agent), colour: *colour, idle, named: true, ready: SystemTime::UNIX_EPOCH, hold: None };
-    let sessions = [session(&mut busy, Some(1_000)), session(&mut quiet, Some(24 * 60_000))];
-    let items = menu_items(&sessions, Some(Installed::Differs));
+    let items = menu_items(&sample_sessions(), Some(Installed::Differs));
     let lang = if crate::text::lang() == Lang::Ko { "ko" } else { "en" };
     let more = items.iter().find_map(|i| match i { Item::Cmd { more, .. } if !more.is_empty() => Some(more.clone()), _ => None }).unwrap();
     for (k, size) in [(1.0, "100"), (1.5, "150")] {
