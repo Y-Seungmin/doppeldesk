@@ -48,14 +48,14 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
 /// it meets one of the same; the tray and the viewer give the same list the same colours. A client that gives no
 /// name is one more agent ("Agent"), of the first colour of `OTHERS`.
 pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
-    let client = shown_name(client);
-    let c = client.trim().to_lowercase();
     // The place in OTHERS another agent's name falls on (a client with no name: the first).
     let own = |s: &str| if s.is_empty() { 0 } else { s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % OTHERS.len() };
-    // Who an agent is: a named one by its place in FIXED, another one by what its client calls itself.
-    let who = |c: &str| FIXED.iter().position(|(is, _, _)| *is == c).ok_or_else(|| c.to_string());
-    let me = who(&c);
-    let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| who(&shown_name(x).trim().to_lowercase())).collect();
+    // Who an agent is: a named one by its place in FIXED, for the whole name its client gives as it gives it (not as it
+    // is shown: "open\0code" is not OpenCode); another one by that name as it is shown.
+    let who = |raw: &str| FIXED.iter().position(|(is, _, _)| *is == raw.to_lowercase()).ok_or_else(|| shown_name(raw).trim().to_lowercase());
+    let me = who(client);
+    let client = shown_name(client);
+    let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| who(x)).collect();
     running.push(me.clone());
     running.sort(); // Ok (named) before Err (other); each by place or name
     running.dedup();
@@ -192,6 +192,9 @@ mod tests {
         for (client, name) in [("antigravity-client", "Antigravity"), ("opencode", "OpenCode"), ("hermes-agent", "Hermes"), ("Cursor", "Cursor"), ("codex-mcp-client", "Codex")] {
             assert_eq!(agent_style(client).0, name, "{client}");
         }
+        // A name that is shown as OpenCode's (a control character left out) is not OpenCode.
+        assert_eq!(agent_style("open\u{0}code").0, "opencode");
+        assert_ne!(agent_style("open\u{0}code").1, agent_style("opencode").1);
         // A tool whose name only begins with OpenCode's is not OpenCode: both running are told apart.
         let both = ["opencode".to_string(), "opencode-helper-cli".to_string()];
         assert_eq!(style_among(&both[1], &both).0, "opencode-helper");
