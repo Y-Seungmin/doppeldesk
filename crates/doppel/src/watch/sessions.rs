@@ -83,12 +83,13 @@ fn running_of(sources: &[Source]) -> Vec<PathBuf> {
 }
 
 /// Whether a session not on screen (another folder than the one shown, or the same one started again) comes on
-/// screen in this look: the one way a session does. Never one that does not run (`runs`: in `State::running`); then
-/// while the one on screen is not kept (`kept`: `stays`), with a picture not read before (`news`), or on an empty
-/// screen (`quiet`) when its guest beats (`beats`: looked at only then). The session on screen does not come this
-/// way: it is heard from while its guest beats, as on main (`hearing`).
-fn comes_on(runs: bool, kept: bool, news: bool, quiet: bool, beats: impl FnOnce() -> bool) -> bool {
-    runs && !kept && (news || (quiet && beats()))
+/// screen in this look: the one way a session does. While the one on screen is not kept (`kept`: `stays`), with a
+/// picture not read before (`news`), or on an empty screen (`quiet`) when its guest beats (`beats`); and only when it
+/// runs (`runs`: `tray::running`, looked at then, last: not the list made once a second, in which a server that just
+/// ended still runs). The session on screen does not come this way: it is heard from while its guest beats, as on
+/// main (`hearing`).
+fn comes_on(kept: bool, news: bool, quiet: bool, beats: impl FnOnce() -> bool, runs: impl FnOnce() -> bool) -> bool {
+    !kept && (news || (quiet && beats())) && runs()
 }
 
 /// Beat, pick up new frames and actions, advance the pointer. True when the window needs repainting.
@@ -153,7 +154,7 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // Another session than the one on screen (or the same folder started again): it comes on screen only this way.
         let began = s.shown.as_ref().is_none_or(|(_, d, shown)| *d != dir || shown.session != l.session);
         let kept = current_alive && Some(&dir) != current.as_ref();
-        if began && !comes_on(s.running.contains(&dir), kept, l.key() != seen_frame, quiet, || beating(&dir, l.session)) {
+        if began && !comes_on(kept, l.key() != seen_frame, quiet, || beating(&dir, l.session), || crate::tray::running(&name, &dir)) {
             continue;
         }
         if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
@@ -369,18 +370,22 @@ mod tests {
 
     #[test]
     fn a_session_comes_on_screen_only_while_it_runs() {
-        let beats = || true;
+        let (beats, runs, ended) = (|| true, || true, || false);
         // The review's case: A on screen went away (the screen is empty); B, a Sandbox whose server ended, left a
         // picture not read before (its guest may still beat): not taken. Running, it is.
-        assert!(!comes_on(false, false, true, true, beats));
-        assert!(comes_on(true, false, true, true, beats));
+        assert!(!comes_on(false, true, true, beats, ended));
+        assert!(comes_on(false, true, true, beats, runs));
         // Not running: not by news either.
-        assert!(!comes_on(false, false, true, false, beats));
+        assert!(!comes_on(false, true, false, beats, ended));
         // Running: an old picture only on an empty screen while its guest beats (asked only then); news unless the
         // one on screen is kept.
-        assert!(comes_on(true, false, false, true, beats) && !comes_on(true, false, false, true, || false));
-        assert!(!comes_on(true, false, false, false, || unreachable!()));
-        assert!(!comes_on(true, true, true, false, beats));
+        assert!(comes_on(false, false, true, beats, runs) && !comes_on(false, false, true, || false, runs));
+        assert!(!comes_on(false, false, false, || unreachable!(), runs));
+        assert!(!comes_on(true, true, false, beats, runs));
+        // Its server is looked at only when it would come on (each look is a process looked up): not while the one on
+        // screen is kept, nor with nothing new.
+        assert!(!comes_on(true, true, true, beats, || unreachable!()));
+        assert!(!comes_on(false, false, false, || false, || unreachable!()));
     }
 
     /// A session's folders under `local` as a doppel server leaves them: a mailbox with its view file, `ready.json` and
