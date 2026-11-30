@@ -613,8 +613,9 @@ impl Canvas {
     /// False when it could not be drawn.
     pub fn text_as_pictured(&self, wic: &IWICImagingFactory, over: [f32; 4], ((w, h), at): ((u32, u32), (f32, f32)), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> bool {
         let Some(t) = &self.target else { return false };
-        // (A line of an app is never as large as this: nothing larger is made.)
-        if !(1..=4096).contains(&w) || !(1..=512).contains(&h) || !over.iter().chain([&(by.0 as f32), &(by.1 as f32)]).all(|v| v.is_finite()) {
+        // (A line of an app is never as large as this, with what lies before it to a pixel of the picture: nothing
+        // larger is made.)
+        if !(1..=4096).contains(&w) || !(1..=1024).contains(&h) || !over.iter().chain([&(by.0 as f32), &(by.1 as f32)]).all(|v| v.is_finite()) {
             return false;
         }
         let Ok((pixels, sw, sh)) = self.pictured(wic, ((w, h), at), by, (s, font), (c, back)) else { return false };

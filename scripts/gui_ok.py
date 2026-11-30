@@ -45,7 +45,11 @@ def main(argv):
     need, screen = 60.0, False
     while argv[:1] in (["--idle"], ["--screen"]):
         if argv[0] == "--idle":
-            need, argv = float(argv[1]), argv[2:]
+            try:
+                need, argv = float(argv[1]), argv[2:]
+            except (IndexError, ValueError):  # no number of seconds after it
+                print(__doc__)
+                return 2
         else:
             screen, argv = True, argv[1:]
     if argv[:1] != ["--"] or len(argv) < 2 or not math.isfinite(need) or need < 0:
