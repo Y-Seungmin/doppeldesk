@@ -48,7 +48,9 @@ AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트
   정보, 실행). 받은 파일을 확인하려면 그 해시를 릴리스의 `.sha256` 파일 첫 칸과 비교하세요(소문자로 되어 있고,
   PowerShell의 `-eq`는 대소문자를 가리지 않음). zip 경로가 `$z`에 있으면
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]`이 맞는 파일에서
-  `True`를 냅니다.
+  `True`를 냅니다(`install.ps1`은 이것을 스스로 확인합니다). 이 저장소가 공개된 동안 만든 릴리스에는 GitHub 빌드 출처
+  증명(attestation)도 붙어서, zip이 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
+  `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
   에이전트의 클릭과 키를 무시할 수 있습니다. 한 창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
   PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서만 해 봤고, Windows Home에서는
@@ -182,7 +184,39 @@ scripts/tray.py          트레이 아이콘: 메뉴, 클릭하면 viewer 열기
 scripts/viewers_both.py  한 세션에 두 종류의 viewer 여러 개
 scripts/mcp_dialog.py    MCP로 조작하는 다른 이름으로 저장 대화상자
 scripts/soak.py          섞인 동작 N개, 누수 지켜보기
+scripts/install_test.ps1 install.ps1: PATH 편집, 그리고 릴리스 zip에서 설치(사용자의 것은 건드리지 않음)
 ```
+
+## 설치
+
+PowerShell에서, 사용자 권한으로(관리자 권한 없이):
+
+```
+irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
+```
+
+최신 릴리스 zip과 그 `.sha256`을 GitHub에서 받고, 둘이 맞지 않으면 멈추고, 파일을 `%LOCALAPPDATA%\Programs\doppeldesk`에
+복사한 뒤 그 폴더를 PATH에 넣습니다. Claude Code나 Codex에 등록하고 에이전트 스킬도 설치하려면 스위치를 붙여
+실행하세요:
+
+```
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
+```
+
+`-Version 0.2.1`은 릴리스를 고르고, `-Zip <file>`은 이미 받은 zip을 설치하고(그 `.sha256`이 옆에 있어야 함),
+`-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove doppeldesk`나
+`codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
+에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
+있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 그때까지 옛 doppel을
+돌리는 에이전트는 다음 세션을 새 `doppel-guest.exe`(다른 릴리스)로 시작합니다: 설치한 뒤에는 돌고 있는 에이전트를 다시
+시작하세요.
+
+폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
+심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
+것이라는 표지입니다(릴리스 zip에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
+멈춘 제거도 다시 실행하면 마저 끝납니다. 릴리스 zip을 손으로 푼 폴더에는 표지가 없습니다: 스크립트를 그 폴더에 돌리기
+전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 이 규칙들은 잘못 준 `-Dir` 같은
+실수를 막습니다. 스크립트가 도는 동안 사용자 권한으로 도는 다른 프로그램이 폴더를 바꾸는 것까지는 막지 않습니다.
 
 ## 빌드
 
