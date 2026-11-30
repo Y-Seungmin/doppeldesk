@@ -19,7 +19,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Some(other) => return Err(format!("unknown option {other:?}")),
                 None => default_dir()?,
             };
-            println!("{}", install(&dir)?);
+            let target = target(&dir);
+            let before = std::fs::read_to_string(&target).ok();
+            if before.as_deref() == Some(SKILL_MD) {
+                println!("already up to date: {}", target.display());
+                return Ok(());
+            }
+            std::fs::create_dir_all(target.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
+            std::fs::write(&target, SKILL_MD).map_err(|e| format!("{}: {e}", target.display()))?;
+            println!("{} {}", if before.is_some() { "updated" } else { "installed" }, target.display());
             Ok(())
         }
         Some(other) => Err(format!("unknown subcommand {other:?}; use `doppel skill` or `doppel skill install [--dir DIR]`")),
@@ -35,38 +43,22 @@ fn target(dir: &Path) -> PathBuf {
     dir.join("doppeldesk").join("SKILL.md")
 }
 
-/// Write DIR/doppeldesk/SKILL.md (what `doppel skill install` does): what was done, in a line.
-pub fn install(dir: &Path) -> Result<String, String> {
+/// Put the skill in DIR/doppeldesk/SKILL.md only when nothing is there by that name (the tray's line, the user's
+/// decision 2026-11-30): a skill that is there, of any version, is left alone, and so is anything else of that name, a
+/// symbolic link (also one that points nowhere) or a folder. Returns the file it made. (`doppel skill install`
+/// writes over one that is there.)
+pub fn install_new(dir: &Path) -> Result<PathBuf, String> {
     let target = target(dir);
-    if installed(dir) == Installed::Same {
-        return Ok(format!("already up to date: {}", target.display()));
-    }
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
-    // Into the file that is there (its hard links, streams and permissions stay its own), first made as long as both
-    // texts need: a full disk fails then, before any of it is written over, and leaves it as it was. Then this text
-    // from its start, and the rest cut off. A power cut or an I/O error in the middle can leave it half written: it is
-    // the file this program puts there, the tray says it is not this version's, and installing again mends it.
-    let mut made = false;
-    let written = (|| {
-        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-            Ok(file) => {
-                made = true;
-                file
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new().write(true).open(&target)?,
-            Err(e) => return Err(e),
-        };
-        file.set_len(file.metadata()?.len().max(SKILL_MD.len() as u64))?;
-        std::io::Write::write_all(&mut file, SKILL_MD.as_bytes())?;
-        file.set_len(SKILL_MD.len() as u64)
-    })();
-    if let Err(e) = written {
-        if made {
-            let _ = std::fs::remove_file(&target); // made here: nothing of the person's is lost
-        }
+    // Made new or not at all: CREATE_NEW fails on whatever has that name, a link that points nowhere too, and makes
+    // nothing where a link points (measured 2026-11-30: os error 80).
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Err(e) = std::io::Write::write_all(&mut file, SKILL_MD.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&target); // the file made here, half written
         return Err(format!("{}: {e}", target.display()));
     }
-    Ok(format!("{} {}", if made { "installed" } else { "updated" }, target.display()))
+    Ok(target)
 }
 
 /// Whether the skill is in DIR as this version has it (the tray's menu says so).
@@ -74,18 +66,21 @@ pub fn install(dir: &Path) -> Result<String, String> {
 pub enum Installed {
     No,
     Same,
-    /// There, but not this version's text (an older or newer version, or changed by hand).
+    /// There, but not this version's text (an older or newer version, changed by hand, or no file that can be read).
     Differs,
 }
 
+/// Not there only when nothing has that name: a symbolic link that points nowhere, a folder or what cannot be looked
+/// at is there (and is not the same).
 pub fn installed(dir: &Path) -> Installed {
+    if std::fs::symlink_metadata(target(dir)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Installed::No;
+    }
     // Read up to a little more than this version's skill: a bigger file is not this one, whatever it holds.
     let limit = SKILL_MD.len() as u64 + 1;
     match doppel_proto::read_capped(&target(dir), limit) {
         Ok(raw) if raw == SKILL_MD.as_bytes() => Installed::Same,
-        Ok(_) => Installed::Differs,
-        Err(_) if target(dir).exists() => Installed::Differs,
-        Err(_) => Installed::No,
+        _ => Installed::Differs,
     }
 }
 
@@ -107,37 +102,35 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_is_told_missing_the_same_or_different() {
+    fn the_tray_installs_the_skill_only_where_nothing_is() {
         let dir = std::env::temp_dir().join(format!("doppel-skill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        // None there: installed.
         assert_eq!(installed(&dir), Installed::No);
-        assert!(install(&dir).unwrap().starts_with("installed "));
+        assert_eq!(install_new(&dir).unwrap(), target(&dir));
         assert_eq!(installed(&dir), Installed::Same);
-        assert!(install(&dir).unwrap().starts_with("already up to date: "));
+        // This version's there: left as it is.
+        assert!(install_new(&dir).is_err());
+        assert_eq!(installed(&dir), Installed::Same);
+        // Another version, or changed by hand: not written.
         std::fs::write(target(&dir), "older").unwrap();
         assert_eq!(installed(&dir), Installed::Differs);
+        assert!(install_new(&dir).is_err());
+        assert_eq!(std::fs::read_to_string(target(&dir)).unwrap(), "older");
         std::fs::write(target(&dir), format!("{SKILL_MD}more")).unwrap();
         assert_eq!(installed(&dir), Installed::Differs, "longer than this version's: not read whole, and not the same");
-        assert!(install(&dir).unwrap().starts_with("updated "));
-        assert_eq!(installed(&dir), Installed::Same, "cut to this version's length");
-        // Written into the file that is there: a hard link to it and a stream of it stay.
-        std::fs::write(target(&dir), "older").unwrap();
-        let (link, stream) = (dir.join("my-copy.md"), format!("{}:notes", target(&dir).display()));
-        std::fs::hard_link(target(&dir), &link).unwrap();
-        std::fs::write(&stream, "mine").unwrap();
-        assert!(install(&dir).unwrap().starts_with("updated "));
-        assert_eq!(std::fs::read_to_string(&link).unwrap(), SKILL_MD);
-        assert_eq!(std::fs::read_to_string(&stream).unwrap(), "mine");
-        // A file that cannot be written (read-only) is left as it was.
-        std::fs::write(target(&dir), "changed by hand").unwrap();
-        let mut perms = std::fs::metadata(target(&dir)).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(target(&dir), perms.clone()).unwrap();
-        assert!(install(&dir).is_err());
-        assert_eq!(std::fs::read_to_string(target(&dir)).unwrap(), "changed by hand");
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(target(&dir), perms).unwrap();
+        // A symbolic link that points nowhere is there: not written, and nothing made where it points. (Making a
+        // link needs Developer Mode or an elevated process; without it, this part is not tried.)
+        std::fs::remove_file(target(&dir)).unwrap();
+        let elsewhere = dir.join("elsewhere.md");
+        match std::os::windows::fs::symlink_file(&elsewhere, target(&dir)) {
+            Ok(()) => {
+                assert_eq!(installed(&dir), Installed::Differs);
+                assert!(install_new(&dir).is_err());
+                assert!(!elsewhere.exists(), "nothing made where the link points");
+            }
+            Err(e) => eprintln!("no symbolic link made here ({e}): that part is not tried"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

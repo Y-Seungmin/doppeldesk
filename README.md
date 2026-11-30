@@ -134,9 +134,9 @@ while it works, light teal once it has gone quiet, and a grey outline when no ag
 its agent, what it does, its backend and when it last acted (or that it waits for you, or that you are in control);
 choosing one opens the window, which follows the sessions by itself. Under them: switches for a notice when a new session starts and for
 starting the tray when Windows starts (a `doppeldesk` entry under the user's Run key), and "Install the Claude Code
-skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, into
-`~/.claude/skills`, as `doppel skill install` does; another version there is written over, with any changes you
-made to it). Sessions belong to the agents' MCP servers, so the tray only
+skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, and
+only where no skill is there, into `~/.claude/skills`; one that is there, of another version too, it leaves as it is
+and says to run `doppel skill install`). Sessions belong to the agents' MCP servers, so the tray only
 watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
@@ -263,7 +263,8 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
-`doppel skill install --dir <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
+`doppel skill install` writes over a skill that is there, with any changes you made to it. `doppel skill install --dir
+<folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
 The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
 
 ### Other clients

@@ -62,6 +62,8 @@ words! {
     TraySkillDone: "Claude Code skill installed", "Claude Code용 스킬을 설치했음";
     TraySkillWhere: "In {path}", "{path}에 넣었음";
     TraySkillFailed: "Couldn't install the Claude Code skill", "Claude Code용 스킬을 설치하지 못했음";
+    TraySkillThere: "A Claude Code skill is there already", "Claude Code용 스킬이 이미 있음";
+    TraySkillHow: "The tray leaves it as it is. To put this version's in its place, run doppel skill install (it writes over it, changes you made included).", "트레이는 그대로 둠. 이 버전 것으로 바꾸려면 doppel skill install 을 실행(덮어써서 손으로 고친 내용도 사라짐).";
     TraySessions: "Sessions", "세션";
     SessionByPerson: "You're in control (agent paused)", "사람이 조작 중 (에이전트는 멈춤)";
     SessionWaits: "Waiting for you: {reason}", "사람을 기다림: {reason}";

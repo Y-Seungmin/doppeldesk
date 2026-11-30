@@ -393,8 +393,9 @@ fn menu_items(sessions: &[Session], skill: Option<Installed>) -> Vec<Item> {
     items.push(Item::cmd(CMD_WATCH, Some(crate::tray_menu::EYE), W::TrayOpenViewer.s()));
     items.push(checked(CMD_NOTIFY, W::TrayNotify.s(), notify_on()));
     items.push(if autostart_fits() { checked(CMD_AUTOSTART, W::TrayAutostart.s(), autostart_on()) } else { off(W::TrayAutostartTooLong.s()) });
-    // Installed only when chosen here, into Claude Code's folder only (`doppel skill install`'s); nothing to do
-    // when it is there as this version has it.
+    // Installed only when chosen here, into Claude Code's folder only, and only where none is there (the user's
+    // decision, 2026-11-30): another version's line says how to put this one's there. Nothing to do when it is there
+    // as this version has it.
     let (value, can) = match skill {
         Some(Installed::No) => (W::TraySkillNo, true),
         Some(Installed::Same) => (W::TraySkillSame, false),
@@ -440,10 +441,10 @@ fn menu(hwnd: HWND, pt: POINT) {
     }
 }
 
-/// Put the agent skill in Claude Code's skills folder (`doppel skill install`), and say in a notice how it went.
+/// Put the agent skill in Claude Code's skills folder when none is there, and say in a notice how it went.
 fn install_skill(hwnd: HWND) {
-    let (title, body, error) = match crate::skill::default_dir().and_then(|d| crate::skill::install(&d).map(|_| d.join("doppeldesk"))) {
-        Ok(folder) => (W::TraySkillDone.s().to_string(), W::TraySkillWhere.with(&[("path", &folder.display().to_string())]), false),
+    let (title, body, error) = match crate::skill::default_dir() {
+        Ok(dir) => skill_chosen(crate::skill::installed(&dir), &dir),
         Err(e) => (W::TraySkillFailed.s().to_string(), e, true),
     };
     let mut nid = base_data(hwnd);
@@ -453,6 +454,19 @@ fn install_skill(hwnd: HWND) {
     nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+/// What choosing the skill's line does in DIR (`state`: what is there): the skill is installed where none is there
+/// (`skill::install_new`); one that is there, of another version too, is left as it is, and the notice says how to
+/// put this version's there (`doppel skill install`, which writes over it). The notice: title, text, an error.
+fn skill_chosen(state: Installed, dir: &Path) -> (String, String, bool) {
+    if state != Installed::No {
+        return (W::TraySkillThere.s().to_string(), W::TraySkillHow.s().to_string(), false);
+    }
+    match crate::skill::install_new(dir) {
+        Ok(file) => (W::TraySkillDone.s().to_string(), W::TraySkillWhere.with(&[("path", &file.parent().unwrap_or(dir).display().to_string())]), false),
+        Err(e) => (W::TraySkillFailed.s().to_string(), e, true),
     }
 }
 
@@ -934,6 +948,18 @@ mod tests {
         assert_eq!(skill(Some(Installed::Same)), ("깔림".to_string(), false));
         assert_eq!(skill(Some(Installed::Differs)), ("이 버전 것과 다름".to_string(), true));
         assert_eq!(skill(None), ("안 깔림".to_string(), false));
+        // Chosen: installed where none is there; another version's is left as it is, and the notice says how.
+        let dir = std::env::temp_dir().join(format!("doppel-tray-skill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (title, _, error) = skill_chosen(crate::skill::installed(&dir), &dir);
+        assert!(title == W::TraySkillDone.s() && !error);
+        assert_eq!(crate::skill::installed(&dir), Installed::Same);
+        let file = dir.join("doppeldesk").join("SKILL.md");
+        std::fs::write(&file, "older").unwrap();
+        let (title, body, error) = skill_chosen(crate::skill::installed(&dir), &dir);
+        assert!(title == W::TraySkillThere.s() && body.contains("doppel skill install") && !error);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "older");
+        let _ = std::fs::remove_dir_all(&dir);
         let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");

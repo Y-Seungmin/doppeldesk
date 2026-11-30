@@ -127,8 +127,8 @@ doppel tray
 나옴). 메뉴는 창처럼 어둡고, 맨 위에 세션마다 에이전트, 하는 일, 백엔드, 마지막 동작이 언제였는지(또는 사용자를
 기다리는지, 사용자가 조작 중인지)가 나오며, 세션을 고르면 창이 열립니다(창은 세션을 알아서 따라감). 그 아래에 새 세션 알림과 Windows
 시작 때 트레이 켜기 스위치(사용자 Run 키 아래 `doppeldesk` 항목), 그리고 깔렸는지·이 버전 것인지가 함께 나오는 "Claude
-Code용 스킬 설치 (선택)"이 있습니다(고를 때만 `doppel skill install`처럼 `~/.claude/skills`에 설치. 다른 버전이
-있으면 덮어써서 손으로 고친 내용도 사라짐). 세션은
+Code용 스킬 설치 (선택)"이 있습니다(고를 때만, 스킬이 없을 때만 `~/.claude/skills`에 설치. 이미 있으면 다른
+버전이어도 그대로 두고 `doppel skill install`을 안내함). 세션은
 에이전트의 MCP 서버 것이라 트레이는 지켜보기만 하고 세션을 멈추지 않습니다. 에이전트가 사용자를 부르면 아이콘이 그 색을 띠고
 알림이 필요한 것을 말합니다. 새 세션 알림을 꺼 둬도 그렇습니다. Windows 11은 새 아이콘을 처음에 "숨겨진 아이콘 표시" 화살표
 뒤에 둡니다: 작업 표시줄로 끌어 놓거나, 설정 > 개인 설정 > 작업 표시줄 > 기타 시스템 트레이 아이콘에서 켜세요.
@@ -253,7 +253,8 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
-`doppel skill install --dir <folder>`는 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.
+`doppel skill install`은 이미 있는 스킬을 덮어씁니다(손으로 고친 내용도 사라짐). `doppel skill install --dir <folder>`는
+다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.
 같은 파일이 여기와 릴리스 zip의 `skills/doppeldesk/SKILL.md`입니다.
 
 ### 다른 클라이언트
