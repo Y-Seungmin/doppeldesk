@@ -588,9 +588,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()), s.ime.settle(s.ctl.on && s.ctl.say.acked))).unwrap_or((false, false, false))
                 });
                 // A composition of a control that ended: the IME gives it up too (it answers at once, so not
-                // while the state is in use).
+                // while the state is in use); told again at the next tick where it did not.
                 if given_up {
-                    ime::cancel(hwnd);
+                    if ime::cancel(hwnd) {
+                        STATE.with(|s| {
+                            if let Ok(mut s) = s.try_borrow_mut()
+                                && let Some(s) = s.as_mut()
+                            {
+                                s.ime.given_up();
+                            }
+                        });
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 if moving {

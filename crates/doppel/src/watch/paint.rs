@@ -86,12 +86,12 @@ impl Line {
 /// The status line of the window as it is now.
 pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
     let agent = s.agent.1;
-    // What the IME composes, where the agent desktop tells no caret and nothing was pressed: said here.
+    // What the IME composes, where the picture shows no caret and no press: said here.
     let composing = s.ctl.on
         && s.ctl.say.acked
         && s.lost.is_none()
         && !s.ime.text.is_empty()
-        && s.shown.as_ref().is_some_and(|(_, _, live)| ime::place(live, s.ime.pressed) == ime::Place::Status);
+        && matches!((&s.frame, &s.shown), (Some(f), Some((_, _, live))) if ime_place(s, live, f, Instant::now()) == ime::Place::Status);
     let (dot, ink, word, said) = match (&s.shown, &s.action) {
         (None, _) => (look::DIM, look::FG, W::Idle.s(), String::new()),
         _ if s.lost.is_some() => (look::AMBER, look::AMBER, W::Lost.s(), W::LostSaid.s().to_string()),
@@ -113,6 +113,24 @@ pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
         _ => (W::NothingDoneYet.s().to_string(), None),
     };
     Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_text), held: s.ctl.on, composing }
+}
+
+/// What the camera looks at on the agent desktop (x, y, w, h), and whether it films it: without a camera (a
+/// session from before the guest told its desktop's size), what the frame has.
+fn camera(s: &State, live: &Live, desk_px: (i32, i32), now: Instant) -> (bool, [f64; 4]) {
+    let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
+    (filmed, if filmed { s.cam.view(now) } else { part_shown(live, desk_px).map(f64::from) })
+}
+
+/// Where what the IME composes goes (`ime::place`), by the part of the agent desktop the picture shows: what the
+/// camera looks at, of what the frame has, on the desktop.
+fn ime_place(s: &State, live: &Live, f: &Frame, now: Instant) -> ime::Place {
+    let desk_px = desk_size(live, f);
+    let (view, part) = (camera(s, live, desk_px, now).1, part_shown(live, desk_px).map(f64::from));
+    let (l, t) = (view[0].max(part[0]).max(0.0), view[1].max(part[1]).max(0.0));
+    let r = (view[0] + view[2]).min(part[0] + part[2]).min(desk_px.0 as f64);
+    let b = (view[1] + view[3]).min(part[1] + part[3]).min(desk_px.1 as f64);
+    ime::place(live.caret, s.ime.pressed, [l, t, (r - l).max(0.0), (b - t).max(0.0)])
 }
 
 /// How much of the toast of a session that opened at `since` is there at `now`: it comes, stays, and goes.
@@ -187,7 +205,7 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
         buttons.session = shown_id(&s.shown);
         // The camera is of this desktop (a session from before the guest told its desktop's size has none).
         let desk_px = desk_size(live, f);
-        let filmed = live.screen_width > 0 && live.screen_height > 0 && s.cam.view(now)[2] >= 1.0;
+        let (filmed, view) = camera(s, live, desk_px, now);
         // (And of a person who lets it follow: turned off in the settings, it has no switch.)
         let switch = (filmed && s.camera).then(|| look::Switch { follow: s.cam.mode == cam::Mode::Follow, all: s.cam.mode == cam::Mode::All, frozen: s.cam.frozen() });
         let place = desk(name, live);
@@ -220,7 +238,6 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
         // The part of the desktop the frame's picture is of, and the part the picture's place shows: what the
         // camera looks at (whole pixels when it rests), or without a camera what the frame has.
         let part = part_shown(live, desk_px);
-        let view = if filmed { s.cam.view(now) } else { part.map(f64::from) };
         let (sx, sy) = ((pr.right - pr.left) as f64 / view[2].max(1.0), (pr.bottom - pr.top) as f64 / view[3].max(1.0));
         // Agent desktop pixels -> window pixels.
         let spot = |p: (f64, f64)| ((pr.left as f64 + (p.0 - view[0]) * sx), (pr.top as f64 + (p.1 - view[1]) * sy));
@@ -406,7 +423,7 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
         // What the person's IME is composing (only while this window's control is confirmed): at the caret of
         // the agent desktop, else beside the last press. Under the pointer.
         if in_control && !s.ime.text.is_empty() {
-            ime::draw(&canvas, k, (&s.ime.text, colour), ime::place(live, s.ime.pressed), pr, &spot, &|p| ime::ground_at(f, part, p));
+            ime::draw(&canvas, k, (&s.ime.text, colour), ime_place(s, live, f, now), pr, &spot, &|p| ime::ground_at(f, part, p));
         }
         if s.to.is_some() {
             let (x, y) = map(pointer_now(s, now));
@@ -591,7 +608,8 @@ fn draw_tag(canvas: &Canvas, k: f32, at: (i32, i32), name: &str, (colour, ink): 
 
 /// Where the tag `size` large goes for the pointer at `at`: below and right of it, left of it at the picture's
 /// right edge and above it at its bottom; where that meets `clear`, the first of left, above, or both that does not;
-/// where all of them do (the pointer on the map), left of the map, else above it.
+/// where all of them do (the pointer on the map), left of the map, else above it. Only a place inside the picture
+/// counts; where none is, the first.
 fn tag_at(at: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT, clear: Option<RECT>) -> RECT {
     let (right, left) = (at.0 + px(k, 16.0), at.0 - w - px(k, 4.0));
     let (below, above) = (at.1 + px(k, 20.0), at.1 - h - px(k, 4.0));
@@ -600,7 +618,8 @@ fn tag_at(at: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT, clear: Optio
     let x = if right + w > inside.right { left } else { right };
     let y = if below + h > inside.bottom { above } else { below };
     let off = clear.map(|c| [(c.left - w - px(k, 4.0), y), (x, c.top - h - px(k, 4.0))]).into_iter().flatten();
-    [(x, y), (left, y), (x, above), (left, above)].into_iter().chain(off).map(|(x, y)| place(x, y)).find(|r| !meets(r)).unwrap_or(place(x, y))
+    let fits = |r: &RECT| r.left >= inside.left && r.top >= inside.top && r.right <= inside.right && r.bottom <= inside.bottom;
+    [(x, y), (left, y), (x, above), (left, above)].into_iter().chain(off).map(|(x, y)| place(x, y)).find(|r| !meets(r) && fits(r)).unwrap_or(place(x, y))
 }
 
 /// An arrow whose tip is at (x, y).
@@ -658,6 +677,10 @@ mod tests {
         // On the map itself, every place by the pointer meets it: beside the map, in the picture.
         let on = tag((985, 680), Some(map));
         assert!(!meets(on) && on.left >= pic.left && on.top >= pic.top && on.right <= map.left, "{on:?} {map:?}");
+        // A narrow picture: left of the map would leave the picture; above it does not.
+        let (narrow, map) = (RECT { left: 0, top: 0, right: 186, bottom: 332 }, RECT { left: 103, top: 162, right: 173, bottom: 319 });
+        let r = tag_at((168, 280), (120, 18), 1.0, narrow, Some(map));
+        assert!(r.left >= 0 && r.right <= 186 && r.bottom <= map.top, "{r:?}");
         // A picture too small for the map: none.
         assert_eq!(look::minimap_at(1.0, RECT { left: 0, top: 0, right: 150, bottom: 100 }, (1920.0, 1200.0)), None);
     }

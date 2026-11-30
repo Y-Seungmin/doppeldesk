@@ -3,6 +3,7 @@
 //! only the caret's place is told, never any text.
 
 use std::sync::{Condvar, Mutex, MutexGuard, Once};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -12,32 +13,50 @@ use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwaren
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, OBJID_CARET};
 use windows::core::Interface;
 
+/// How long a caret that was found is good for, from when it was asked for. While a person has control it is
+/// asked for every 100 ms and found at once; one asked for longer ago than this was looked for in a program that
+/// did not answer (or still does not), and the caret may have moved since.
+const FRESH: Duration = Duration::from_millis(400);
+
+/// What a look found: in which epoch and when it was asked for, the window typing went to then (`target_of`), and
+/// the caret.
+#[derive(Clone, Copy)]
+struct Found {
+    epoch: u64,
+    asked: Instant,
+    target: Option<isize>,
+    caret: Option<[i32; 4]>,
+}
+
 /// The asks for the caret and what was found, between the viewer loop and the thread that looks (`ask`).
 struct Looks {
-    /// Asked for, and not answered yet (being looked for, or about to be).
-    asked: bool,
-    /// Counts the times nobody had control any more: what a look begun before that finds is not kept.
+    /// When it was asked for, while that is not answered yet (being looked into, or about to be).
+    asked: Option<Instant>,
+    /// Counts the times nobody had control any more (`forget`).
     epoch: u64,
-    /// What the last look found, and in which epoch it was begun.
-    found: Option<(u64, Option<[i32; 4]>)>,
+    found: Option<Found>,
 }
 
 impl Looks {
-    /// Asked anew: true when the looking thread is to be woken (it is not still at the last ask).
-    fn ask(&mut self) -> bool {
-        !std::mem::replace(&mut self.asked, true)
+    /// Asked for at `now`: true when the looking thread is to be woken. Not while the last ask is still being
+    /// looked into: asks do not pile up behind a program that does not answer.
+    fn ask(&mut self, now: Instant) -> bool {
+        self.asked.is_none() && self.asked.replace(now).is_none()
     }
 
-    /// A look begun in `epoch` found `caret`.
-    fn answered(&mut self, epoch: u64, caret: Option<[i32; 4]>) {
-        self.asked = false;
-        if epoch == self.epoch {
-            self.found = Some((epoch, caret));
-        }
+    /// What a look that was asked for in `epoch` at `asked` found.
+    fn answered(&mut self, epoch: u64, asked: Instant, target: Option<isize>, caret: Option<[i32; 4]>) {
+        self.asked = None;
+        self.found = Some(Found { epoch, asked, target, caret });
     }
 
-    fn found(&self) -> Option<[i32; 4]> {
-        self.found.filter(|f| f.0 == self.epoch).and_then(|f| f.1)
+    /// The caret found, if it is one for now (`now`, typing going to `target`): of a look asked for since anybody
+    /// last had control, not longer ago than FRESH, for the window typing goes to now. The one place that judges
+    /// a found caret.
+    fn found(&self, now: Instant, target: Option<isize>) -> Option<[i32; 4]> {
+        let f = self.found?;
+        let fresh = now.saturating_duration_since(f.asked) <= FRESH;
+        (f.epoch == self.epoch && fresh && target.is_some() && f.target == target).then_some(f.caret).flatten()
     }
 
     fn forget(&mut self) {
@@ -46,16 +65,16 @@ impl Looks {
     }
 }
 
-static LOOKS: Mutex<Looks> = Mutex::new(Looks { asked: false, epoch: 0, found: None });
+static LOOKS: Mutex<Looks> = Mutex::new(Looks { asked: None, epoch: 0, found: None });
 static WAKE: Condvar = Condvar::new();
 
 fn looks() -> MutexGuard<'static, Looks> {
     LOOKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Have the caret looked for (`find`) on a thread of its own: MSAA is a call into the window's program, which
-/// may answer late or never, and the viewer loop that asks serves the terminal viewer too. Not asked again
-/// while the last ask is still being looked into: a program that does not answer holds up that thread only.
+/// Have the caret looked for on a thread of its own (one, made at the first ask): MSAA is a call into the window's
+/// program, which may answer late or never, and the viewer loop that asks serves the terminal viewer too. A
+/// program that does not answer holds up that thread only; it is not asked again until it has answered.
 pub fn ask() {
     static LOOKER: Once = Once::new();
     LOOKER.call_once(|| {
@@ -64,39 +83,41 @@ pub fn ask() {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // MSAA
             }
             loop {
-                let epoch = {
+                let (epoch, asked) = {
                     let mut l = looks();
-                    while !l.asked {
-                        l = WAKE.wait(l).unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        match l.asked {
+                            Some(t) => break (l.epoch, t),
+                            None => l = WAKE.wait(l).unwrap_or_else(|e| e.into_inner()),
+                        }
                     }
-                    l.epoch
                 };
-                let caret = find();
-                looks().answered(epoch, caret);
+                let input = input();
+                let caret = input.and_then(|(top, gti)| find(top, gti));
+                looks().answered(epoch, asked, input.map(|(top, gti)| target_of(top, gti)), caret);
             }
         });
     });
-    if looks().ask() {
+    if looks().ask(Instant::now()) {
         WAKE.notify_one();
     }
 }
 
-/// The caret the last look found, unless nobody has had control since it was asked for.
+/// The caret last found, if it is one for now (`Looks::found`).
 pub fn found() -> Option<[i32; 4]> {
-    looks().found()
+    let target = input().map(|(top, gti)| target_of(top, gti));
+    looks().found(Instant::now(), target)
 }
 
-/// Nobody has control: what was found is let go of, and so is what a look still under way finds.
+/// Nobody has control any more: what was found is let go of, and so is what a look asked for before finds.
 pub fn forget() {
     looks().forget();
 }
 
-/// The caret of the window in front, in screen pixels (left, top, right, bottom), or None when it does not say
-/// where it is. First the system caret of that window's thread (Win32 edit boxes, rich edits): asked of the
-/// thread, since on the hidden desktop there is no foreground window to ask of. Else the caret its focus tells
-/// MSAA (Chromium and Electron draw their own caret and tell it there). A WPF box tells neither (measured
-/// 2026-11-30, docs/design/ime-caret.md): the viewer then puts the composition elsewhere.
-fn find() -> Option<[i32; 4]> {
+/// Where typing goes on the agent desktop: the window in front, and its thread's state (focus, caret). Asked of
+/// the thread, since on the hidden desktop there is no foreground window to ask of. Nothing here waits on the
+/// window's program.
+fn input() -> Option<(HWND, GUITHREADINFO)> {
     let top = crate::windows_list::foreground()?;
     // 0: the window closed after it was picked; GetGUIThreadInfo(0) would be the user's foreground thread.
     let tid = unsafe { GetWindowThreadProcessId(top, None) };
@@ -105,12 +126,25 @@ fn find() -> Option<[i32; 4]> {
     }
     let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     unsafe { GetGUIThreadInfo(tid, &mut gti) }.ok()?;
+    Some((top, gti))
+}
+
+/// The window typing goes to: the focus, or the window in front where its thread has none.
+fn target_of(top: HWND, gti: GUITHREADINFO) -> isize {
+    (if gti.hwndFocus.is_invalid() { top } else { gti.hwndFocus }).0 as isize
+}
+
+/// The caret where typing goes (`input`), in screen pixels (left, top, right, bottom), or None when it does not
+/// say where it is. First the system caret of that window's thread (Win32 edit boxes, rich edits); else the caret
+/// its focus tells MSAA (Chromium and Electron draw their own caret and tell it there). A WPF box tells neither
+/// (measured 2026-11-30, docs/design/ime-caret.md): the viewer then puts the composition elsewhere.
+fn find(top: HWND, gti: GUITHREADINFO) -> Option<[i32; 4]> {
     if !gti.hwndCaret.is_invalid()
         && let Some(r) = on_screen(gti.hwndCaret, gti.rcCaret).filter(|r| caret_like(*r))
     {
         return Some(r);
     }
-    msaa(if gti.hwndFocus.is_invalid() { top } else { gti.hwndFocus }).filter(|r| caret_like(*r))
+    msaa(HWND(target_of(top, gti) as *mut _)).filter(|r| caret_like(*r))
 }
 
 /// What a caret can be: a thin upright bar, of some height. Anything else (nothing, a rectangle of zeros, a
@@ -173,20 +207,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_caret_is_looked_for_once_at_a_time_and_a_look_from_before_a_hand_back_is_not_kept() {
-        let mut l = Looks { asked: false, epoch: 0, found: None };
-        assert!(l.ask() && !l.ask(), "woken once; asked again while it looks: not again");
-        l.answered(0, Some([1, 2, 3, 4]));
-        assert_eq!(l.found(), Some([1, 2, 3, 4]));
-        assert!(l.ask(), "answered: it can be asked again");
-        // Control handed back while it looked: let go of, and what that look finds is not kept.
+    fn a_caret_found_is_kept_only_for_now_and_asks_do_not_pile_up() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut l = Looks { asked: None, epoch: 0, found: None };
+        // One look at a time: asked again while it looks, the thread is not woken again.
+        assert!(l.ask(t) && !l.ask(ms(100)) && !l.ask(ms(200)));
+        assert_eq!(l.asked, Some(t), "the ask that is being looked into");
+        l.answered(0, t, Some(7), Some([1, 2, 3, 4]));
+        assert_eq!(l.found(ms(10), Some(7)), Some([1, 2, 3, 4]));
+        // Typing goes to another window now (or to none): not its caret.
+        assert_eq!(l.found(ms(10), Some(8)), None);
+        assert_eq!(l.found(ms(10), None), None);
+        // The next look does not answer (a program that is stuck): what the last one found goes stale.
+        assert!(l.ask(ms(100)));
+        assert_eq!(l.found(ms(400), Some(7)), Some([1, 2, 3, 4]));
+        assert_eq!(l.found(ms(401), Some(7)), None);
+        // It answers late at last: asked for too long ago, not kept for now.
+        l.answered(0, ms(100), Some(7), Some([5, 6, 7, 8]));
+        assert_eq!(l.found(ms(2000), Some(7)), None);
+        // Control was handed back while a look went on: what it finds is not kept, though it is fresh.
+        assert!(l.ask(ms(3000)));
         l.forget();
-        assert_eq!(l.found(), None);
-        l.answered(0, Some([5, 6, 7, 8]));
-        assert_eq!(l.found(), None);
-        assert!(l.ask());
-        l.answered(1, None);
-        assert_eq!(l.found(), None);
+        l.answered(0, ms(3000), Some(7), Some([9, 9, 9, 19]));
+        assert_eq!(l.found(ms(3010), Some(7)), None);
+        assert!(l.ask(ms(3100)));
+        l.answered(1, ms(3100), Some(7), Some([9, 9, 9, 19]));
+        assert_eq!(l.found(ms(3110), Some(7)), Some([9, 9, 9, 19]));
     }
 
     #[test]

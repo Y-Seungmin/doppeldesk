@@ -35,7 +35,11 @@ static HELD: AtomicBool = AtomicBool::new(false);
 static INPUT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 pub fn held(by_a_person: bool) {
-    HELD.store(by_a_person, Ordering::Relaxed);
+    // Handed back: a caret looked for until now is not one for whoever has control next (judged here, where the
+    // turn changes, not by the viewer loop, which may not look in between).
+    if HELD.swap(by_a_person, Ordering::Relaxed) && !by_a_person {
+        crate::caret::forget();
+    }
 }
 
 /// The person's input was run: wake the viewer loop for a picture now, not at its next look.
@@ -228,10 +232,10 @@ impl Viewer {
         if caret_due(held, self.caret_asked, now) {
             crate::caret::ask();
             self.caret_asked = Some(now);
-        } else if !held && self.caret_asked.take().is_some() {
-            crate::caret::forget();
+        } else if !held {
+            self.caret_asked = None;
         }
-        // What the last look found (not waited for: the next frame has it).
+        // What the last look found, if it is one for now (not waited for: the next frame has it).
         let caret = if held { crate::caret::found() } else { None };
         let Ok((sw, sh, px, windows)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let windows = if v.jpeg { windows } else { Vec::new() };

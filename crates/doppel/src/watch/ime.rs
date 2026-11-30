@@ -5,7 +5,7 @@
 //! is drawn beside the last place the person pressed; where nothing was pressed either, on the status line.
 
 use super::*;
-use windows::Win32::UI::Input::Ime::{CPS_CANCEL, GCS_COMPSTR, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR};
+use windows::Win32::UI::Input::Ime::{CPS_CANCEL, GCS_COMPSTR, HIMC, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR};
 
 /// What is being composed, and where the person last pressed on the picture.
 #[derive(Default)]
@@ -32,15 +32,20 @@ impl Ime {
     }
 
     /// Looked at with every tick. Control is not this window's (any more): what was being composed is dropped,
-    /// and true says the IME is to drop it too (`cancel`), so it is not committed into the next control (and
-    /// what is drawn changed); the last press is of the control that ended.
+    /// and true says the IME is to drop it too (`cancel`, then `given_up`; asked again with every tick until it
+    /// has), so it is not committed into the next control; the last press is of the control that ended.
     pub(super) fn settle(&mut self, live: bool) -> bool {
         if live {
             return false;
         }
         self.pressed = None;
         self.text.clear();
-        std::mem::take(&mut self.open)
+        self.open
+    }
+
+    /// The IME gave up what it was composing (`cancel`).
+    pub(super) fn given_up(&mut self) {
+        self.open = false;
     }
 }
 
@@ -55,11 +60,13 @@ pub(super) enum Place {
     Status,
 }
 
-/// The caret when the agent desktop tells one on it (`live`); else the last press; else the status line.
-pub(super) fn place(live: &Live, pressed: Option<(i32, i32)>) -> Place {
-    let (w, h) = (live.screen_width as i64, live.screen_height as i64);
-    let on_desk = |c: &[i32; 4]| 0 <= c[0] && c[0] <= c[2] && c[2] as i64 <= w && 0 <= c[1] && c[1] < c[3] && c[3] as i64 <= h;
-    match (live.caret.filter(on_desk), pressed) {
+/// The caret the agent desktop tells, where the picture shows it (`seen`: the part of the agent desktop it shows,
+/// x, y, w, h); else the last press, where the picture shows that; else the status line. The one place that
+/// chooses: the drawing and the status line both go by it.
+pub(super) fn place(caret: Option<[i32; 4]>, pressed: Option<(i32, i32)>, seen: [f64; 4]) -> Place {
+    let shows = |x: i32, y: i32| (seen[0]..=seen[0] + seen[2]).contains(&(x as f64)) && (seen[1]..=seen[1] + seen[3]).contains(&(y as f64));
+    let caret = caret.filter(|c| c[0] <= c[2] && c[1] < c[3] && shows(c[0], c[1]) && shows(c[2], c[3]));
+    match (caret, pressed.filter(|p| shows(p.0, p.1))) {
         (Some(c), _) => Place::Caret(c),
         (None, Some(p)) => Place::Beside(p),
         (None, None) => Place::Status,
@@ -88,29 +95,37 @@ pub(super) fn composing(hwnd: HWND, lp: LPARAM) -> String {
     }
     #[cfg(not(debug_assertions))]
     let _ = lp;
+    with_context(hwnd, read).unwrap_or_default()
+}
+
+/// `f` with the input context of this window, if it has one.
+fn with_context<T>(hwnd: HWND, f: impl FnOnce(HIMC) -> T) -> Option<T> {
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_invalid() {
-            return String::new();
+            return None;
         }
+        let out = f(himc);
+        let _ = ImmReleaseContext(hwnd, himc);
+        Some(out)
+    }
+}
+
+/// What the input context `himc` is composing.
+fn read(himc: HIMC) -> String {
+    unsafe {
         let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0).max(0) as usize;
         let mut buf = vec![0u16; bytes / 2];
         let got = if buf.is_empty() { 0 } else { ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(buf.as_mut_ptr().cast()), (buf.len() * 2) as u32) };
-        let _ = ImmReleaseContext(hwnd, himc);
         String::from_utf16_lossy(&buf[..(got.max(0) as usize / 2).min(buf.len())])
     }
 }
 
-/// Tell the IME of this window to give up what it is composing. Not while the state is in use: the IME answers
+/// Tell the IME of this window to give up what it is composing. True when nothing is left composed (it gave it
+/// up, or there was nothing any more); false: to be told again. Not while the state is in use: the IME answers
 /// with composition messages at once.
-pub(super) fn cancel(hwnd: HWND) {
-    unsafe {
-        let himc = ImmGetContext(hwnd);
-        if !himc.is_invalid() {
-            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-            let _ = ImmReleaseContext(hwnd, himc);
-        }
-    }
+pub(super) fn cancel(hwnd: HWND) -> bool {
+    with_context(hwnd, |himc| unsafe { ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0) }.as_bool() || read(himc).is_empty()).unwrap_or(true)
 }
 
 /// The colour of the frame's picture at a point of the agent desktop (`part`: what the picture shows), if the
@@ -139,10 +154,11 @@ pub(super) fn letter_size(high: f32, k: f32) -> f32 {
 }
 
 /// Where the box beside a press at `p` (window pixels) goes, `size` large: right of it, left of it where the
-/// picture (`inside`) ends on the right; up and down, inside the picture.
+/// picture (`inside`) ends on the right, inside the picture where neither side has room; up and down, inside it.
 fn beside_at(p: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT) -> RECT {
     let right = p.0 + px(k, 14.0);
     let left = if right + w > inside.right { p.0 - px(k, 14.0) - w } else { right };
+    let left = left.min(inside.right - w).max(inside.left);
     let top = (p.1 - h / 2).min(inside.bottom - h).max(inside.top);
     RECT { left, top, right: left + w, bottom: top + h }
 }
@@ -163,7 +179,7 @@ pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Pla
             // The line's own ground, a little right of the caret near its top (where letters seldom reach).
             let back = ground((c[2].saturating_add(2), c[1].saturating_add(1))).unwrap_or(look::WHITE);
             canvas.fill(r, back, 1.0);
-            canvas.text(r, text, font, ink_on(back), false);
+            canvas.text_grey(r, text, font, ink_on(back));
             canvas.fill(RECT { top: r.bottom - under.ceil() as i32, ..r }, colour, 1.0);
         }
         Place::Beside(p) => {
@@ -174,7 +190,7 @@ pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Pla
             canvas.fill_round(r, px(k, 5.0) as f32, back, 1.0);
             canvas.frame_round(r, px(k, 5.0) as f32, look::line(k, 1.0), colour, 1.0);
             let inside = RECT { left: r.left + px(k, 6.0), right: r.right - px(k, 6.0), top: r.top + px(k, 2.0), bottom: r.bottom - px(k, 4.0) };
-            canvas.text(inside, text, font, ink_on(back), false);
+            canvas.text_grey(inside, text, font, ink_on(back));
             canvas.fill(RECT { top: inside.bottom - under.ceil() as i32, bottom: inside.bottom, ..inside }, colour, 1.0);
         }
         Place::Status => {}
@@ -200,11 +216,16 @@ mod tests {
         ime.pressed = Some((1, 2));
         assert!(!ime.settle(true) && ime.text == "가");
         assert!(ime.settle(false) && ime.text.is_empty() && ime.pressed.is_none());
+        // Asked again until the IME has given it up.
+        assert!(ime.settle(false));
+        ime.given_up();
         assert!(!ime.settle(false));
         // Composing goes on just after control ended, before the tick: not kept, and given up all the same.
         ime.composed(Some("나".into()), true);
         assert!(ime.composed(Some("나".into()), false) && ime.text.is_empty());
-        assert!(ime.settle(false) && !ime.settle(false));
+        assert!(ime.settle(false));
+        ime.given_up();
+        assert!(!ime.settle(false));
         // Committed, nothing composed any more: nothing to give up.
         ime.composed(Some("다".into()), true);
         ime.composed(Some(String::new()), true);
@@ -214,15 +235,20 @@ mod tests {
     #[test]
     fn the_composition_goes_to_the_caret_else_beside_the_press_else_the_status_line() {
         let caret = [178, 116, 179, 146];
-        let live = |caret| Live { screen_width: 1920, screen_height: 1080, caret, ..Default::default() };
-        assert_eq!(place(&live(Some(caret)), Some((5, 5))), Place::Caret(caret));
-        assert_eq!(place(&live(None), Some((5, 5))), Place::Beside((5, 5)));
-        assert_eq!(place(&live(None), None), Place::Status);
+        let all = [0.0, 0.0, 1920.0, 1080.0];
+        assert_eq!(place(Some(caret), Some((5, 5)), all), Place::Caret(caret));
+        assert_eq!(place(None, Some((5, 5)), all), Place::Beside((5, 5)));
+        assert_eq!(place(None, None, all), Place::Status);
         // A caret off the agent desktop is none (whatever a guest tells).
         for off in [[i32::MAX, 10, i32::MAX, 30], [-5, 10, -4, 30], [10, 1070, 11, 1100], [10, 30, 11, 10]] {
-            assert_eq!(place(&live(Some(off)), None), Place::Status, "{off:?}");
+            assert_eq!(place(Some(off), None, all), Place::Status, "{off:?}");
         }
-        assert_eq!(place(&live(Some([1919, 1050, 1920, 1080])), None), Place::Caret([1919, 1050, 1920, 1080]), "at its very edge");
+        assert_eq!(place(Some([1919, 1050, 1920, 1080]), None, all), Place::Caret([1919, 1050, 1920, 1080]), "at its very edge");
+        // Zoomed in on the left of the desktop: a caret (and a press) on its right is not on the picture.
+        let left = [0.0, 0.0, 800.0, 450.0];
+        assert_eq!(place(Some([1500, 300, 1501, 330]), Some((1400, 200)), left), Place::Status);
+        assert_eq!(place(Some([1500, 300, 1501, 330]), Some((400, 200)), left), Place::Beside((400, 200)));
+        assert_eq!(place(Some([600, 300, 601, 330]), None, left), Place::Caret([600, 300, 601, 330]));
     }
 
     #[test]
@@ -232,6 +258,10 @@ mod tests {
         // At the picture's right edge: left of the press.
         let r = beside_at((1000, 400), (60, 28), 1.0, pic);
         assert!(r.right <= pic.right && r.right <= 1000 && r.left >= pic.left, "{r:?}");
+        // Room on neither side (a box as wide as most of the picture): inside it all the same.
+        let narrow = RECT { left: 0, top: 0, right: 400, bottom: 300 };
+        let r = beside_at((200, 150), (230, 28), 1.0, narrow);
+        assert!(r.left >= 0 && r.right <= 400, "{r:?}");
         // At its top and bottom: inside.
         assert_eq!(beside_at((300, 52), (60, 28), 1.0, pic).top, pic.top);
         assert_eq!(beside_at((300, 749), (60, 28), 1.0, pic).bottom, pic.bottom);

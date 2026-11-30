@@ -381,13 +381,19 @@ try:
         return {}
     c.call("click", ref=refs[0])
     before = told_action().get("n", 0)
-    r = c.call("type_text", text="agent-typed-7")[0]
+    # The request on a thread of its own: the meta is read all the while it runs, not only after it returned.
+    import threading
+    reply = []
+    typer = threading.Thread(target=lambda: reply.append(c.call("type_text", text="agent-typed-7")[0]))
+    typer.start()
     typing = wait(lambda: (lambda a: a if a.get("kind") == "type" and a.get("n", 0) > before else None)(told_action()), 5, 0.02)
     check("type_text: the viewers are told that the agent typed", typing, str(told_action()))
     until = time.time() + 0.8
-    while time.time() < until:
+    while typer.is_alive() or time.time() < until:
         told_action()
         time.sleep(0.02)
+    typer.join()
+    r = reply[0] if reply else {"isError": True, "content": [{"text": "no reply"}]}
     typed_in = [n for n in os.listdir(mb) if n.endswith(".json") and "agent-typed-7" in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")]
     typed_in += ["live-jpeg.json as read %d times" % len(seen)] if any("agent-typed-7" in t for t in seen) else []
     check("type_text: what the agent typed is in no file", not r.get("isError") and not typed_in, "%s %s" % (r["content"][0]["text"][:60], typed_in))

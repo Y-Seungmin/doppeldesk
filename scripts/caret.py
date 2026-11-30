@@ -1,10 +1,11 @@
 """Where the caret of the window in front is, told to a window viewer while a person has control (`Live::caret`;
 doppel watch draws what the person's IME composes there). End to end over MCP on the hidden desktop: a WinForms text
 box (a Win32 edit: the system caret, in a program that does not know DPI) and an Edge input (Chromium: the caret it
-tells MSAA). The viewer is a stand-in that writes view-jpeg.json and ctl.json as doppel watch does, so nothing
-appears on your screen and no real key or click is made.
+tells MSAA). Then a window in front that does not answer (its thread asleep, the caret asked of MSAA): the frames
+go on, no caret is told, and the session still ends at once. The viewer is a stand-in that writes view-jpeg.json and
+ctl.json as doppel watch does, so nothing appears on your screen and no real key or click is made.
 Run after `cargo build --release`: python scripts/caret.py"""
-import atexit, io, json, os, re, shutil, sys, tempfile, time
+import atexit, ctypes, io, json, os, re, shutil, subprocess, sys, tempfile, time
 
 from PIL import Image
 
@@ -78,10 +79,11 @@ def inside(c, b, slack=4):
 def control(c, mb, v, n):
     """Take control at the stand-in viewer; the caret is told only then."""
     beat(mb, n)
-    told_before = wait(lambda: read_json(os.path.join(mb, "live-jpeg.json")).get("frame"), 10, 0.1)
-    no_caret = caret(mb) is None
+    # One frame that was read, and what it tells.
+    told_before = wait(lambda: (lambda f: f if f.get("frame") else None)(read_json(os.path.join(mb, "live-jpeg.json"))), 10, 0.1)
+    no_caret = bool(told_before) and told_before.get("caret") is None
     ack = v.send(hold=True)
-    return told_before and no_caret, ack
+    return no_caret, ack
 
 
 def run(c, mb, v, title, pattern, n0, what):
@@ -131,7 +133,79 @@ def run(c, mb, v, title, pattern, n0, what):
     check("%s: the caret told is where the text ends on the screen" % what, end is not None and -6 <= end - moved[0] <= 4, "text ends at %s, caret told at %s" % (end, moved[0]))
 
 
+# A window that does not answer: its thread sleeps 30 s a second after it shows, the focus on a button (no system
+# caret, so the caret is asked of MSAA, which waits on that thread). Beside it, in a process of its own, a clock that
+# changes ten times a second, so there is a new frame to take whenever the viewers' loop is free to.
+HUNG = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'caret hung'; $f.StartPosition = 'Manual'; $f.Location = '300,200'; $f.Size = '500,300'
+$b = New-Object Windows.Forms.Button; $b.Text = 'no caret here'; $b.Dock = 'Fill'; $f.Controls.Add($b)
+$s = New-Object Windows.Forms.Timer; $s.Interval = 1000
+$s.Add_Tick({ $s.Stop(); $f.Text = 'caret hung asleep'; [System.Threading.Thread]::Sleep(30000) })
+$f.Add_Shown({ $b.Focus(); $s.Start() })
+[void]$f.ShowDialog()
+"""
+TICKER = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'caret ticker'; $f.StartPosition = 'Manual'; $f.Location = '1300,200'; $f.Size = '420,160'
+$l = New-Object Windows.Forms.Label; $l.Dock = 'Fill'; $l.Font = New-Object Drawing.Font('Consolas', 28); $f.Controls.Add($l)
+$k = New-Object Windows.Forms.Timer; $k.Interval = 100; $k.Add_Tick({ $l.Text = [DateTime]::Now.ToString('HH:mm:ss.f') }); $k.Start()
+[void]$f.ShowDialog()
+"""
+
+
+def titles(c):
+    return c.call("list_windows")[0]["content"][0]["text"]
+
+
+def guest_of(pid):
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='doppel-guest.exe' AND ParentProcessId=%d\").ProcessId" % pid],
+                         capture_output=True, text=True).stdout.split()
+    return int(out[0]) if out else None
+
+
+def ended_within(pid, secs):
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not h:
+        return True  # gone already
+    try:
+        return k.WaitForSingleObject(h, int(secs * 1000)) == 0
+    finally:
+        k.CloseHandle(h)
+
+
+def hung(c, mb, v, n0):
+    """Returns True when the session was stopped here."""
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", TICKER])
+    wait(lambda: "caret ticker" in titles(c) or None, 30)
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", HUNG])
+    asleep = wait(lambda: "caret hung asleep" in titles(c) or None, 30)
+    if not check("hung: the window in front does not answer (its thread asleep)", asleep):
+        return False
+    quiet, ack = control(c, mb, v, n0)
+    check("hung: control taken", not ack.get("error") and ack.get("holder") == v.viewer, str(ack))
+    live = os.path.join(mb, "live-jpeg.json")
+    first = read_json(live).get("frame", 0)
+    told, n, until = [], n0, time.time() + 3
+    while time.time() < until:
+        n += 1
+        beat(mb, n)
+        told.append(read_json(live).get("caret"))
+        time.sleep(0.2)
+    last = read_json(live).get("frame", 0)
+    check("hung: while it does not answer, the frames go on", last - first >= 10, "%d frames in 3 s" % (last - first))
+    check("hung: and no caret is told", not any(told), str([t for t in told if t][:3]))
+    guest = guest_of(c.p.pid)
+    t0 = time.time()
+    c.call("session_stop")
+    gone = guest is not None and ended_within(guest, 10)
+    check("hung: the session ends, its guest with it, while that window still sleeps", gone, "guest %s, %.1f s" % (guest, time.time() - t0))
+    return True
+
+
 c = Client("caret")
+stopped = False
 try:
     c.call("session_start", backend="hidden")
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
@@ -150,8 +224,11 @@ try:
     time.sleep(2)
     run(c, mb, v, "caret page", r'Edit "the box"', 200, "edge")
     check("no window of the test is on your desktop", not [t for t in titles_on_my_desktop() if "caret page" in t or "doppel typing test" in t])
+    stopped = hung(c, mb, v, 300)
 finally:
-    c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
+    if not stopped:
+        c.call("session_stop")
+    c.p.stdin.close(); c.p.wait(10)
 
 print("%d/%d ok" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
