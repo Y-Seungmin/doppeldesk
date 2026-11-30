@@ -20,6 +20,7 @@ mod watch_cam;
 mod watch_look;
 mod watch_move;
 mod watch_input;
+mod watch_agent;
 
 use rmcp::{ServiceExt, transport::stdio};
 

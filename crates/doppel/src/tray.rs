@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::text::{Lang, W};
-use crate::watch::agent_style;
+use crate::watch_agent::agent_style;
 
 const CALLBACK: u32 = WM_APP + 1;
 /// The icon chosen with the keyboard (NIN_SELECT | NINF_KEY).
