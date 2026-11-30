@@ -67,7 +67,8 @@ opens a window that shows the agent's desktop like a remote desktop: the picture
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
 bottom saying what it just did ("Clicked "Save"", "Typed"). The pointer and the agent's name tag take the
 agent's colour, picked from the name its MCP client reports (Claude Code, Codex, Gemini, Antigravity, OpenCode,
-Hermes and Cursor have their own; another agent one by its name, unlike those of the other agents running);
+Hermes and Cursor have their own, Antigravity Gemini's; another agent one by its name; agents running together
+never share one);
 corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
 bottom begins with one word for the state (Working, Idle, In control, Needs you, Disconnected). At the right of the picture is a
 log of what the agent did since the window shows its session, the newest first, each with how long ago (a window
