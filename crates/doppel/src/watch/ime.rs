@@ -23,8 +23,8 @@ pub(super) struct Ime {
     open: bool,
     /// Counts the times this window took control (`took`): each control has a number of its own, never used again.
     control: u64,
-    /// The control the composition going on, or the last one, began in; 0: it began outside one. None: none was
-    /// since control was last taken.
+    /// The control the composition going on, or the last one until a result after its end, began in; 0: it began
+    /// outside one. None: none since control was last taken, or the last one's result after its end came.
     began: Option<u64>,
     /// Whether control was confirmed at the last tick (`settle`).
     held: bool,
@@ -62,12 +62,17 @@ impl Ime {
     /// agent desktop: what was committed, at once (the key that made the IME commit comes after this message),
     /// only in control (`on`), and not when its composition began outside this control (in one before it, or
     /// outside any: the IME may not have given it up when that ended), also when it comes after that composition's
-    /// end (Microsoft's Korean IME ends one, then commits it). One with no composition since control was taken
-    /// (some IMEs commit without composing) is of this control. Control characters are not typed text (keys bring
+    /// end (Microsoft's Korean IME ends one, then commits it): the first result after an end is that composition's,
+    /// one after it is alone. One alone (some IMEs commit without composing) is of this control. Known: a
+    /// composition begun outside this control that ends with no result after its end leaves the next result alone
+    /// taken for its own (the messages do not tell them apart). Control characters are not typed text (keys bring
     /// them). What is composed is kept only while this window's control is confirmed (`live`). What goes on, and
     /// whether what is drawn changes.
     pub(super) fn composed(&mut self, result: Option<String>, now: Option<String>, on: bool, live: bool) -> (Option<String>, bool) {
         let ours = on && self.began.is_none_or(|b| b == self.control);
+        if result.is_some() && !self.open {
+            self.began = None;
+        }
         let sent = result.map(|r| r.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|r| ours && !r.is_empty());
         let Some(now) = now else { return (sent, false) };
         let now = if live { now } else { String::new() };
@@ -76,8 +81,8 @@ impl Ime {
         (sent, changed)
     }
 
-    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. Whose it was is kept, for what
-    /// the IME commits after its end (`composed`). True when what is drawn changes.
+    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. Whose it was is kept, for the
+    /// result the IME may commit after its end (`composed`). True when what is drawn changes.
     pub(super) fn ended(&mut self) -> bool {
         self.open = false;
         !std::mem::take(&mut self.text).is_empty()
@@ -481,9 +486,18 @@ mod tests {
         // after a composition of the control before ended.
         assert_eq!(sent(&[Take, Start, Comp(Some("한"), Some("")), End, Leave, Take, Comp(Some("글"), None), Key("enter")]), ["한", "글", "<enter>"]);
         // Committed after its end (Microsoft's Korean IME): judged by the composition it came from, of this control
-        // or of none.
+        // (b) or of none; a result after that one is alone, and of this control (a).
         assert_eq!(sent(&[Take, Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Key("enter")]), ["가", "<enter>"]);
         assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some("겨 "), None), Start, Comp(Some("나"), Some("")), End]), ["나"]);
+        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some("겨"), Some("")), Comp(Some("😀"), None)]), ["😀"]);
+        // (e) A syllable committed while watching, the composition going on into control, its last one after its end.
+        let msgs = [Start, Comp(None, Some("아")), Comp(Some("안"), Some("ㄴ")), Take, Comp(None, Some("녀")), End, Comp(Some("녕"), Some("")), Comp(Some("다"), None)];
+        assert_eq!(sent(&msgs), ["다"]);
+        // Committed, then ended (most IMEs), then one alone: this control's.
+        assert_eq!(sent(&[Take, Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), ["가", "나"]);
+        // (d) Known: begun while watching, given up after control was taken (no result): the next one alone is taken
+        // for its result, once.
+        assert_eq!(sent(&[Start, Comp(None, Some("가")), Take, End, Comp(Some("😀"), None), Comp(Some("😀"), None)]), ["😀"]);
         // Not in control: nothing goes on, a composition's or one alone.
         assert_eq!(sent(&[Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), Vec::<String>::new());
         // Each control has a number of its own.

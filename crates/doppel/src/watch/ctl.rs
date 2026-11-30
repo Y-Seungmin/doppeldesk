@@ -270,10 +270,25 @@ fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
+/// Whether control can be taken now: not while a hand-back has not gone yet (a batch before it still waits for its
+/// answer), whose place the new control would take: the agent would never get its turn, and what was typed before
+/// it would go out as the new control's.
+fn may_take(ctl: &Ctl) -> bool {
+    !ctl.say.release
+}
+
+/// Whether the hand-back still has a session to go to: the one it is for (`pending_for`), while that one is there,
+/// whichever is on screen now; not one that ended.
+fn still_there(pending_for: Option<&(PathBuf, u64)>, sources: &[crate::view::Source]) -> bool {
+    pending_for.is_some_and(|(d, _)| sources.iter().any(|x| x.dir == *d))
+}
+
 /// Ctrl+], or the header's button: take control of the session on screen, or hand it back.
 fn toggle_control(s: &mut State) {
     if s.ctl.on {
         leave(&mut s.ctl);
+    } else if !may_take(&s.ctl) {
+        s.ctl.problem = Some(W::HandBackOnItsWay.s().into());
     } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
         // Only a session on screen that names itself (older helpers do not check where input goes).
         s.ctl.on = true;
@@ -533,8 +548,10 @@ pub(super) fn control_tick(s: &mut State) -> bool {
         s.ctl.say.clear();
         s.ctl.problem = Some(W::BackToWatching.s().into());
     }
-    if s.ctl.pending_for != here {
-        s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
+    // A hand-back (with what was typed before it) goes to the session it is for, also when another one is on
+    // screen by now; not to one that ended.
+    if !still_there(s.ctl.pending_for.as_ref(), &s.sources) {
+        s.ctl.say.release = false;
     }
     if !s.ctl.on {
         // (What was typed before a hand-back goes with it: `leave`.)
@@ -695,6 +712,21 @@ mod tests {
         ctl.pending = vec![Action::TypeText { text: "가".into() }];
         leave(&mut ctl);
         assert!(!ctl.on && ctl.say.release && ctl.pending == [Action::TypeText { text: "가".into() }]);
+        // Control is not taken again until it has gone (it would take the hand-back's place).
+        assert!(!may_take(&ctl));
+        ctl.say.release = false;
+        assert!(may_take(&ctl));
+    }
+
+    #[test]
+    fn a_hand_back_goes_to_its_session_while_that_one_is_there() {
+        let source = |dir: &str| crate::view::Source { name: dir.into(), dir: dir.into(), frame: (0, 0), seen: None };
+        let a = (PathBuf::from("a"), 7);
+        // Another session on screen by now: the hand-back still goes to its own.
+        assert!(still_there(Some(&a), &[source("b"), source("a")]));
+        // Its session ended (its folder is gone from those watched): nowhere to go.
+        assert!(!still_there(Some(&a), &[source("b")]));
+        assert!(!still_there(None, &[source("a")]));
     }
 
     #[test]

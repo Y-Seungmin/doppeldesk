@@ -561,7 +561,12 @@ impl Canvas {
             let dots = self.dw.CreateEllipsisTrimmingSign(&format).ok();
             let _ = format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
             let wide: Vec<u16> = one_line(s).encode_utf16().collect();
-            let layout = self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()?;
+            // What a person types is measured as it is drawn (`GDI_SHAPES`): as wide as GDI sets it in an app.
+            let layout = if font.face == Face::Typed && GDI_SHAPES {
+                self.dw.CreateGdiCompatibleTextLayout(&wide, &format, w.max(0.0), h.max(0.0), 1.0, None, false).ok()?
+            } else {
+                self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()?
+            };
             for (start, length) in hangul_runs(&wide).into_iter().filter(|_| font.face != Face::Typed) {
                 let _ = layout.SetFontFamilyName(&self.hangul, DWRITE_TEXT_RANGE { startPosition: start, length });
             }

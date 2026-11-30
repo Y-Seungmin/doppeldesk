@@ -3,7 +3,7 @@ and no doppel watch of yours is open (a watch test borrows the real Ctrl key, an
 watch gets in your way or fails). With --screen, also only while no screensaver runs (pictures of a window come out
 blank under it). Otherwise, or when it cannot tell, it says why and runs nothing (exit 3).
 Usage: python scripts/gui_ok.py [--idle SECONDS] [--screen] -- COMMAND [ARGS...]"""
-import ctypes, re, subprocess, sys
+import ctypes, math, re, subprocess, sys
 from ctypes import wintypes as w
 
 
@@ -47,7 +47,7 @@ def main(argv):
             need, argv = float(argv[1]), argv[2:]
         else:
             screen, argv = True, argv[1:]
-    if argv[:1] != ["--"] or len(argv) < 2:
+    if argv[:1] != ["--"] or len(argv) < 2 or not math.isfinite(need) or need < 0:
         print(__doc__)
         return 2
     # The processes first, the time since your last input last (listing them takes a while: input meanwhile counts).
