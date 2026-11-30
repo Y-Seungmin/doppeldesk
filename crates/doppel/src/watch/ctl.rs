@@ -518,11 +518,20 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-/// Send what the person did; end control when its session went away or restarted, or when an input failed.
+/// Whether control ends and the person is back to watching: no session is on screen (`here`), the one controlled
+/// is not the one on screen (another one, or it started again), or its server ended (not in `State::running`): its
+/// last picture stays, while a Sandbox's guest goes on beating, and what the person does would land on whatever its
+/// desktop shows by now.
+fn back_to_watching(here: Option<&(PathBuf, u64)>, controlled: Option<&(PathBuf, u64)>, running: &[PathBuf]) -> bool {
+    here.is_none_or(|(d, _)| !running.contains(d)) || controlled.is_some_and(|p| Some(p) != here)
+}
+
+/// Send what the person did; end control when its session went away, restarted or its server ended, or when an
+/// input failed.
 pub(super) fn control_tick(s: &mut State) -> bool {
     let before = (s.ctl.on, s.ctl.say.acked, s.ctl.problem.clone());
     let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
-    if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
+    if s.ctl.on && back_to_watching(here.as_ref(), s.ctl.pending_for.as_ref(), &s.running) {
         s.ctl.on = false;
         s.ctl.say.clear();
         s.ctl.problem = Some(W::BackToWatching.s().into());
@@ -566,6 +575,17 @@ pub(super) fn control_tick(s: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_ends_when_the_server_of_the_session_on_screen_ended() {
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        let here = (a.clone(), 1);
+        assert!(!back_to_watching(Some(&here), Some(&here), std::slice::from_ref(&a)));
+        // Its server ended: its guest may beat on, and the picture is its last one.
+        assert!(back_to_watching(Some(&here), Some(&here), std::slice::from_ref(&b)));
+        assert!(back_to_watching(None, Some(&here), std::slice::from_ref(&a)));
+        assert!(back_to_watching(Some(&(a.clone(), 2)), Some(&here), std::slice::from_ref(&a))); // started again
+    }
 
     #[test]
     fn the_wheel_and_typed_characters_are_put_together() {
