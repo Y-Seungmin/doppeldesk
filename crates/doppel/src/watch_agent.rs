@@ -6,25 +6,70 @@ use std::path::PathBuf;
 use crate::text::W;
 use crate::watch_look as look;
 
-/// Display name and colour (r, g, b) for an MCP client name (`clientInfo.name`).
+/// The agents with a name and colour of their own, by what their MCP client calls itself (`clientInfo.name`, measured
+/// 2026-11-30: Claude Code "claude-code", Codex "codex-mcp-client", Antigravity CLI "antigravity-client", OpenCode
+/// "opencode", Hermes Agent "hermes-agent", Cursor's agent "Cursor"; Gemini as before). Checked in this order.
+const FIXED: [Fixed; 8] = [
+    (|c| c.contains("claude-code") || c == "claude code", "Claude Code", (217, 119, 87)),
+    (|c| c.contains("claude"), "Claude", (217, 119, 87)),
+    (|c| c.contains("codex"), "Codex", (127, 119, 221)),
+    (|c| c.contains("gemini"), "Gemini", (66, 133, 244)),
+    (|c| c.contains("antigravity"), "Antigravity", (29, 158, 117)),
+    (|c| c.starts_with("opencode"), "OpenCode", (212, 83, 126)),
+    (|c| c.contains("hermes"), "Hermes", (186, 140, 30)),
+    (|c| c.contains("cursor"), "Cursor", (40, 160, 180)),
+];
+
+/// Which client is that agent, its name, its colour.
+type Fixed = (fn(&str) -> bool, &'static str, (u8, u8, u8));
+
+/// The colours of other agents, none of them a fixed agent's.
+const OTHERS: [(u8, u8, u8); 4] = [(140, 150, 60), (214, 92, 92), (128, 140, 170), (170, 100, 190)];
+
+/// What an agent without a name of its own is called: what its client calls itself (up to 24 characters), without
+/// a `-mcp-client`, `-client` or `-cli` at its end.
+fn trimmed(client: &str) -> String {
+    let ends = |tail: &str| client.len() > tail.len() && client.is_char_boundary(client.len() - tail.len()) && client[client.len() - tail.len()..].eq_ignore_ascii_case(tail);
+    let cut = ["-mcp-client", "-client", "-cli"].iter().find(|tail| ends(tail)).map_or(client.len(), |tail| client.len() - tail.len());
+    client[..cut].chars().take(24).collect()
+}
+
+/// Display name and colour (r, g, b) for an MCP client name (`clientInfo.name`), by itself: an agent of `FIXED`
+/// has its own; another one the colour its name falls on (see `style_among`).
 pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
-    let client = &shown_name(client);
+    style_among(client, &[])
+}
+
+/// The same among the agents of the sessions running (`clients`, what each one's client calls itself): another
+/// agent takes the colour its name falls on unless an agent before it (by name) took it, then the next one that is
+/// free; so two agents running are told apart, and an agent keeps its colour from day to day unless it meets one
+/// that falls on the same. The tray and the viewer give the same list the same colours.
+pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
+    let client = shown_name(client);
     let c = client.trim().to_lowercase();
-    if c.contains("claude-code") || c == "claude code" {
-        ("Claude Code".into(), (217, 119, 87))
-    } else if c.contains("claude") {
-        ("Claude".into(), (217, 119, 87))
-    } else if c.contains("codex") {
-        ("Codex".into(), (127, 119, 221))
-    } else if c.contains("gemini") {
-        ("Gemini".into(), (66, 133, 244))
-    } else if c.is_empty() {
-        (W::Agent.s().into(), (29, 158, 117))
-    } else {
-        const OTHERS: [(u8, u8, u8); 4] = [(29, 158, 117), (212, 83, 126), (186, 117, 23), (55, 138, 221)];
-        let h = c.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-        (client.trim().chars().take(24).collect(), OTHERS[h as usize % OTHERS.len()])
+    if let Some((_, name, colour)) = FIXED.iter().find(|(is, _, _)| is(&c)) {
+        return ((*name).into(), *colour);
     }
+    if c.is_empty() {
+        return (W::Agent.s().into(), (29, 158, 117));
+    }
+    let hash = |s: &str| s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
+    // The other agents running, each once, in the order of their names; this one among them.
+    let mut others: Vec<String> = clients.iter().map(|x| shown_name(x).trim().to_lowercase()).filter(|x| !x.is_empty() && !FIXED.iter().any(|(is, _, _)| is(x))).collect();
+    others.push(c.clone());
+    others.sort();
+    others.dedup();
+    let mut taken: Vec<usize> = Vec::new();
+    let mut mine = hash(&c) % OTHERS.len();
+    for other in &others {
+        let first = hash(other) % OTHERS.len();
+        let at = (0..OTHERS.len()).map(|step| (first + step) % OTHERS.len()).find(|i| !taken.contains(i)).unwrap_or(first);
+        taken.push(at);
+        if *other == c {
+            mine = at;
+        }
+    }
+    (trimmed(client.trim()), OTHERS[mine])
 }
 
 /// What a client calls itself (anything it chose) as it can be shown, in the window's header, the tray's menu
@@ -127,6 +172,38 @@ mod tests {
         let other = agent_style("my-agent");
         assert_eq!(other.0, "my-agent");
         assert_eq!(other, agent_style("my-agent"), "same name, same colour");
+        // The names their clients were measured to give (2026-11-30).
+        for (client, name) in [("antigravity-client", "Antigravity"), ("opencode", "OpenCode"), ("hermes-agent", "Hermes"), ("Cursor", "Cursor"), ("codex-mcp-client", "Codex")] {
+            assert_eq!(agent_style(client).0, name, "{client}");
+        }
+        // Another agent's name without its client's tail; its colour is none of a named agent's.
+        assert_eq!(agent_style("foo-mcp-client").0, "foo");
+        assert_eq!(agent_style("Foo-CLI").0, "Foo");
+        assert_eq!(agent_style("bar-client").0, "bar");
+        assert_eq!(agent_style("-cli").0, "-cli", "nothing would be left");
+        assert_eq!(agent_style("가-cli").0, "가");
+        for name in ["foo", "bar", "baz", "qux", "my-agent"] {
+            assert!(!FIXED.iter().any(|(_, _, c)| *c == agent_style(name).1), "{name}");
+        }
+    }
+
+    #[test]
+    fn agents_running_together_are_told_apart() {
+        let all: Vec<String> = ["alpha", "beta", "gamma", "delta"].iter().map(|s| s.to_string()).collect();
+        // Up to as many as there are colours: no two the same, whatever order they are given in.
+        let colours: Vec<_> = all.iter().map(|n| style_among(n, &all).1).collect();
+        for (i, c) in colours.iter().enumerate() {
+            assert!(!colours[..i].contains(c), "{colours:?}");
+        }
+        let reversed: Vec<String> = all.iter().rev().cloned().collect();
+        assert_eq!(all.iter().map(|n| style_among(n, &reversed).1).collect::<Vec<_>>(), colours, "the order given changes nothing");
+        // Alone, or with named agents only, an agent has the colour its name falls on.
+        let named = vec!["claude-code".to_string(), "codex-mcp-client".to_string()];
+        assert_eq!(style_among("alpha", &named), agent_style("alpha"));
+        assert_eq!(style_among("claude-code", &all), agent_style("claude-code"), "a named agent keeps its own");
+        // The same agent twice is one agent.
+        let twice = vec!["alpha".to_string(), "alpha".to_string(), "beta".to_string()];
+        assert_ne!(style_among("alpha", &twice).1, style_among("beta", &twice).1);
     }
 
     #[test]

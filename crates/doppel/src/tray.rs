@@ -33,7 +33,9 @@ use windows::core::{PCWSTR, w};
 use crate::text::{Lang, W};
 use crate::skill::Installed;
 use crate::tray_menu::Item;
+#[cfg(test)]
 use crate::watch_agent::agent_style;
+use crate::watch_agent::style_among;
 
 const CALLBACK: u32 = WM_APP + 1;
 /// The icon chosen with the keyboard (NIN_SELECT | NINF_KEY).
@@ -551,7 +553,8 @@ fn scan(local: &Path) -> Vec<Session> {
         }
         let client = read_small(&dir.join(doppel_proto::AGENT_NAME));
         let named = !client.trim().is_empty();
-        let (agent, colour) = agent_style(&client);
+        // The name and colour are given below, once every session's agent is known.
+        let (agent, colour) = (client, (0, 0, 0));
         // When the agent last acted, from what the inbox holds (`acted_ms`), not from when the file was written:
         // the host writes it again when a request was answered, to leave nothing of the request there.
         let inbox = dir.join(doppel_proto::INBOX_NAME);
@@ -563,6 +566,11 @@ fn scan(local: &Path) -> Vec<Session> {
         let backend = if name == "sandbox" { W::Sandbox.s() } else { W::HiddenDesktop.s() };
         let hold = crate::view::read_alive(&dir).and_then(|a| a.hold);
         out.push(Session { dir, backend, agent, colour, idle, named, ready, hold });
+    }
+    // Each agent's name and colour among those running: two agents are told apart.
+    let clients: Vec<String> = out.iter().map(|s| s.agent.clone()).collect();
+    for s in &mut out {
+        (s.agent, s.colour) = style_among(&s.agent, &clients);
     }
     out
 }

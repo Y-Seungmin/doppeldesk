@@ -307,7 +307,9 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     }
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).unwrap_or_default();
-        let style = agent_style(&client);
+        // Among the agents of the sessions found, as the tray gives them: two agents are told apart the same way.
+        let clients: Vec<String> = s.sources.iter().map(|x| crate::tray::read_small(&x.dir.join(AGENT_NAME))).collect();
+        let style = crate::watch_agent::style_among(&client, &clients);
         changed |= style != s.agent;
         s.agent = style;
         s.agent_dir = dir;
