@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn every_call_gives_the_names_its_words_fill_in() {
         let mut seen = 0;
-        for src in [include_str!("tray.rs"), include_str!("watch.rs"), include_str!("watch/log.rs"), include_str!("watch_look.rs")] {
+        for src in [include_str!("tray.rs"), include_str!("watch.rs"), include_str!("watch/log.rs"), include_str!("watch/paint.rs"), include_str!("watch_look.rs")] {
             seen += check_calls(src).unwrap_or_else(|e| panic!("{e}"));
         }
         assert!(seen > 30, "only {seen} calls found");
