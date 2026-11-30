@@ -204,8 +204,10 @@ fn settle(s: &mut State, now: Instant) {
         let asking = asked(s).filter(|_| s.shown.is_some());
         (status(s, asking), asking.is_some())
     };
-    // Taking control and handing it back are done with a key: said at once.
-    let softly = line.held == s.mv.status.get().held;
+    // Taking control and handing it back are done with a key, and what the IME composes is the person's typing:
+    // said at once.
+    let was = s.mv.status.get();
+    let softly = line.held == was.held && !line.composing && !was.composing;
     s.mv.status.set(line, now, softly);
     s.mv.foot.set(s.action.as_ref().map_or(0, |(a, _)| a.n), now, true);
     s.mv.dim.set(s.lost.is_some(), now, true);
@@ -683,7 +685,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Ok(mut s) = s.try_borrow_mut()
                         && let Some(s) = s.as_mut()
                     {
-                        let now = (msg == WM_IME_COMPOSITION && ime::carries(lp)).then(|| ime::composing(hwnd));
+                        let now = (msg == WM_IME_COMPOSITION).then(|| ime::composing(hwnd, lp));
                         if s.ime.composed(now, s.ctl.on && s.ctl.say.acked) {
                             settle(s, Instant::now());
                             let _ = InvalidateRect(Some(hwnd), None, false);

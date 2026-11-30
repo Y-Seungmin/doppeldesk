@@ -367,21 +367,29 @@ try:
     check("set_value: a password box's value is in no file", told.get("hunter2-secret") and not told["hunter2-secret"][0] and not told["hunter2-secret"][1], str(told.get("hunter2-secret")))
     check("set_value: a value that was refused is in no file", told.get("refused-value-3") and told["refused-value-3"][0] and not told["refused-value-3"][1], str(told.get("refused-value-3")))
     # What the agent types is told to the viewers as typing, never as what was typed: first that it was told at
-    # all (else finding nothing would prove nothing), then that the text is in no file.
+    # all (else finding nothing would prove nothing), then that the text is in no file, nor in any frame's meta
+    # read meanwhile (each is replaced by the next).
+    seen = []
     def told_action():
         for _ in range(50):  # replaced with each picture: gone or half there for a moment
             try:
-                return json.load(open(os.path.join(mb, "live-jpeg.json"))).get("action") or {}
+                raw = open(os.path.join(mb, "live-jpeg.json"), "rb").read().decode("utf-8", "replace")
+                seen.append(raw)
+                return json.loads(raw).get("action") or {}
             except (OSError, ValueError):
                 time.sleep(0.01)
         return {}
     c.call("click", ref=refs[0])
     before = told_action().get("n", 0)
     r = c.call("type_text", text="agent-typed-7")[0]
-    typing = wait(lambda: (lambda a: a if a.get("kind") == "type" and a.get("n", 0) > before else None)(told_action()), 5)
+    typing = wait(lambda: (lambda a: a if a.get("kind") == "type" and a.get("n", 0) > before else None)(told_action()), 5, 0.02)
     check("type_text: the viewers are told that the agent typed", typing, str(told_action()))
-    time.sleep(0.8)
+    until = time.time() + 0.8
+    while time.time() < until:
+        told_action()
+        time.sleep(0.02)
     typed_in = [n for n in os.listdir(mb) if n.endswith(".json") and "agent-typed-7" in open(os.path.join(mb, n), "rb").read().decode("utf-8", "replace")]
+    typed_in += ["live-jpeg.json as read %d times" % len(seen)] if any("agent-typed-7" in t for t in seen) else []
     check("type_text: what the agent typed is in no file", not r.get("isError") and not typed_in, "%s %s" % (r["content"][0]["text"][:60], typed_in))
     c.call("window", action="close", window="pw form")
     # The same in a browser page: neither value is in a file, and both are set.

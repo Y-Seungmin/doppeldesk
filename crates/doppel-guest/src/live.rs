@@ -55,8 +55,8 @@ fn pace(held: bool, pictured: bool) -> (Duration, Duration) {
     }
 }
 
-/// How often the caret of the window in front is asked for while a person has control (`caret::find`: for a
-/// browser that is a call into its process).
+/// How often the caret of the window in front is asked for while a person has control (`caret::ask`: for a
+/// browser that is a call into its process, made on a thread of its own).
 const CARET_EVERY: Duration = Duration::from_millis(100);
 
 /// Whether the caret is to be asked for again at `now`, last asked at `last`: only while a person has control.
@@ -168,8 +168,8 @@ struct Viewer {
     last_hash: u64,
     frame: u64,
     meta: Live,
-    /// The caret of the window in front, and when it was asked for (window viewers, while a person has control).
-    caret: (Option<Instant>, Option<[i32; 4]>),
+    /// When the caret of the window in front was asked for last (window viewers, while a person has control).
+    caret_asked: Option<Instant>,
 }
 
 /// Whether the minimized windows are told by themselves, in the meta of the frame on show: only when the picture
@@ -225,12 +225,14 @@ impl Viewer {
         // Where the person's typing goes, for a window viewer to draw their IME's composition there; told with the
         // frame it belongs to (a caret that moved makes a new one).
         let held = v.jpeg && HELD.load(Ordering::Relaxed);
-        if caret_due(held, self.caret.0, now) {
-            self.caret = (Some(now), crate::caret::find());
-        } else if !held {
-            self.caret = (None, None);
+        if caret_due(held, self.caret_asked, now) {
+            crate::caret::ask();
+            self.caret_asked = Some(now);
+        } else if !held && self.caret_asked.take().is_some() {
+            crate::caret::forget();
         }
-        let caret = self.caret.1;
+        // What the last look found (not waited for: the next frame has it).
+        let caret = if held { crate::caret::found() } else { None };
         let Ok((sw, sh, px, windows)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let windows = if v.jpeg { windows } else { Vec::new() };
         // The part asked for, as far as it is on the screen; none of it is: the whole screen.

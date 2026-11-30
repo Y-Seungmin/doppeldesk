@@ -49,7 +49,7 @@ pub(super) fn control_bar(ctl: &Ctl, now: Instant) -> bool {
 
 /// What the status line says: the colour of its dot, the colour of its word, the word for the state, what is
 /// said after it, since when that is so (said as how long ago), and a problem to say with it. `held`: the
-/// person has control or is taking it.
+/// person has control or is taking it; `composing`: what their IME composes is said.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Line {
     dot: Rgb,
@@ -59,12 +59,13 @@ pub(super) struct Line {
     when: Option<Instant>,
     problem: Option<String>,
     pub(super) held: bool,
+    pub(super) composing: bool,
 }
 
 impl Line {
     /// The line while nothing shows.
     pub(super) fn waiting() -> Line {
-        Line { dot: look::DIM, ink: look::FG, word: W::Idle.s(), said: String::new(), when: None, problem: None, held: false }
+        Line { dot: look::DIM, ink: look::FG, word: W::Idle.s(), said: String::new(), when: None, problem: None, held: false, composing: false }
     }
 
     /// What is said after the word: what happened, and after it a problem (with what goes between them), apart:
@@ -85,14 +86,17 @@ impl Line {
 /// The status line of the window as it is now.
 pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
     let agent = s.agent.1;
+    // What the IME composes, where the agent desktop tells no caret and nothing was pressed: said here.
+    let composing = s.ctl.on
+        && s.ctl.say.acked
+        && s.lost.is_none()
+        && !s.ime.text.is_empty()
+        && s.shown.as_ref().is_some_and(|(_, _, live)| ime::place(live, s.ime.pressed) == ime::Place::Status);
     let (dot, ink, word, said) = match (&s.shown, &s.action) {
         (None, _) => (look::DIM, look::FG, W::Idle.s(), String::new()),
         _ if s.lost.is_some() => (look::AMBER, look::AMBER, W::Lost.s(), W::LostSaid.s().to_string()),
         _ if s.ctl.on && !s.ctl.say.acked => (agent, agent, W::TakingOver.s(), W::TakingOverSaid.s().to_string()),
-        // What the IME composes, where the agent desktop tells no caret and nothing was pressed: said here.
-        (Some((_, _, live)), _) if s.ctl.on && !s.ime.text.is_empty() && ime::place(live.caret, s.ime.pressed) == ime::Place::Status => {
-            (agent, agent, W::InControl.s(), format!("{} · {}", W::InControlSaid.s(), W::Composing.with(&[("text", &s.ime.text)])))
-        }
+        _ if composing => (agent, agent, W::InControl.s(), format!("{} · {}", W::InControlSaid.s(), W::Composing.with(&[("text", &s.ime.text)]))),
         _ if s.ctl.on => (agent, agent, W::InControl.s(), W::InControlSaid.s().to_string()),
         _ if asking.is_some() => (agent, agent, W::Asking.s(), W::AskingSaid.with(&[("reason", asking.and_then(|h| h.reason.as_deref()).unwrap_or(W::NoReason.s()))])),
         _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, W::OtherWindowInControl.s(), W::AgentPaused.s().to_string()),
@@ -108,7 +112,7 @@ pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
         (_, Some((a, t)), _) => (if a.is_failed() { W::FailedSaid.with(&[("what", &describe(a))]) } else { describe(a) }, *t),
         _ => (W::NothingDoneYet.s().to_string(), None),
     };
-    Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_text), held: s.ctl.on }
+    Line { dot, ink, word, said, when, problem: s.ctl.problem.as_deref().map(problem_text), held: s.ctl.on, composing }
 }
 
 /// How much of the toast of a session that opened at `since` is there at `now`: it comes, stays, and goes.
@@ -402,7 +406,7 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
         // What the person's IME is composing (only while this window's control is confirmed): at the caret of
         // the agent desktop, else beside the last press. Under the pointer.
         if in_control && !s.ime.text.is_empty() {
-            ime::draw(&canvas, k, &s.ime.text, ime::place(live.caret, s.ime.pressed), &spot, &|p| ime::ground_at(f, part, p), colour);
+            ime::draw(&canvas, k, (&s.ime.text, colour), ime::place(live, s.ime.pressed), pr, &spot, &|p| ime::ground_at(f, part, p));
         }
         if s.to.is_some() {
             let (x, y) = map(pointer_now(s, now));
@@ -586,7 +590,8 @@ fn draw_tag(canvas: &Canvas, k: f32, at: (i32, i32), name: &str, (colour, ink): 
 }
 
 /// Where the tag `size` large goes for the pointer at `at`: below and right of it, left of it at the picture's
-/// right edge and above it at its bottom; where that meets `clear`, the first of left, above, or both that does not.
+/// right edge and above it at its bottom; where that meets `clear`, the first of left, above, or both that does not;
+/// where all of them do (the pointer on the map), left of the map, else above it.
 fn tag_at(at: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT, clear: Option<RECT>) -> RECT {
     let (right, left) = (at.0 + px(k, 16.0), at.0 - w - px(k, 4.0));
     let (below, above) = (at.1 + px(k, 20.0), at.1 - h - px(k, 4.0));
@@ -594,7 +599,8 @@ fn tag_at(at: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT, clear: Optio
     let meets = |r: &RECT| clear.is_some_and(|c| r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom);
     let x = if right + w > inside.right { left } else { right };
     let y = if below + h > inside.bottom { above } else { below };
-    [(x, y), (left, y), (x, above), (left, above)].into_iter().map(|(x, y)| place(x, y)).find(|r| !meets(r)).unwrap_or(place(x, y))
+    let off = clear.map(|c| [(c.left - w - px(k, 4.0), y), (x, c.top - h - px(k, 4.0))]).into_iter().flatten();
+    [(x, y), (left, y), (x, above), (left, above)].into_iter().chain(off).map(|(x, y)| place(x, y)).find(|r| !meets(r)).unwrap_or(place(x, y))
 }
 
 /// An arrow whose tip is at (x, y).
@@ -649,6 +655,9 @@ mod tests {
         assert!(!meets(tag(near, Some(map))) && tag(near, Some(map)).right <= near.0);
         // Low beside it: no room below, and above on the right would meet it too: left and above.
         assert!(meets(tag(low, None)) && !meets(tag(low, Some(map))) && tag(low, Some(map)).bottom <= low.1);
+        // On the map itself, every place by the pointer meets it: beside the map, in the picture.
+        let on = tag((985, 680), Some(map));
+        assert!(!meets(on) && on.left >= pic.left && on.top >= pic.top && on.right <= map.left, "{on:?} {map:?}");
         // A picture too small for the map: none.
         assert_eq!(look::minimap_at(1.0, RECT { left: 0, top: 0, right: 150, bottom: 100 }, (1920.0, 1200.0)), None);
     }

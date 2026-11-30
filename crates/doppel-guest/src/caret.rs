@@ -2,6 +2,8 @@
 //! person's IME is composing there. The composition stays in the viewer (only what is committed is typed), so
 //! only the caret's place is told, never any text.
 
+use std::sync::{Condvar, Mutex, MutexGuard, Once};
+
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Variant::VARIANT;
@@ -10,12 +12,91 @@ use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwaren
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, OBJID_CARET};
 use windows::core::Interface;
 
+/// The asks for the caret and what was found, between the viewer loop and the thread that looks (`ask`).
+struct Looks {
+    /// Asked for, and not answered yet (being looked for, or about to be).
+    asked: bool,
+    /// Counts the times nobody had control any more: what a look begun before that finds is not kept.
+    epoch: u64,
+    /// What the last look found, and in which epoch it was begun.
+    found: Option<(u64, Option<[i32; 4]>)>,
+}
+
+impl Looks {
+    /// Asked anew: true when the looking thread is to be woken (it is not still at the last ask).
+    fn ask(&mut self) -> bool {
+        !std::mem::replace(&mut self.asked, true)
+    }
+
+    /// A look begun in `epoch` found `caret`.
+    fn answered(&mut self, epoch: u64, caret: Option<[i32; 4]>) {
+        self.asked = false;
+        if epoch == self.epoch {
+            self.found = Some((epoch, caret));
+        }
+    }
+
+    fn found(&self) -> Option<[i32; 4]> {
+        self.found.filter(|f| f.0 == self.epoch).and_then(|f| f.1)
+    }
+
+    fn forget(&mut self) {
+        self.epoch += 1;
+        self.found = None;
+    }
+}
+
+static LOOKS: Mutex<Looks> = Mutex::new(Looks { asked: false, epoch: 0, found: None });
+static WAKE: Condvar = Condvar::new();
+
+fn looks() -> MutexGuard<'static, Looks> {
+    LOOKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Have the caret looked for (`find`) on a thread of its own: MSAA is a call into the window's program, which
+/// may answer late or never, and the viewer loop that asks serves the terminal viewer too. Not asked again
+/// while the last ask is still being looked into: a program that does not answer holds up that thread only.
+pub fn ask() {
+    static LOOKER: Once = Once::new();
+    LOOKER.call_once(|| {
+        std::thread::spawn(|| {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); // MSAA
+            }
+            loop {
+                let epoch = {
+                    let mut l = looks();
+                    while !l.asked {
+                        l = WAKE.wait(l).unwrap_or_else(|e| e.into_inner());
+                    }
+                    l.epoch
+                };
+                let caret = find();
+                looks().answered(epoch, caret);
+            }
+        });
+    });
+    if looks().ask() {
+        WAKE.notify_one();
+    }
+}
+
+/// The caret the last look found, unless nobody has had control since it was asked for.
+pub fn found() -> Option<[i32; 4]> {
+    looks().found()
+}
+
+/// Nobody has control: what was found is let go of, and so is what a look still under way finds.
+pub fn forget() {
+    looks().forget();
+}
+
 /// The caret of the window in front, in screen pixels (left, top, right, bottom), or None when it does not say
 /// where it is. First the system caret of that window's thread (Win32 edit boxes, rich edits): asked of the
 /// thread, since on the hidden desktop there is no foreground window to ask of. Else the caret its focus tells
 /// MSAA (Chromium and Electron draw their own caret and tell it there). A WPF box tells neither (measured
 /// 2026-11-30, docs/design/ime-caret.md): the viewer then puts the composition elsewhere.
-pub fn find() -> Option<[i32; 4]> {
+fn find() -> Option<[i32; 4]> {
     let top = crate::windows_list::foreground()?;
     // 0: the window closed after it was picked; GetGUIThreadInfo(0) would be the user's foreground thread.
     let tid = unsafe { GetWindowThreadProcessId(top, None) };
@@ -90,6 +171,23 @@ fn msaa(h: HWND) -> Option<[i32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caret_is_looked_for_once_at_a_time_and_a_look_from_before_a_hand_back_is_not_kept() {
+        let mut l = Looks { asked: false, epoch: 0, found: None };
+        assert!(l.ask() && !l.ask(), "woken once; asked again while it looks: not again");
+        l.answered(0, Some([1, 2, 3, 4]));
+        assert_eq!(l.found(), Some([1, 2, 3, 4]));
+        assert!(l.ask(), "answered: it can be asked again");
+        // Control handed back while it looked: let go of, and what that look finds is not kept.
+        l.forget();
+        assert_eq!(l.found(), None);
+        l.answered(0, Some([5, 6, 7, 8]));
+        assert_eq!(l.found(), None);
+        assert!(l.ask());
+        l.answered(1, None);
+        assert_eq!(l.found(), None);
+    }
 
     #[test]
     fn only_a_thin_upright_bar_is_a_caret() {

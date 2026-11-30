@@ -112,8 +112,10 @@ def run(c, mb, v, title, pattern, n0, what):
     v.send(hold=False, release=True)
     time.sleep(0.6)
     beat(mb, n[0] + 1)
-    gone = wait(lambda: caret(mb) is None or None, 5, 0.2)
-    check("%s: handed back, no caret is told" % what, gone, str(caret(mb)))
+    # A frame read after it (one that could not be read is no answer): none told.
+    frame = lambda: read_json(os.path.join(mb, "live-jpeg.json"))
+    gone = wait(lambda: (lambda f: f if f.get("frame") and f.get("caret") is None else None)(frame()), 5, 0.2)
+    check("%s: handed back, no caret is told" % what, gone, str(frame()))
     if not moved:
         return
     # Where it was told is where the text ends on the screen, to a few pixels: the rightmost dark column of the
