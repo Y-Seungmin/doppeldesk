@@ -66,7 +66,8 @@ doppel watch
 opens a window that shows the agent's desktop like a remote desktop: the picture in full colour (up to about 10
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
 bottom saying what it just did ("Clicked "Save"", "Typed"). The pointer and the agent's name tag take the
-agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
+agent's colour, picked from the name its MCP client reports (Claude Code, Codex, Gemini, Antigravity, OpenCode,
+Hermes and Cursor have their own; another agent one by its name, unlike those of the other agents running);
 corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
 bottom begins with one word for the state (Working, Idle, In control, Needs you, Disconnected). At the right of the picture is a
 log of what the agent did since the window shows its session, the newest first, each with how long ago (a window
@@ -128,12 +129,18 @@ doppel tray
 
 puts an icon in the notification area. Its colour says what is going on: the colour of the agent that acted last
 while it works, light teal once it has gone quiet, and a grey outline when no agent has a session. A click opens the
-`doppel watch` window (or brings it forward); the menu lists the sessions with their agent, backend and when each
-last acted (or that it waits for you, or that you are in control), and has switches for a notice when a new session starts and for starting the tray when Windows starts
-(a `doppeldesk` entry under the user's Run key). Sessions belong to the agents' MCP servers, so the tray only
+`doppel watch` window (or brings it forward). The menu, dark like the window, lists the sessions first, each with
+its agent, what it does, its backend and when it last acted (or that it waits for you, or that you are in control);
+choosing one opens the window on that session. Under them: switches for a notice when a new session starts and for
+starting the tray when Windows starts (a `doppeldesk` entry under the user's Run key), and "Install the Claude Code
+skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, into
+`~/.claude/skills`, as `doppel skill install` does). Sessions belong to the agents' MCP servers, so the tray only
 watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
+
+Opening `doppel.exe` from Explorer (a double click, no arguments) starts the tray and the window; a console window
+shows for a moment. Typed in a terminal with no arguments it prints its usage, as before.
 
 The window and the tray speak English or Korean: Korean when Windows shows its own words in Korean, English in any
 other language, unless another is chosen under Language in the tray's menu (kept in HKCU\Software\doppeldesk, `Language`). A window already open
