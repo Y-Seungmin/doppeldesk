@@ -18,7 +18,7 @@ The agent works on its own desktop. Your mouse, keyboard and screen stay yours.
 
 A second Windows desktop for AI agents. The agent sees and drives its own desktop over MCP while yours stays untouched: no stolen mouse, no windows popping up.
 
-Status: **early**. All ten v1 tools work end to end on both backends (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py [hidden]`). Tested on one Windows 11 Pro PC only.
+Status: **early**. All 18 v1 tools work end to end on the hidden desktop (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`); on Windows Sandbox the first ten did (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on one Windows 11 Pro PC only.
 
 ## Backends
 
@@ -180,7 +180,9 @@ empty, not how long it is), and no reply says what it reads after `type_text` or
 what the screen shows (the dots). A box whose program does not say it is a password box (UI Automation's
 IsPassword, or a Win32 edit box's ES_PASSWORD style) is not known as one: what it gives, such as one dot per
 character, shows as its value. What the agent types (`type_text`) or puts in a box (`set_value`), of any box, is not
-in the files `doppel watch` reads: its status line says only that something was typed, or which box was set.
+in the files `doppel watch` reads: its status line says only that something was typed, or which box was set. An app
+that puts the value into a control's name or its window's title is not covered: names and titles are told as they
+are (in replies, in `doppel watch`'s log and in the list of minimized windows).
 
 ## Layout
 

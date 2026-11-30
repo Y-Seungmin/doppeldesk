@@ -18,7 +18,7 @@
 
 AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트는 MCP로 자기 데스크탑을 보고 조작하고, 사용자의 데스크탑은 건드리지 않습니다: 마우스를 뺏지 않고, 창이 튀어나오지 않습니다.
 
-상태: **초기**. v1 도구 열 개 모두 두 백엔드에서 처음부터 끝까지 동작합니다(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py [hidden]`). Windows 11 Pro PC 한 대에서만 시험했습니다.
+상태: **초기**. v1 도구 18개 모두 숨은 데스크탑에서 처음부터 끝까지 동작합니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). Windows Sandbox에서는 처음 열 개가 동작했고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro PC 한 대에서만 시험했습니다.
 
 ## 백엔드
 
@@ -52,7 +52,8 @@ AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트
   증명(attestation)도 붙어서, zip이 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
   `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
-  에이전트의 클릭과 키를 무시할 수 있습니다. 한 창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
+  에이전트의 클릭과 키를 무시할 수 있고, OpenGL로 그리는 게임은 스크린샷에 검게 나올 수 있습니다(하나에서 봄). 한
+  창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
   PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서만 해 봤고, Windows Home에서는
   아직 안 해 봤습니다.
 
@@ -167,6 +168,14 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
 ## v1 도구
 
 `session_start`, `session_stop`, `screenshot`, `click` (좌표, 또는 `ui_tree`의 `ref`로), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
+
+암호 칸의 값은 어디에도 알리지 않습니다: `ui_tree`는 그런 칸을 `value=` 없이 `password`로 보여 주고(비었는지도, 길이도
+알리지 않음), `type_text`나 `set_value` 뒤에 읽은 것을 말하는 답도 없습니다. `screenshot`은 화면에 보이는 대로(점들)
+보여 줍니다. 프로그램이 암호 칸이라고 말하지 않는 칸(UI Automation의 IsPassword, 또는 Win32 입력칸의 ES_PASSWORD
+스타일)은 암호 칸으로 알아보지 못합니다: 그 칸이 내주는 것(글자마다 점 하나 같은 것)이 값으로 보입니다. 에이전트가 친
+글자(`type_text`)나 칸에 넣은 값(`set_value`)은 어떤 칸이든 `doppel watch`가 읽는 파일에 없습니다: 상태 줄은 글자를
+쳤다는 것, 또는 어느 칸에 넣었는지만 말합니다. 값을 컨트롤 이름이나 창 제목에 넣는 앱은 여기에 들지 않습니다: 이름과
+제목은 그대로 알립니다(답, `doppel watch`의 기록, 최소화한 창 목록에서).
 
 ## 구성
 
