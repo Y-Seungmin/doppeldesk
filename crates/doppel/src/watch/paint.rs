@@ -422,7 +422,7 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
         }
         // What the person's IME is composing (only while this window's control is confirmed): at the caret of
         // the agent desktop, else beside the last press. Under the pointer.
-        s.ime.drawn.set((in_control && !s.ime.text.is_empty()).then(|| ime::draw(&canvas, k, (&s.ime.text, colour), ime_place(s, live, f, now), pr, &spot, &|p| ime::ground_at(f, part, p))).flatten());
+        s.ime.drawn.set((in_control && !s.ime.text.is_empty()).then(|| ime::draw(&canvas, &s.wic, (&s.ime.text, colour), ime_place(s, live, f, now), pr, &spot, (f, part))).flatten());
         if s.to.is_some() {
             let (x, y) = map(pointer_now(s, now));
             draw_pointer(&canvas, k, x, y, colour, darker(colour), 1.0);

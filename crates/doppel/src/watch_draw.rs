@@ -3,10 +3,10 @@
 //! is given as on a 96 DPI screen and drawn `Canvas::scale` times as big; colours are (r, g, b) with an opacity
 //! from 0 to 1.
 
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_FAIL, HWND, RECT};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
@@ -17,11 +17,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_RENDERING_MODE_GDI_CLASSIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapInterpolationModeFant};
 use windows::core::{HSTRING, Interface};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -68,6 +69,10 @@ const FAMILIES: [[&str; 2]; 4] = [
     ["Segoe Fluent Icons", "Segoe MDL2 Assets"],
     ["Malgun Gothic", "Malgun Gothic"],
 ];
+/// Whether what a person types, drawn as an app of the agent desktop draws it (`Canvas::text_as_pictured`), takes
+/// GDI's shapes (stems on whole pixels, as a box of Windows' own draws its text) rather than DirectWrite's own.
+const GDI_SHAPES: bool = true;
+
 /// Hangul is in none of them: it is set in the Korean font a browser takes for it on this PC, the one that came
 /// with Windows 11 24H2 where it is there, else the one every Windows has.
 const HANGUL: [&str; 2] = ["Noto Sans KR", "Malgun Gothic"];
@@ -589,6 +594,67 @@ impl Canvas {
         m.widthIncludingTrailingWhitespace.ceil() as i32
     }
 
+    /// How wide `s` is in `font`, its size in pixels of the agent desktop, in whole pixels of it (rounded up).
+    pub fn width_on_desktop(&self, s: &str, font: Font) -> u32 {
+        self.width(s, Font { size: font.size / self.scale, ..font }).max(0) as u32
+    }
+
+    /// `s` in `font` (its size in pixels of the agent desktop), ink `c` on `back`, as the picture of the agent
+    /// desktop would show it there in an app that sets it so: drawn on `w` x `h` pixels of the agent desktop, made
+    /// as small as the guest makes its picture (`by`, across and down: WIC's Fant where that is smaller, as
+    /// capture.rs does), then stretched onto `over` (left, top, right, bottom: window pixels) as the picture is
+    /// (`picture`). Its letters come out as large, as dark and as soft as the app's own beside them, at any size
+    /// the picture is shown in. False when it could not be drawn.
+    pub fn text_as_pictured(&self, wic: &IWICImagingFactory, over: [f32; 4], (w, h): (u32, u32), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> bool {
+        let Some(t) = &self.target else { return false };
+        // (A line of an app is never as large as this: nothing larger is made.)
+        if !(1..=4096).contains(&w) || !(1..=512).contains(&h) || !over.iter().chain([&(by.0 as f32), &(by.1 as f32)]).all(|v| v.is_finite()) {
+            return false;
+        }
+        let Ok((pixels, sw, sh)) = self.pictured(wic, (w, h), by, (s, font), (c, back)) else { return false };
+        // Opaque: it was drawn on the ground.
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
+        let Ok(bitmap) = (unsafe { t.CreateBitmap(D2D_SIZE_U { width: sw, height: sh }, Some(pixels.as_ptr().cast()), sw * 4, &props) }) else { return false };
+        unsafe { t.DrawBitmap(&bitmap, Some(&D2D_RECT_F { left: over[0], top: over[1], right: over[2], bottom: over[3] }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        true
+    }
+
+    /// The pixels of `text_as_pictured` (BGRA, top-down) as the picture has them, and how wide and high that is.
+    fn pictured(&self, wic: &IWICImagingFactory, (w, h): (u32, u32), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> windows::core::Result<(Vec<u8>, u32, u32)> {
+        unsafe {
+            let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let app = self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+            app.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            if GDI_SHAPES {
+                let d = self.dw.CreateRenderingParams()?;
+                app.SetTextRenderingParams(&self.dw.CreateCustomRenderingParams(d.GetGamma(), d.GetEnhancedContrast(), d.GetClearTypeLevel(), d.GetPixelGeometry(), DWRITE_RENDERING_MODE_GDI_CLASSIC)?);
+            }
+            let layout = self.layout(s, Font { size: font.size / self.scale, ..font }, w as f32, h as f32, false).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let ink = app.CreateSolidColorBrush(&colour(c, 1.0), None)?;
+            app.BeginDraw();
+            app.Clear(Some(&colour(back, 1.0)));
+            app.DrawTextLayout(Vector2 { X: 0.0, Y: 0.0 }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            app.EndDraw(None, None)?;
+            let (sw, sh) = (((w as f64 * by.0).round() as u32).clamp(1, w), ((h as f64 * by.1).round() as u32).clamp(1, h));
+            let source: IWICBitmapSource = if (sw, sh) == (w, h) {
+                bitmap.cast()?
+            } else {
+                let scaler = wic.CreateBitmapScaler()?;
+                scaler.Initialize(&bitmap, sw, sh, WICBitmapInterpolationModeFant)?;
+                scaler.cast()?
+            };
+            let mut pixels = vec![0u8; sw as usize * sh as usize * 4];
+            source.CopyPixels(std::ptr::null(), sw * 4, &mut pixels)?;
+            Ok((pixels, sw, sh))
+        }
+    }
+
     /// The picture `of` in `at`, its corners rounded by `radius`: all of the picture lies on `over` (left, top,
     /// right, bottom; it may be larger than `at`, or cover only a part of it, and only that part is drawn).
     /// `dim`: as a session that is not heard from shows (`dimmed`). Its bitmap is made once and kept until
@@ -664,6 +730,35 @@ mod tests {
         assert_eq!(one_line("Demo\nAgent"), "Demo Agent");
         assert_eq!(one_line("a\r\nb\tc\u{2028}d\u{2029}e\u{85}f\u{1b}g"), "a  b c d e f g");
         assert_eq!(one_line("한글 abc · 방금"), "한글 abc · 방금");
+    }
+
+    #[test]
+    fn typed_text_is_drawn_as_the_picture_of_the_agent_desktop_has_an_app_s() {
+        use windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+        let wic: IWICImagingFactory = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
+        };
+        let canvas = Canvas::new().unwrap();
+        // A line of Malgun Gothic 16 pt (21.3 pixels a em), black on white, as wide as its letters.
+        let font = Font::typed(21.3);
+        let w = canvas.width_on_desktop("안녕", font);
+        assert!((35..=50).contains(&w), "{w}");
+        let (white, black) = ((255, 255, 255), (0, 0, 0));
+        let darkest = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| p[0].min(p[1]).min(p[2])).min().unwrap();
+        // As large as the desktop has it: as the app draws it, letters as dark as their ink.
+        let (px, sw, sh) = canvas.pictured(&wic, (w, 28), (1.0, 1.0), ("안녕", font), (black, white)).unwrap();
+        assert_eq!((sw, sh, px.len()), (w, 28, w as usize * 28 * 4));
+        assert!(darkest(&px) < 40, "{}", darkest(&px));
+        assert_eq!(&px[..4], &[255, 255, 255, 255], "the ground at its corner");
+        // In a picture of half its size (the guest's, of a large desktop): half as wide and high, and as soft as
+        // that picture's letters (strokes thinner than its pixels: none as dark).
+        let (half, hw, hh) = canvas.pictured(&wic, (w, 28), (0.5, 0.5), ("안녕", font), (black, white)).unwrap();
+        assert_eq!((hw, hh), ((w as f64 / 2.0).round() as u32, 14));
+        assert!(darkest(&half) > darkest(&px), "{} {}", darkest(&half), darkest(&px));
+        // Never smaller than a pixel.
+        assert_eq!(canvas.pictured(&wic, (w, 28), (0.0001, 0.0001), ("안녕", font), (black, white)).unwrap().1, 1);
     }
 
     #[test]

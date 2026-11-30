@@ -228,9 +228,19 @@ pub(super) fn ink_on((r, g, b): Rgb) -> Rgb {
 /// as Windows and browsers set a line of it, and as high as their caret.
 const LINE: f32 = 2724.0 / 2048.0;
 
-/// The size of the letters for a caret `high` pixels high in the window: the caret is as high as a line.
-pub(super) fn letter_size(high: f32, k: f32) -> f32 {
-    (high / k.max(0.1) / LINE).clamp(7.0, 160.0)
+/// The ink of letters whose pixels show `p` on `back` in a picture made smaller than the desktop (their strokes
+/// thinner than its pixels there, mixed with the ground): as far from the ground as it goes, the same way.
+fn full(p: Rgb, back: Rgb) -> Rgb {
+    let (p, b) = ([p.0, p.1, p.2].map(f32::from), [back.0, back.1, back.2].map(f32::from));
+    let room = |i: usize| match p[i] - b[i] {
+        d if d > 0.5 => (255.0 - b[i]) / d,
+        d if d < -0.5 => b[i] / -d,
+        _ => f32::INFINITY,
+    };
+    let t = (0..3).map(room).fold(f32::INFINITY, f32::min);
+    let t = if t.is_finite() { t.max(1.0) } else { 1.0 };
+    let v = |i: usize| (b[i] + (p[i] - b[i]) * t).round().clamp(0.0, 255.0) as u8;
+    (v(0), v(1), v(2))
 }
 
 /// The colour of the letters already on the caret's line `c` (agent desktop pixels), left of it, `ground` telling
@@ -258,24 +268,31 @@ fn beside_at(p: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
-/// Draw `text` at `at` in `colour`: `spot` takes agent desktop pixels to window pixels, `ground` tells the
-/// picture's colour at a point of the agent desktop, `inside` is the picture. At the caret: in its height, on the
-/// colour beside it, underlined in `colour`. Beside a press: in a small box of that colour, in the picture. (On the
-/// status line it is said, not drawn here.) Where it was drawn, if it was.
-pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Place, inside: RECT, spot: &dyn Fn((f64, f64)) -> (f64, f64), ground: &dyn Fn((i32, i32)) -> Option<Rgb>) -> Option<RECT> {
+/// Draw `text` at `at` in `colour`: `spot` takes agent desktop pixels to window pixels, `frame` is the picture
+/// (`f`) and the part of the agent desktop it is of, `inside` where the picture is. At the caret: as the app there
+/// would show it, on the colour beside it (`Canvas::text_as_pictured`), underlined in `colour`. Beside a press: in
+/// a small box of that colour, in the picture. (On the status line it is said, not drawn here.) Where it was
+/// drawn, if it was.
+pub(super) fn draw(canvas: &Canvas, wic: &IWICImagingFactory, (text, colour): (&str, Rgb), at: Place, inside: RECT, spot: &dyn Fn((f64, f64)) -> (f64, f64), (f, part): (&Frame, [i32; 4])) -> Option<RECT> {
+    let k = canvas.scale;
     let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
     let under = look::line(k, 2.0);
+    let ground = |p: (i32, i32)| ground_at(f, part, p);
     match at {
         Place::Caret(c) => {
-            let (a, z) = (spot((c[0] as f64, c[1] as f64)), spot((c[2] as f64, c[3] as f64)));
-            let font = Font::typed(letter_size((z.1 - a.1) as f32, k));
-            let left = near(a.0);
-            let r = RECT { left, top: near(a.1), right: left + canvas.width(text, font) + px(k, 2.0), bottom: near(z.1) };
+            // Letters of the size of the app's line, which is as high as its caret (agent desktop pixels).
+            let high = c[3].saturating_sub(c[1]).clamp(1, 512);
+            let font = Font::typed(high as f32 / LINE);
+            let wide = canvas.width_on_desktop(text, font).saturating_add(1);
+            let (a, z) = (spot((c[0] as f64, c[1] as f64)), spot((c[0] as f64 + wide as f64, c[3] as f64)));
             // The line's own ground, a little right of the caret near its top (where letters seldom reach).
             let back = ground((c[2].saturating_add(2), c[1].saturating_add(1))).unwrap_or(look::WHITE);
-            canvas.fill(r, back, 1.0);
-            // In the colour of the letters before it on the line, as it will be once committed.
-            canvas.text_grey(r, text, font, ink_beside(ground, c, back).unwrap_or(ink_on(back)));
+            // In the colour of the letters before it on the line, as it will be once committed; in a picture made
+            // smaller than the desktop that is lighter than their ink, which then is as strong as it goes.
+            let by = (f.w as f64 / part[2].max(1) as f64, f.h as f64 / part[3].max(1) as f64);
+            let ink = ink_beside(&ground, c, back).map(|p| if by.0 < 1.0 { full(p, back) } else { p }).unwrap_or(ink_on(back));
+            canvas.text_as_pictured(wic, [a.0 as f32, a.1 as f32, z.0 as f32, z.1 as f32], (wide, high as u32), by, (text, font), (ink, back));
+            let r = RECT { left: near(a.0), top: near(a.1), right: near(z.0), bottom: near(z.1) };
             canvas.fill(RECT { top: r.bottom - under.ceil() as i32, ..r }, colour, 1.0);
             Some(r)
         }
@@ -532,9 +549,14 @@ mod tests {
         assert_eq!(ground_at(&f, [0, 0, 0, 4], (0, 0)), None);
         assert_eq!(ink_on((255, 255, 255)), (0x1a, 0x1a, 0x1a));
         assert_eq!(ink_on((0x1e, 0x1e, 0x1e)), (0xf2, 0xf2, 0xf2));
-        // A caret 30 window pixels high at 125 %: letters of 18.04 (24 at 125 %, as large as the line's: a box of
-        // Malgun Gothic 16 pt, 21.3 pixels at 100 %, has a caret 28 to 29 high).
-        assert!((letter_size(30.0, 1.25) - 18.04).abs() < 0.01);
-        assert!((letter_size(28.4, 1.0) - 21.35).abs() < 0.01);
+        // A box of Malgun Gothic 16 pt (21.3 pixels a em) has a caret 28 to 29 high: a line of it.
+        assert!((28.4 / LINE - 21.35).abs() < 0.01);
+        // Letters in a picture made smaller: as strong as they go, the same way from the ground.
+        let white = (255, 255, 255);
+        assert_eq!(full((90, 90, 90), white), (0, 0, 0));
+        assert_eq!(full((120, 140, 220), white), (0, 38, 189));
+        assert_eq!(full((0xd4, 0xd4, 0xd4), (0x1e, 0x1e, 0x1e)), white);
+        assert_eq!(full((0, 0, 0), white), (0, 0, 0), "as strong already");
+        assert_eq!(full(white, white), white, "no way to go: as it is");
     }
 }

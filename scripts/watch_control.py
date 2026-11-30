@@ -361,7 +361,8 @@ try:
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)
     after = c.call("ui_tree", window="saved")[0]["content"][0]["text"]
-    check("ctrl+] again: back to watching, keys stay here", "글Z" not in after)
+    box = re.search(r'value="([^"]*)"', after)
+    check("ctrl+] again: back to watching, keys stay here", box and "Z" not in box.group(1), box.group(1)[-20:] if box else after[:80])
 
     # set_value while a viewer watches: no value is in a file of the mailbox, of a plain box, a password box, or one
     # a read-only box refused (the viewers are told which box was set, never what it was set to).
