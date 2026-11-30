@@ -1,9 +1,9 @@
 """The tray icon end to end, without touching the real keyboard or mouse: the test posts the messages the notification
-area would send (a click on the icon, the menu key), reads the tray's menu back through UI Automation (the names a
-screen reader reads) and chooses in it the same way. On your screen: the icon in the notification area for ~20 s, the
+area would send (a click on the icon, the menu key), reads the tray's menu back through MSAA (the names a screen
+reader reads) and chooses in it the same way. On your screen: the icon in the notification area for ~20 s, the
 menu for a moment, one notice ("tray-test ... 열었음") and a doppel watch window for a moment. It never touches the
 Windows start-up setting or installs the skill. Run after `cargo build --release`: python scripts/tray.py"""
-import ctypes, os, subprocess, sys, tempfile, time
+import ctypes, os, subprocess, sys, time
 from ctypes import wintypes as w
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,31 +19,54 @@ u.GetForegroundWindow.restype = w.HWND
 WM_APP, WM_CONTEXTMENU, WM_CANCELMODE, WM_CLOSE, NIN_SELECT = 0x8000, 0x007B, 0x001F, 0x0010, 0x400
 results = []
 
-# What a screen reader is given for the menu: its items through UI Automation (the tray names its owner-drawn items
-# with MSAAMENUINFO; Windows' MSAA proxy makes them UI Automation elements). With a name to choose, that item is
-# invoked, as a screen reader user would.
-UIA = r"""
-param([long]$h, [string]$choose)
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$A = [System.Windows.Automation.AutomationElement]
-$kind = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
-$items = $A::FromHandle([IntPtr]$h).FindAll([System.Windows.Automation.TreeScope]::Descendants, $kind)
-foreach ($i in $items) {
-    $p = $null; $t = '-'
-    if ($i.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $t = $p.Current.ToggleState }
-    "item`t{0}`t{1}`t{2}" -f $i.Current.Name, $i.Current.IsEnabled, $t
-}
-if ($choose) {
-    foreach ($i in $items) {
-        if ($i.Current.Name.StartsWith($choose)) {
-            $p = $null
-            if ($i.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); 'invoked' }
-            break
-        }
-    }
-}
-"""
+# What a screen reader is given for the menu: MSAA (IAccessible) of the popup menu window. The tray names its
+# owner-drawn items with MSAAMENUINFO; checks, greying and submenus are the menu's own states. (.NET's managed UI
+# Automation client reads this menu as a pane with no items; Narrator goes through MSAA for menus.)
+oleacc, oleaut = ctypes.windll.oleacc, ctypes.windll.oleaut32
+ctypes.windll.ole32.CoInitialize(None)
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+
+class VARIANT(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort), ("val", ctypes.c_longlong), ("pad", ctypes.c_longlong)]
+
+
+IID_IAccessible = GUID(0x618736E0, 0x3C3D, 0x11CF, (ctypes.c_ubyte * 8)(0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71))
+ROLE_MENUITEM, STATE_UNAVAILABLE, STATE_CHECKED = 0xC, 0x1, 0x10
+
+
+def msaa(popup, choose=""):
+    """The menu items as a screen reader gets them: (name, enabled, checked). With `choose`, the item whose name starts
+    with it is chosen by its default action, as a screen reader user would. Returns (items, chosen)."""
+    acc = ctypes.c_void_p()
+    if oleacc.AccessibleObjectFromWindow(ctypes.c_void_p(popup), ctypes.c_long(-4), ctypes.byref(IID_IAccessible), ctypes.byref(acc)) != 0 or not acc:
+        return [], False
+    vtbl = ctypes.cast(acc, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    method = lambda i, *args: ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *args)(vtbl[i])
+    count = ctypes.c_long()
+    method(8, ctypes.POINTER(ctypes.c_long))(acc, ctypes.byref(count))
+    get_name, get_role = method(10, VARIANT, ctypes.POINTER(ctypes.c_void_p)), method(13, VARIANT, ctypes.POINTER(VARIANT))
+    get_state, act = method(14, VARIANT, ctypes.POINTER(VARIANT)), method(25, VARIANT)
+    items, chosen = [], False
+    for child in range(1, count.value + 1):
+        v = VARIANT(3, 0, 0, 0, child, 0)  # VT_I4
+        role, state, bstr = VARIANT(), VARIANT(), ctypes.c_void_p()
+        get_role(acc, v, ctypes.byref(role))
+        if role.val != ROLE_MENUITEM:
+            continue
+        get_state(acc, v, ctypes.byref(state))
+        get_name(acc, v, ctypes.byref(bstr))
+        name = ctypes.wstring_at(bstr.value) if bstr.value else ""
+        if bstr.value:
+            oleaut.SysFreeString(bstr)
+        items.append((name, not state.val & STATE_UNAVAILABLE, bool(state.val & STATE_CHECKED)))
+        if choose and not chosen and name.startswith(choose):
+            chosen = act(acc, v) == 0
+    method(2)(acc)  # Release
+    return items, chosen
 
 
 def check(name, ok, detail=""):
@@ -80,20 +103,8 @@ def windows_of(cls, pid=None):
     return out
 
 
-def uia(popup, choose=""):
-    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8-sig") as f:
-        f.write(UIA)
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", f.name, str(popup), choose],
-                             capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
-    finally:
-        os.unlink(f.name)
-    items = [tuple(line.split("\t")[1:]) for line in out.splitlines() if line.startswith("item\t")]
-    return items, "invoked" in out.splitlines()
-
-
 def menu_items(tray, again=True, choose=""):
-    """Open the tray's menu, read its items as a screen reader gets them (name, enabled, toggle state), choose the
+    """Open the tray's menu, read its items as a screen reader gets them (name, enabled, checked), choose the
     item whose name starts with `choose` if given, else close the menu. Only the tray's own menu window counts. When
     no menu opens at all, say so with the window then in front, and try once more: that miss was seen (2026-11-25:
     1 run in 3, not reproduced in 22 reads) and must not read as an empty menu."""
@@ -105,7 +116,7 @@ def menu_items(tray, again=True, choose=""):
         print("     (the tray menu did not open within 5 s; front window: pid %d, %s)" % (
             pid_of(front) if front else 0, "trying once more" if again else "giving up"), flush=True)
         return menu_items(tray, False, choose) if again else ([], False)
-    items, invoked = uia(popup, choose)
+    items, invoked = msaa(popup, choose)
     if not invoked:
         u.PostMessageW(tray, WM_CANCELMODE, 0, 0)
     wait(lambda: not windows_of("#32768", mine) or None, 5)
@@ -132,7 +143,7 @@ try:
     items, _ = menu_items(tray)
     names = [n for n, _, _ in items]
     # The tray speaks Korean or English (crates/doppel/src/text.rs): either is right here.
-    check("no session: the menu says so, greyed", any(n in ("돌고 있는 세션 없음", "No sessions running") and on == "False" for n, on, _ in items), str(items))
+    check("no session: the menu says so, greyed", any(n in ("돌고 있는 세션 없음", "No sessions running") and not on for n, on, _ in items), str(items))
     commands = (("보기 창 열기", "새 세션 알림", "Windows 시작할 때 켜기", "Claude Code용 스킬 설치 (선택), ", "언어, 한국어", "끝내기"),
                 ("Open the viewer", "Notify me of new sessions", "Start with Windows", "Install the Claude Code skill (optional), ", "Language, English", "Quit"))
     check("a screen reader gets every command by its name", any(all(any(n.startswith(x) for n in names) for x in group) for group in commands), str(names))
