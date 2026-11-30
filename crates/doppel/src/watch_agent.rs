@@ -6,23 +6,22 @@ use std::path::PathBuf;
 use crate::text::W;
 use crate::watch_look as look;
 
-/// The agents with a name and colour of their own, by what their MCP client calls itself (`clientInfo.name`, measured
-/// 2026-11-30: Claude Code "claude-code", Codex "codex-mcp-client", Antigravity CLI "antigravity-client", OpenCode
-/// "opencode", Hermes Agent "hermes-agent", Cursor's agent "Cursor"; Gemini CLI "gemini-cli-mcp-client", from its
-/// source, not measured here). Checked in this order.
-const FIXED: [Fixed; 8] = [
-    (|c| c.contains("claude-code") || c == "claude code", "Claude Code", (217, 119, 87)),
-    (|c| c.contains("claude"), "Claude", (217, 119, 87)),
-    (|c| c.contains("codex"), "Codex", (127, 119, 221)),
-    (|c| c.contains("gemini"), "Gemini", (66, 133, 244)),
-    (|c| c.contains("antigravity"), "Antigravity", (66, 133, 244)), // Gemini CLI's successor: Gemini's colour (the user, 2026-11-30)
-    (|c| c == "opencode", "OpenCode", (212, 83, 126)), // the whole name, as measured: other tools may begin with it
-    (|c| c.contains("hermes"), "Hermes", (186, 140, 30)),
-    (|c| c == "cursor", "Cursor", (40, 160, 180)), // the whole name: "cursor" is in other tools' names
+/// The agents with a name and colour of their own, by the whole of what their MCP client calls itself
+/// (`clientInfo.name`, in lower case), only names measured or read in the client's source: another tool whose name
+/// only has one of these in it is another agent. Not here, not measured: Claude Desktop (its app, 1.18286.0, names
+/// one client "claude-desktop-3p", for its third-party deployments; the usual one was not found).
+const FIXED: [Fixed; 7] = [
+    ("claude-code", "Claude Code", (217, 119, 87)),    // measured 2026-11-30
+    ("codex-mcp-client", "Codex", (127, 119, 221)),    // measured 2026-11-30
+    ("gemini-cli-mcp-client", "Gemini", (66, 133, 244)), // Gemini CLI's source, not measured here
+    ("antigravity-client", "Antigravity", (66, 133, 244)), // measured 2026-11-30; Gemini CLI's successor: Gemini's colour (the user, 2026-11-30)
+    ("opencode", "OpenCode", (212, 83, 126)),          // measured 2026-11-30
+    ("hermes-agent", "Hermes", (186, 140, 30)),        // measured 2026-11-30
+    ("cursor", "Cursor", (40, 160, 180)),              // Cursor's agent, measured 2026-11-30 ("Cursor")
 ];
 
-/// Which client is that agent, its name, its colour.
-type Fixed = (fn(&str) -> bool, &'static str, (u8, u8, u8));
+/// What its client calls itself (lower case), that agent's name, its colour.
+type Fixed = (&'static str, &'static str, (u8, u8, u8));
 
 /// The colours of other agents, none of them a fixed agent's; also those a named agent takes when its own is taken.
 const OTHERS: [(u8, u8, u8); 5] = [(29, 158, 117), (140, 150, 60), (214, 92, 92), (128, 140, 170), (170, 100, 190)];
@@ -54,7 +53,7 @@ pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     // The place in OTHERS another agent's name falls on (a client with no name: the first).
     let own = |s: &str| if s.is_empty() { 0 } else { s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % OTHERS.len() };
     // Who an agent is: a named one by its place in FIXED, another one by what its client calls itself.
-    let who = |c: &str| FIXED.iter().position(|(is, _, _)| is(c)).ok_or_else(|| c.to_string());
+    let who = |c: &str| FIXED.iter().position(|(is, _, _)| *is == c).ok_or_else(|| c.to_string());
     let me = who(&c);
     let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| who(&shown_name(x).trim().to_lowercase())).collect();
     running.push(me.clone());
@@ -163,7 +162,7 @@ pub(crate) fn known_agents() -> Vec<look::Known> {
     let read = |file: &str| home.as_ref().and_then(|h| doppel_proto::read_capped(&h.join(file), SETTINGS_MAX).ok()).and_then(|raw| String::from_utf8(raw).ok());
     vec![
         look::Known { name: "Claude Code", colour: agent_style("claude-code").1, registered: read(".claude.json").is_some_and(|t| claude_registered(&t)) },
-        look::Known { name: "Codex", colour: agent_style("codex").1, registered: read(".codex/config.toml").is_some_and(|t| codex_registered(&t)) },
+        look::Known { name: "Codex", colour: agent_style("codex-mcp-client").1, registered: read(".codex/config.toml").is_some_and(|t| codex_registered(&t)) },
     ]
 }
 

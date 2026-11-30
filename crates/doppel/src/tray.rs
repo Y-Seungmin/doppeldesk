@@ -841,7 +841,7 @@ mod tests {
 
     #[test]
     fn a_session_that_asks_for_the_person_shows_and_is_announced() {
-        let mut a = session("codex", Some(600));
+        let mut a = session("codex-mcp-client", Some(600));
         a.hold = Some(doppel_proto::Hold { person: false, reason: Some("메일 계정에 로그인해 줘".into()), since_ms: 0 });
         assert_eq!(session_parts(&a), ("사람을 기다림: 메일 계정에 로그인해 줘".to_string(), "10분 전".to_string()));
         assert_eq!(dot(&a), a.colour, "a session that waits for the person has its agent's colour");
@@ -880,7 +880,7 @@ mod tests {
         let busy = session("claude-code", Some(2));
         assert_eq!(session_parts(&busy), ("작업 중 · 숨은 데스크탑".to_string(), "방금".to_string()));
         assert_eq!(dot(&busy), busy.colour);
-        let quiet = session("codex", Some(600));
+        let quiet = session("codex-mcp-client", Some(600));
         assert_eq!(session_parts(&quiet), ("조용함 · 숨은 데스크탑".to_string(), "10분 전".to_string()));
         assert_eq!(dot(&quiet), GREY);
         let new = session("", None);
@@ -914,25 +914,25 @@ mod tests {
         let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
-        assert_eq!(tip(&[session("codex", Some(2)), session("claude-code", Some(900))]), "doppeldesk · 세션 2개, 작업 중 1개");
-        assert_eq!(tip(&[session("codex", None)]), "doppeldesk · 세션 1개, 모두 조용함");
+        assert_eq!(tip(&[session("codex-mcp-client", Some(2)), session("claude-code", Some(900))]), "doppeldesk · 세션 2개, 작업 중 1개");
+        assert_eq!(tip(&[session("codex-mcp-client", None)]), "doppeldesk · 세션 1개, 모두 조용함");
     }
 
     #[test]
     fn icon_follows_the_latest_agent() {
         assert_eq!(look(&[]), (GREY, false));
-        let (codex, claude) = (session("codex", Some(300)), session("claude-code", Some(3)));
+        let (codex, claude) = (session("codex-mcp-client", Some(300)), session("claude-code", Some(3)));
         assert_eq!(look(&[codex.clone(), claude.clone()]), (claude.colour, true));
         assert_eq!(look(std::slice::from_ref(&codex)), (codex.colour, false));
         // Within one second: the one that acted later wins, not the first listed.
-        let (mut a, mut b) = (session("codex", None), session("claude-code", None));
+        let (mut a, mut b) = (session("codex-mcp-client", None), session("claude-code", None));
         (a.idle, b.idle) = (Some(1800), Some(1200));
         assert_eq!(look(&[a, b.clone()]), (b.colour, true));
     }
 
     #[test]
     fn notices() {
-        let (a, b) = (session("codex", None), session("claude-code", None));
+        let (a, b) = (session("codex-mcp-client", None), session("claude-code", None));
         assert_eq!(announce(&[&a]).0, "Codex가 자기 데스크탑을 열었음");
         assert_eq!(announce(&[&a, &b]).0, "에이전트 2개가 자기 데스크탑을 열었음");
     }
@@ -1012,7 +1012,7 @@ mod tests {
 /// Two sessions to show in the menu by hand: Claude Code working, Codex quiet for 24 minutes.
 #[cfg(test)]
 fn sample_sessions() -> [Session; 2] {
-    let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex"));
+    let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex-mcp-client"));
     let session = |(agent, colour): &mut (String, (u8, u8, u8)), idle| Session { dir: PathBuf::from(&*agent), backend: W::HiddenDesktop.s(), agent: std::mem::take(agent), colour: *colour, idle, named: true, ready: SystemTime::UNIX_EPOCH, hold: None };
     [session(&mut busy, Some(1_000)), session(&mut quiet, Some(24 * 60_000))]
 }
