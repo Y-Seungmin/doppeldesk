@@ -1,6 +1,6 @@
 """The tray icon end to end, without touching the real keyboard or mouse: the test posts the messages the notification
 area would send (a click on the icon, the menu key), reads the tray's menu back through MSAA (the names a screen
-reader reads) and chooses in it the same way. On your screen: the icon in the notification area for ~20 s, the
+reader reads) and chooses in it with keys posted to the menu (down to the item, Enter). On your screen: the icon in the notification area for ~20 s, the
 menu for a moment, one notice ("tray-test ... 열었음") and a doppel watch window for a moment. It never touches the
 Windows start-up setting or installs the skill. Run after `cargo build --release`: python scripts/tray.py"""
 import ctypes, os, subprocess, sys, time
@@ -40,22 +40,23 @@ class VARIANT(ctypes.Structure):
 
 
 IID_IAccessible = GUID(0x618736E0, 0x3C3D, 0x11CF, (ctypes.c_ubyte * 8)(0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71))
-ROLE_MENUITEM, STATE_UNAVAILABLE, STATE_CHECKED = 0xC, 0x1, 0x10
+ROLE_MENUITEM, STATE_UNAVAILABLE, STATE_FOCUSED, STATE_CHECKED, STATE_HOTTRACKED = 0xC, 0x1, 0x4, 0x10, 0x80
+WM_KEYDOWN, VK_DOWN, VK_RETURN = 0x0100, 0x28, 0x0D
 
 
-def msaa(popup, choose=""):
-    """The menu items as a screen reader gets them: (name, enabled, checked). With `choose`, the item whose name starts
-    with it is chosen by its default action, as a screen reader user would. Returns (items, chosen)."""
+def msaa(popup):
+    """The menu items as a screen reader gets them: (name, enabled, checked, selected). (Not chosen by MSAA's default
+    action: for a menu item it may click with the real mouse.)"""
     acc = ctypes.c_void_p()
     if oleacc.AccessibleObjectFromWindow(ctypes.c_void_p(popup), ctypes.c_long(-4), ctypes.byref(IID_IAccessible), ctypes.byref(acc)) != 0 or not acc:
-        return [], False
+        return []
     vtbl = ctypes.cast(acc, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
     method = lambda i, *args: ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *args)(vtbl[i])
     count = ctypes.c_long()
     method(8, ctypes.POINTER(ctypes.c_long))(acc, ctypes.byref(count))
     get_name, get_role = method(10, VARIANT, ctypes.POINTER(ctypes.c_void_p)), method(13, VARIANT, ctypes.POINTER(VARIANT))
-    get_state, act = method(14, VARIANT, ctypes.POINTER(VARIANT)), method(25, VARIANT)
-    items, chosen = [], False
+    get_state = method(14, VARIANT, ctypes.POINTER(VARIANT))
+    items = []
     for child in range(1, count.value + 1):
         v = VARIANT(3, 0, 0, 0, VALUE(child))  # VT_I4
         role, state, bstr = VARIANT(), VARIANT(), ctypes.c_void_p()
@@ -67,11 +68,9 @@ def msaa(popup, choose=""):
         name = ctypes.wstring_at(bstr.value) if bstr.value else ""
         if bstr.value:
             oleaut.SysFreeString(bstr)
-        items.append((name, not state.val & STATE_UNAVAILABLE, bool(state.val & STATE_CHECKED)))
-        if choose and not chosen and name.startswith(choose):
-            chosen = act(acc, v) == 0
+        items.append((name, not state.val & STATE_UNAVAILABLE, bool(state.val & STATE_CHECKED), bool(state.val & (STATE_FOCUSED | STATE_HOTTRACKED))))
     method(2)(acc)  # Release
-    return items, chosen
+    return items
 
 
 def check(name, ok, detail=""):
@@ -121,11 +120,22 @@ def menu_items(tray, again=True, choose=""):
         print("     (the tray menu did not open within 5 s; front window: pid %d, %s)" % (
             pid_of(front) if front else 0, "trying once more" if again else "giving up"), flush=True)
         return menu_items(tray, False, choose) if again else ([], False)
-    items, invoked = msaa(popup, choose)
+    items = msaa(popup)
+    invoked = False
+    if choose and any(n.startswith(choose) for n, _, _, _ in items):
+        # Down until MSAA says that item is the selected one (the keys pass over the heading and the lines), then
+        # Enter: posted to the menu, as its keys come; the real keyboard is not touched.
+        for _ in range(2 * len(items)):
+            now = msaa(popup)
+            if any(sel and n.startswith(choose) for n, _, _, sel in now):
+                invoked = bool(u.PostMessageW(popup, WM_KEYDOWN, VK_RETURN, 0))
+                break
+            u.PostMessageW(popup, WM_KEYDOWN, VK_DOWN, 0)
+            time.sleep(0.05)
     if not invoked:
         u.PostMessageW(tray, WM_CANCELMODE, 0, 0)
     wait(lambda: not windows_of("#32768", mine) or None, 5)
-    return items, invoked
+    return [(n, on, checked) for n, on, checked, _ in items], invoked
 
 
 if u.FindWindowW("DoppeldeskTray", None) or windows_of("DoppeldeskWatch"):
