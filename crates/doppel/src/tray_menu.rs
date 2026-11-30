@@ -2,18 +2,23 @@
 //! viewer's dark look, on a dark background (MENUINFO `hbrBack`, for its submenu too). Windows does all the rest as
 //! for any menu: where it opens on which monitor, the keys, closing on a click elsewhere, the submenu, and what a
 //! screen reader reads: each item's name is given in an MSAAMENUINFO at the start of its item data, Microsoft's
-//! documented way to name owner-drawn items; checks and greyed items are the menu's own states.
+//! documented way to name owner-drawn items; checks and greyed items are the menu's own states. With a contrast theme
+//! on, the items are drawn in Windows' own menu colours instead (`Colours`).
 
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, ExcludeClipRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
-use windows::Win32::UI::Accessibility::{MSAA_MENU_SIG, MSAAMENUINFO};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, CreateSolidBrush, DeleteObject, ExcludeClipRect, GetSysColor,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, MSAA_MENU_SIG, MSAAMENUINFO};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MENU_ITEM_FLAGS, MENUINFO, MF_CHECKED, MF_GRAYED, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR,
-    MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, PostMessageW, SetForegroundWindow, SetMenuInfo, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, PostMessageW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetMenuInfo,
+    SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -105,6 +110,49 @@ const MIN_W: f32 = 228.0;
 const MAX_W: f32 = 420.0;
 const BG: Rgb = WIN2;
 
+/// The colours the items are drawn in: the viewer's dark look, or, with a contrast theme on, Windows' own menu colours
+/// (an app that draws its own items takes the system's colours then; Microsoft, "High-contrast mode").
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Colours {
+    bg: Rgb,
+    text: Rgb,
+    /// What is said beside the text: a session's work and when, a value, an icon.
+    muted: Rgb,
+    /// A heading and a submenu's arrow.
+    faint: Rgb,
+    /// A greyed command's text.
+    off: Rgb,
+    /// The lit item, and its text.
+    hot: Rgb,
+    hot_text: Rgb,
+    line: Rgb,
+    /// A contrast theme's: the lit item is all its place, square, as Windows lights a menu item, its text and marks
+    /// in `hot_text`; a session's dot in the text's colour (its agent's colour is in the menu's look only).
+    system: bool,
+}
+
+impl Colours {
+    /// The dark look, or (`system`: COLOR_MENU, COLOR_MENUTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT and COLOR_GRAYTEXT
+    /// as GetSysColor gives them) a contrast theme's.
+    fn of(system: Option<[u32; 5]>) -> Colours {
+        let rgb = |c: u32| ((c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8); // a COLORREF is 0x00BBGGRR
+        match system {
+            None => Colours { bg: BG, text: FG, muted: MUT, faint: DIM, off: DIM, hot: mix(BG, FG, 0.08), hot_text: FG, line: mix(BG, FG, 0.12), system: false },
+            Some([menu, text, hot, hot_text, grey]) => {
+                Colours { bg: rgb(menu), text: rgb(text), muted: rgb(text), faint: rgb(text), off: rgb(grey), hot: rgb(hot), hot_text: rgb(hot_text), line: rgb(grey), system: true }
+            }
+        }
+    }
+
+    /// As Windows is set when the menu opens: a contrast theme on (SPI_GETHIGHCONTRAST, HCF_HIGHCONTRASTON) or not.
+    fn now() -> Colours {
+        let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        let read = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut HIGHCONTRASTW as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+        let on = read.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON);
+        Colours::of(on.then(|| [COLOR_MENU, COLOR_MENUTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_GRAYTEXT].map(|i| unsafe { GetSysColor(i) })))
+    }
+}
+
 /// What each owner-drawn item's data points at: its name for screen readers first, as MSAAMENUINFO must be.
 #[repr(C)]
 struct Entry {
@@ -120,6 +168,7 @@ struct Open {
     entries: Vec<Box<Entry>>,
     canvas: Canvas,
     k: f32,
+    look: Colours,
 }
 
 thread_local! {
@@ -164,7 +213,8 @@ pub fn show(owner: HWND, at: POINT, items: &[Item]) -> Option<usize> {
         let menu = CreatePopupMenu().ok()?;
         let mut entries = Vec::new();
         fill(menu, items, &mut entries);
-        let brush = CreateSolidBrush(COLORREF(BG.0 as u32 | (BG.1 as u32) << 8 | (BG.2 as u32) << 16));
+        let look = Colours::now();
+        let brush = CreateSolidBrush(COLORREF(look.bg.0 as u32 | (look.bg.1 as u32) << 8 | (look.bg.2 as u32) << 16));
         let info = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS, hbrBack: brush, ..Default::default() };
         let _ = SetMenuInfo(menu, &info);
         // Laid out at the DPI of the monitor it opens on (the process is per-monitor aware).
@@ -174,7 +224,7 @@ pub fn show(owner: HWND, at: POINT, items: &[Item]) -> Option<usize> {
         let chosen = match Canvas::new() {
             Ok(mut canvas) => {
                 canvas.scale = k;
-                OPEN.set(Some(Open { entries, canvas, k }));
+                OPEN.set(Some(Open { entries, canvas, k, look }));
                 // Without this the menu stays open when the person clicks elsewhere.
                 let _ = SetForegroundWindow(owner);
                 let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, at.x, at.y, Some(0), owner, None).0 as usize;
@@ -234,10 +284,10 @@ pub fn draw(lp: LPARAM) -> bool {
     OPEN.with_borrow_mut(|open| {
         let Some(open) = open else { return false };
         let Some(e) = entry_of(open, d.itemData) else { return false };
-        let (item, k, r) = (e.item.clone(), open.k, d.rcItem);
+        let (item, k, r, look) = (e.item.clone(), open.k, d.rcItem, open.look);
         let size = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
         if open.canvas.begin_dc(d.hDC, r, k) {
-            draw_item(&open.canvas, &item, size, (d.itemState.0 & ODS_SELECTED.0) != 0, k);
+            draw_item(&open.canvas, &item, size, (d.itemState.0 & ODS_SELECTED.0) != 0, k, &look);
             let _ = open.canvas.end();
         }
         // A submenu's arrow is drawn by the menu after this, in the light theme's colour: ours is drawn already.
@@ -250,45 +300,52 @@ pub fn draw(lp: LPARAM) -> bool {
     })
 }
 
-/// One item in `r` (its own place, from its top-left corner), lit when `hot`, at scale `k`.
-fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32) {
+/// One item in `r` (its own place, from its top-left corner), lit when `hot`, at scale `k`, in `look`'s colours.
+fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32, look: &Colours) {
     let px = |v: f32| (v * k).round() as i32;
-    c.fill(r, BG, 1.0);
-    if hot && !matches!(item, Item::Heading(_) | Item::Line) {
-        c.fill_round(RECT { left: r.left + px(INSET), right: r.right - px(INSET), ..r }, 4.0 * k, mix(BG, FG, 0.08), 1.0);
+    c.fill(r, look.bg, 1.0);
+    let lit = hot && !matches!(item, Item::Heading(_) | Item::Line);
+    if lit && look.system {
+        c.fill(r, look.hot, 1.0);
+    } else if lit {
+        c.fill_round(RECT { left: r.left + px(INSET), right: r.right - px(INSET), ..r }, 4.0 * k, look.hot, 1.0);
     }
-    let on = if matches!(item, Item::Cmd { on: false, .. }) { DIM } else { FG };
+    // On a contrast theme's lit item, what is drawn on it is in its text colour.
+    let on_hot = |c: Rgb| if lit && look.system { look.hot_text } else { c };
+    let (text, muted, faint) = (on_hot(look.text), on_hot(look.muted), on_hot(look.faint));
+    let on = if matches!(item, Item::Cmd { on: false, .. }) { look.off } else { text };
     let icon_at = RECT { left: r.left + px(ICON_X), top: r.top, right: r.left + px(ICON_X + 16.0), bottom: r.bottom };
     let text_x = r.left + px(TEXT_X);
     match item {
-        Item::Heading(t) => c.text(RECT { left: r.left + px(ICON_X), top: r.top + px(6.0), ..r }, t, SMALL, DIM, false),
-        Item::Line => c.fill(RECT { left: r.left + px(INSET), top: r.top + px(4.0), right: r.right - px(INSET), bottom: r.top + px(4.0) + 1.max(px(1.0)) }, mix(BG, FG, 0.12), 1.0),
+        Item::Heading(t) => c.text(RECT { left: r.left + px(ICON_X), top: r.top + px(6.0), ..r }, t, SMALL, faint, false),
+        Item::Line => c.fill(RECT { left: r.left + px(INSET), top: r.top + px(4.0), right: r.right - px(INSET), bottom: r.top + px(4.0) + 1.max(px(1.0)) }, look.line, 1.0),
         Item::Session { dot, name, sub, when, .. } => {
-            c.disc(((icon_at.left + icon_at.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0), 3.5 * k, *dot, 1.0);
+            let dot = if look.system { text } else { *dot };
+            c.disc(((icon_at.left + icon_at.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0), 3.5 * k, dot, 1.0);
             let when_w = c.width(when, SMALL);
             let right = r.right - px(RIGHT);
-            c.text(RECT { left: right - when_w, right, ..r }, when, SMALL, MUT, false);
+            c.text(RECT { left: right - when_w, right, ..r }, when, SMALL, muted, false);
             let room = right - when_w - px(8.0);
             let mid = (r.top + r.bottom) / 2;
-            c.text(RECT { left: text_x, top: mid - px(19.0), right: room, bottom: mid + px(1.0) }, name, BODY, FG, false);
-            c.text(RECT { left: text_x, top: mid, right: room, bottom: mid + px(17.0) }, sub, SMALL, MUT, false);
+            c.text(RECT { left: text_x, top: mid - px(19.0), right: room, bottom: mid + px(1.0) }, name, BODY, text, false);
+            c.text(RECT { left: text_x, top: mid, right: room, bottom: mid + px(17.0) }, sub, SMALL, muted, false);
         }
-        Item::Cmd { icon, text, check, value, more, .. } => {
+        Item::Cmd { icon, text: label, check, value, more, .. } => {
             let glyph = if *check { Some(CHECK) } else { *icon };
             if let Some(g) = glyph {
-                c.text(icon_at, &g.to_string(), Font::icon(13.0), if *check { FG } else { MUT }, true);
+                c.text(icon_at, &g.to_string(), Font::icon(13.0), if *check { text } else { muted }, true);
             }
             let mut right = r.right - px(RIGHT);
             if !more.is_empty() {
-                c.text(RECT { left: right - px(12.0), right, ..r }, &CHEVRON.to_string(), Font::icon(10.0), DIM, true);
+                c.text(RECT { left: right - px(12.0), right, ..r }, &CHEVRON.to_string(), Font::icon(10.0), faint, true);
                 right -= px(18.0);
             }
             if !value.is_empty() {
                 let vw = c.width(value, SMALL);
-                c.text(RECT { left: right - vw, right, ..r }, value, SMALL, MUT, false);
+                c.text(RECT { left: right - vw, right, ..r }, value, SMALL, muted, false);
                 right -= vw + px(8.0);
             }
-            c.text(RECT { left: text_x, right, ..r }, text, BODY, on, false);
+            c.text(RECT { left: text_x, right, ..r }, label, BODY, on, false);
         }
     }
 }
@@ -297,6 +354,11 @@ fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32) {
 /// and BGRA rows, top first (`tray::menu_preview`; the menu's own frame and margins are not in it).
 #[cfg(test)]
 pub fn picture(items: &[Item], hot: Option<usize>, k: f32) -> Option<(u32, u32, Vec<u8>)> {
+    picture_in(items, hot, k, &Colours::of(None))
+}
+
+#[cfg(test)]
+fn picture_in(items: &[Item], hot: Option<usize>, k: f32, look: &Colours) -> Option<(u32, u32, Vec<u8>)> {
     let mut c = Canvas::new().ok()?;
     c.scale = k;
     let w = items.iter().map(|i| width(&c, i, k)).fold(0.0f32, f32::max).round() as i32;
@@ -304,7 +366,7 @@ pub fn picture(items: &[Item], hot: Option<usize>, k: f32) -> Option<(u32, u32, 
     let mut y = 0;
     for (n, item) in items.iter().enumerate() {
         let bottom = y + (item.height() * k).round() as i32;
-        draw_item(&c, item, RECT { left: 0, top: y, right: w, bottom }, hot == Some(n), k);
+        draw_item(&c, item, RECT { left: 0, top: y, right: w, bottom }, hot == Some(n), k, look);
         y = bottom;
     }
     c.picture_end(&bitmap)
@@ -357,12 +419,33 @@ mod tests {
     }
 
     #[test]
+    fn with_a_contrast_theme_the_menu_takes_windows_colours() {
+        // GetSysColor's COLORREFs (0x00BBGGRR): a menu of black, white text, a cyan highlight with black text, green grey.
+        let look = Colours::of(Some([0x0000_0000, 0x00FF_FFFF, 0x00FF_FF00, 0x0000_0000, 0x0000_FF00]));
+        assert_eq!((look.bg, look.text, look.hot, look.hot_text, look.off), ((0, 0, 0), (255, 255, 255), (0, 255, 255), (0, 0, 0), (0, 255, 0)));
+        assert!(look.system && !Colours::of(None).system);
+        assert_eq!(Colours::of(None).bg, BG, "no contrast theme: the dark look");
+        // A lit command: its whole place in the highlight, its corners too (square, as Windows lights a menu item).
+        let (w, h, px) = picture_in(&[Item::cmd(1, None, "Quit")], Some(0), 1.0, &look).unwrap();
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            (px[i + 2], px[i + 1], px[i]) // BGRA
+        };
+        assert_eq!(at(0, 0), (0, 255, 255));
+        assert_eq!(at(w - 1, h - 1), (0, 255, 255));
+        // Not lit: the menu's colour.
+        let (w, _, px) = picture_in(&[Item::cmd(1, None, "Quit")], None, 1.0, &look).unwrap();
+        assert_eq!((px[2], px[1], px[0]), (0, 0, 0));
+        assert!(w > 0);
+    }
+
+    #[test]
     fn a_menu_asked_for_while_one_is_open_is_not_opened() {
         let menu = unsafe { CreatePopupMenu() }.unwrap();
         let mut entries = Vec::new();
         fill(menu, &[Item::cmd(1, None, "Open the viewer")], &mut entries);
         let first = &*entries[0] as *const Entry as usize;
-        OPEN.set(Some(Open { entries, canvas: Canvas::new().unwrap(), k: 1.0 }));
+        OPEN.set(Some(Open { entries, canvas: Canvas::new().unwrap(), k: 1.0, look: Colours::of(None) }));
         assert_eq!(show(HWND::default(), POINT::default(), &[Item::cmd(2, None, "Quit")]), None);
         // The open one's items are where they were: not let go of, not replaced.
         assert!(OPEN.with_borrow(|o| o.as_ref().is_some_and(|o| o.entries.len() == 1 && &*o.entries[0] as *const Entry as usize == first)));
