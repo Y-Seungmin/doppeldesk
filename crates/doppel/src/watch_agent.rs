@@ -8,13 +8,14 @@ use crate::watch_look as look;
 
 /// The agents with a name and colour of their own, by what their MCP client calls itself (`clientInfo.name`, measured
 /// 2026-11-30: Claude Code "claude-code", Codex "codex-mcp-client", Antigravity CLI "antigravity-client", OpenCode
-/// "opencode", Hermes Agent "hermes-agent", Cursor's agent "Cursor"; Gemini as before). Checked in this order.
+/// "opencode", Hermes Agent "hermes-agent", Cursor's agent "Cursor"; Gemini CLI "gemini-cli-mcp-client", from its
+/// source, not measured here). Checked in this order.
 const FIXED: [Fixed; 8] = [
     (|c| c.contains("claude-code") || c == "claude code", "Claude Code", (217, 119, 87)),
     (|c| c.contains("claude"), "Claude", (217, 119, 87)),
     (|c| c.contains("codex"), "Codex", (127, 119, 221)),
     (|c| c.contains("gemini"), "Gemini", (66, 133, 244)),
-    (|c| c.contains("antigravity"), "Antigravity", (29, 158, 117)),
+    (|c| c.contains("antigravity"), "Antigravity", (66, 133, 244)), // Gemini CLI's successor: Gemini's colour (the user, 2026-11-30)
     (|c| c.starts_with("opencode"), "OpenCode", (212, 83, 126)),
     (|c| c.contains("hermes"), "Hermes", (186, 140, 30)),
     (|c| c.contains("cursor"), "Cursor", (40, 160, 180)),
@@ -23,8 +24,8 @@ const FIXED: [Fixed; 8] = [
 /// Which client is that agent, its name, its colour.
 type Fixed = (fn(&str) -> bool, &'static str, (u8, u8, u8));
 
-/// The colours of other agents, none of them a fixed agent's.
-const OTHERS: [(u8, u8, u8); 4] = [(140, 150, 60), (214, 92, 92), (128, 140, 170), (170, 100, 190)];
+/// The colours of other agents, none of them a fixed agent's; also those a named agent takes when its own is taken.
+const OTHERS: [(u8, u8, u8); 5] = [(29, 158, 117), (140, 150, 60), (214, 92, 92), (128, 140, 170), (170, 100, 190)];
 
 /// What an agent without a name of its own is called: what its client calls itself (up to 24 characters), without
 /// a `-mcp-client`, `-client` or `-cli` at its end.
@@ -40,36 +41,52 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
     style_among(client, &[])
 }
 
-/// The same among the agents of the sessions running (`clients`, what each one's client calls itself): another
-/// agent takes the colour its name falls on unless an agent before it (by name) took it, then the next one that is
-/// free; so two agents running are told apart, and an agent keeps its colour from day to day unless it meets one
-/// that falls on the same. The tray and the viewer give the same list the same colours.
+/// The same among the agents of the sessions running (`clients`, what each one's client calls itself), so that two
+/// agents running are told apart: each agent once, the named ones first in `FIXED`'s order, then the others by
+/// name, takes its own colour (a named agent's, or the one another's name falls on) unless an agent before it took
+/// it; then a named agent takes the first free colour of `OTHERS`, another agent the next free one after its own.
+/// So Gemini and Antigravity, of one colour, differ when both run; an agent keeps its colour from day to day unless
+/// it meets one of the same; the tray and the viewer give the same list the same colours.
 pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     let client = shown_name(client);
     let c = client.trim().to_lowercase();
-    if let Some((_, name, colour)) = FIXED.iter().find(|(is, _, _)| is(&c)) {
-        return ((*name).into(), *colour);
-    }
     if c.is_empty() {
         return (W::Agent.s().into(), (29, 158, 117));
     }
     let hash = |s: &str| s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
-    // The other agents running, each once, in the order of their names; this one among them.
-    let mut others: Vec<String> = clients.iter().map(|x| shown_name(x).trim().to_lowercase()).filter(|x| !x.is_empty() && !FIXED.iter().any(|(is, _, _)| is(x))).collect();
-    others.push(c.clone());
-    others.sort();
-    others.dedup();
-    let mut taken: Vec<usize> = Vec::new();
-    let mut mine = hash(&c) % OTHERS.len();
-    for other in &others {
-        let first = hash(other) % OTHERS.len();
-        let at = (0..OTHERS.len()).map(|step| (first + step) % OTHERS.len()).find(|i| !taken.contains(i)).unwrap_or(first);
-        taken.push(at);
-        if *other == c {
-            mine = at;
+    // Who an agent is: a named one by its place in FIXED, another one by what its client calls itself.
+    let who = |c: &str| FIXED.iter().position(|(is, _, _)| is(c)).ok_or_else(|| c.to_string());
+    let me = who(&c);
+    let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| shown_name(x).trim().to_lowercase()).filter(|x| !x.is_empty()).map(|x| who(&x)).collect();
+    running.push(me.clone());
+    running.sort(); // Ok (named) before Err (other); each by place or name
+    running.dedup();
+    let mut taken: Vec<(u8, u8, u8)> = Vec::new();
+    let mut mine = (0, 0, 0);
+    for agent in &running {
+        let first = match agent {
+            Ok(i) => FIXED[*i].2,
+            Err(name) => OTHERS[hash(name) % OTHERS.len()],
+        };
+        let start = match agent {
+            Ok(_) => 0,
+            Err(name) => hash(name) % OTHERS.len(),
+        };
+        let colour = if taken.contains(&first) {
+            (0..OTHERS.len()).map(|step| OTHERS[(start + step) % OTHERS.len()]).find(|c| !taken.contains(c)).unwrap_or(first)
+        } else {
+            first
+        };
+        taken.push(colour);
+        if *agent == me {
+            mine = colour;
         }
     }
-    (trimmed(client.trim()), OTHERS[mine])
+    let name = match &me {
+        Ok(i) => FIXED[*i].1.to_string(),
+        Err(_) => trimmed(client.trim()),
+    };
+    (name, mine)
 }
 
 /// What a client calls itself (anything it chose) as it can be shown, in the window's header, the tray's menu
@@ -204,6 +221,20 @@ mod tests {
         // The same agent twice is one agent.
         let twice = vec!["alpha".to_string(), "alpha".to_string(), "beta".to_string()];
         assert_ne!(style_among("alpha", &twice).1, style_among("beta", &twice).1);
+        // Named agents of one colour (Antigravity has Gemini's): alone, each has it; together, the one first in
+        // FIXED keeps it and the other takes the first free colour; two sessions of one agent are one agent.
+        let (gemini, antigravity) = ("gemini-cli-mcp-client".to_string(), "antigravity-client".to_string());
+        assert_eq!(agent_style(&gemini), ("Gemini".to_string(), (66, 133, 244)));
+        assert_eq!(agent_style(&antigravity), ("Antigravity".to_string(), (66, 133, 244)));
+        let both = vec![antigravity.clone(), gemini.clone(), antigravity.clone()];
+        assert_eq!(style_among(&gemini, &both), ("Gemini".to_string(), (66, 133, 244)));
+        assert_eq!(style_among(&antigravity, &both), ("Antigravity".to_string(), OTHERS[0]));
+        // An other agent whose own colour a named agent took moves on too.
+        let first = |n: &str| OTHERS.iter().position(|c| *c == agent_style(n).1).unwrap();
+        let other = ["a", "b", "c", "d", "e", "f", "g", "h"].into_iter().find(|n| first(n) == 0).unwrap();
+        let three = vec![gemini.clone(), antigravity.clone(), other.to_string()];
+        let colours: Vec<_> = three.iter().map(|n| style_among(n, &three).1).collect();
+        assert!(colours[0] != colours[1] && colours[1] != colours[2] && colours[0] != colours[2], "{colours:?}");
     }
 
     #[test]
