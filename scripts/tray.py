@@ -163,7 +163,7 @@ try:
     time.sleep(1.5)  # the tray looks once a second
     items, invoked = menu_items(tray, choose="tray-test, ")
     mine = [n for n, _, _ in items if n.startswith("tray-test, ")]
-    check("the session is read with its agent, work and backend", len(mine) == 1 and (("숨은 데스크탑" in mine[0] and "작업 중" in mine[0]) or ("Hidden desktop" in mine[0] and "Working" in mine[0])), str(names))
+    check("the session is read with its agent, work and backend", len(mine) == 1 and (("숨은 데스크탑" in mine[0] and "작업 중" in mine[0]) or ("Hidden desktop" in mine[0] and "Working" in mine[0])), str(items))
     # Chosen by its name, it opens the viewer, as "Open the viewer" does (the viewer follows the sessions itself).
     check("the session's line opens the viewer", invoked and wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
     _, again = menu_items(tray, choose="tray-test, ")

@@ -179,12 +179,13 @@ pub fn show(owner: HWND, at: POINT, items: &[Item]) -> Option<usize> {
                 let _ = SetForegroundWindow(owner);
                 let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, at.x, at.y, Some(0), owner, None).0 as usize;
                 let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-                OPEN.set(None);
                 (cmd != 0).then_some(cmd)
             }
             Err(_) => None,
         };
+        // The menu goes before its items' data: each item's dwItemData points into `entries`.
         let _ = DestroyMenu(menu); // and its submenu
+        OPEN.set(None);
         let _ = DeleteObject(brush.into());
         chosen
     }
