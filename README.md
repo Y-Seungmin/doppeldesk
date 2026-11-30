@@ -18,7 +18,7 @@ The agent works on its own desktop. Your mouse, keyboard and screen stay yours.
 
 A second Windows desktop for AI agents. The agent sees and drives its own desktop over MCP while yours stays untouched: no stolen mouse, no windows popping up.
 
-Status: **early**. All 18 v1 tools work end to end on the hidden desktop (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`); on Windows Sandbox the first ten did (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on one Windows 11 Pro PC only.
+Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on one Windows 11 Pro PC only.
 
 ## Backends
 

@@ -18,7 +18,7 @@
 
 AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트는 MCP로 자기 데스크탑을 보고 조작하고, 사용자의 데스크탑은 건드리지 않습니다: 마우스를 뺏지 않고, 창이 튀어나오지 않습니다.
 
-상태: **초기**. v1 도구 18개 모두 숨은 데스크탑에서 처음부터 끝까지 동작합니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). Windows Sandbox에서는 처음 열 개가 동작했고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro PC 한 대에서만 시험했습니다.
+상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro PC 한 대에서만 시험했습니다.
 
 ## 백엔드
 
