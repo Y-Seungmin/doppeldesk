@@ -128,6 +128,7 @@ words! {
     ProblemNoAnswer: "Some input wasn't acknowledged.", "입력에 답이 없음";
     ProblemNotWritten: "Couldn't send your input to the agent screen.", "에이전트 화면에 입력을 보내지 못함";
     ProblemTooBig: "That input is too large to send.", "너무 큰 입력이라 보내지 않음";
+    ProblemSomeWent: "Only {done} of {total} inputs went through. The rest didn't.", "입력 {total}개 중 앞의 {done}개만 실행됨, 나머지는 안 됨";
     NoScreenToControl: "There's no agent screen to control yet", "조작할 에이전트 화면이 아직 없음";
     BackToWatching: "The session changed or ended, so you're back to watching.", "조작하던 세션이 바뀌거나 끝나서 보기로 돌아옴";
     Working: "Working", "작업 중";
@@ -342,8 +343,11 @@ mod tests {
                     &head[head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_')).map_or(0, |j| j + 1)..]
                 };
                 let keys: Vec<&str> = receiver.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()).collect();
+                // Each branch of a bracketed if/else is a key itself.
+                let key_alone = |b: &str| b.trim().strip_prefix("W::").is_some_and(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()));
+                let branches_are_keys = receiver.split('{').skip(1).all(|b| key_alone(b.split('}').next().unwrap_or_default()));
                 // A call whose receiver is not a key written there could not be checked: write it so.
-                if keys.is_empty() {
+                if keys.is_empty() || !branches_are_keys {
                     return Err(format!("a call of words whose receiver is not W::Key on its line: {line}"));
                 }
                 for key in keys {
@@ -369,6 +373,9 @@ mod tests {
         assert!(check_calls(r#"W::DescClick.with(&[("wrong", &format!("{:?}", ("target", "Save")))])"#).is_err());
         assert!(check_calls(r#"W::DescClick.with(&[("target", &W::FailedSaid.with(&[("what", "x")]))])"#) == Ok(2));
         assert!(check_calls(r#"W::FailedSaid.with(&[("x", &W::FailedSaid.with(&[("what", "y")]))])"#).is_err());
+        // A bracketed if/else whose every branch is a key is checked; one with a branch that is not, is not.
+        assert_eq!(check_calls(r#"(if a { W::FailedSaid } else { W::Done }).with(&[("what", "x")])"#), Ok(2));
+        assert!(check_calls(r#"let w = W::DescClick; (if false { W::Done } else { w }).with(&[])"#).is_err());
     }
 
     #[test]

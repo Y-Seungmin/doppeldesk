@@ -650,6 +650,14 @@ mod viewer_tests {
         let (error, ran) = play(Some("the window did not answer"));
         assert_eq!(error.as_deref(), Some("input 2 of 4 failed, the rest skipped: the window did not answer"));
         assert_eq!(ran, ["a", "second"]);
+        // Every input before the one named ran without an error: the viewer says that many went through.
+        let mut answers = vec![None, None, Some("the window did not answer".to_string()), None].into_iter();
+        let mut ran = 0;
+        let error = run_inputs((0..4).map(|_| Action::Key { keys: "a".into() }).collect(), |_| {
+            ran += 1;
+            answers.next().unwrap()
+        });
+        assert_eq!((error.as_deref(), ran), (Some("input 3 of 4 failed, the rest skipped: the window did not answer"), 3));
     }
 }
 

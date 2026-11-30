@@ -110,7 +110,7 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
 /// and its notices: line breaks and tabs as spaces, other control characters (a NUL would end a notice's title
 /// there) and the marks that turn text around left out.
 fn shown_name(client: &str) -> String {
-    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let turns = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     client.chars().filter_map(|c| if c.is_whitespace() { Some(' ') } else if c.is_control() || turns(c) { None } else { Some(c) }).collect()
 }
 
@@ -1599,10 +1599,14 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
 /// English texts, shared with `doppel view`; this window says them in its own words (`text`). One that is not
 /// known is shown as it is.
 fn problem_text(p: &str) -> String {
-    // A batch the agent desktop stopped at one of its inputs (doppel-guest `run_inputs`): said as why that one
-    // failed (which of them it was does not fit the status line, and the person needs only what to do).
-    if let Some((_, why)) = p.strip_prefix("input ").and_then(|r| r.split_once(", the rest skipped: ")) {
-        return problem_text(why);
+    // A batch the agent desktop stopped at one of its inputs (doppel-guest `run_inputs`): every one before it went
+    // through, so a batch stopped after its first says how many did (why that one failed says nothing was run);
+    // one stopped at its first is said as why.
+    if let Some((at, why)) = p.strip_prefix("input ").and_then(|r| r.split_once(", the rest skipped: ")) {
+        return match at.strip_suffix(" failed").and_then(|a| a.split_once(" of ")).and_then(|(n, total)| Some((n.parse::<usize>().ok()?, total))) {
+            Some((n, total)) if n > 1 => W::ProblemSomeWent.with(&[("done", &(n - 1).to_string()), ("total", total)]),
+            _ => problem_text(why),
+        };
     }
     const KNOWN: [(&str, W); 13] = [
         ("the viewer had already given up on it", W::ProblemGaveUp),
@@ -3305,8 +3309,12 @@ mod tests {
         }
         assert_eq!(problem_text("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
                    "에이전트 화면에 입력을 보내지 못함: 지정된 경로를 찾을 수 없습니다. (os error 3)");
-        // A batch the agent desktop stopped at one of its inputs: why that one failed, as the others are said.
-        assert_eq!(problem_text("input 2 of 4 failed, the rest skipped: expired before it could run (the agent desktop was busy); nothing was done"),
+        // A batch the agent desktop stopped at one of its inputs: those before it went through (doppel-guest
+        // run_inputs), so a batch stopped after the first says so, not why (which says nothing was run); one
+        // stopped at its first is said as why.
+        assert_eq!(problem_text("input 2 of 4 failed, the rest skipped: the viewer had already given up on it (the agent desktop was busy)"),
+                   "입력 4개 중 앞의 1개만 실행됨, 나머지는 안 됨");
+        assert_eq!(problem_text("input 1 of 3 failed, the rest skipped: expired before it could run (the agent desktop was busy); nothing was done"),
                    "에이전트 화면이 바빠서 입력이 실행되지 못함");
         assert_eq!(problem_text("input 1 of 3 failed, the rest skipped: the window did not answer"), "the window did not answer");
         assert_eq!(problem_text("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
@@ -3344,6 +3352,9 @@ mod tests {
         assert_eq!(agent_style("Demo\u{0}Beta").0, "DemoBeta");
         assert_eq!(agent_style("Demo\nAgent\u{7}").0, "Demo Agent");
         assert_eq!(agent_style("abc\u{202e}fed\u{2066}").0, "abcfed");
+        // All of Unicode's Bidi_Control: U+061C, U+200E-200F, U+202A-202E, U+2066-2069.
+        let turns: String = ['\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'].iter().map(|c| format!("{c}x")).collect();
+        assert_eq!(agent_style(&turns).0, "x".repeat(12));
         assert_eq!(agent_style("\u{0}\u{1b} ").0, "에이전트");
         let other = agent_style("my-agent");
         assert_eq!(other.0, "my-agent");
