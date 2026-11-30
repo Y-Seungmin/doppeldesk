@@ -55,10 +55,12 @@ words! {
     TrayEnglish: "English", "English";
     TrayKorean: "한국어", "한국어";
     TrayQuit: "Quit", "끝내기";
-    SessionByPerson: "{agent} · {backend} · You're in control (agent paused)", "{agent} · {backend} · 사람이 조작 중 (에이전트는 멈춤)";
-    SessionWaits: "{agent} · {backend} · Waiting for you: {reason}", "{agent} · {backend} · 사람을 기다림: {reason}";
-    SessionBusy: "Working · last action {ago}", "작업 중 · {ago} 동작";
-    SessionQuiet: "Idle · last action {ago}", "조용함 · 마지막 동작 {ago}";
+    TraySessions: "Sessions", "세션";
+    SessionByPerson: "You're in control (agent paused)", "사람이 조작 중 (에이전트는 멈춤)";
+    SessionWaits: "Waiting for you: {reason}", "사람을 기다림: {reason}";
+    SessionBusy: "Working · {backend}", "작업 중 · {backend}";
+    SessionQuiet: "Idle · {backend}", "조용함 · {backend}";
+    SessionNoActions: "No actions yet · {backend}", "아직 동작 없음 · {backend}";
     TipCalls: "doppeldesk · sessions: {n}, waiting for you: {calls}", "doppeldesk · 세션 {n}개, 사람을 기다리는 세션 {calls}개";
     TipNone: "doppeldesk · No sessions running", "doppeldesk · 돌고 있는 세션 없음";
     TipQuiet: "doppeldesk · sessions: {n}, all idle", "doppeldesk · 세션 {n}개, 모두 조용함";
@@ -223,10 +225,11 @@ const LANGUAGE_VALUE: PCWSTR = w!("Language");
 /// 0 while not read yet, else 1 + the language.
 static NOW: AtomicU8 = AtomicU8::new(0);
 
-/// The language of this process (in tests, Korean: what they compare against does not hang on this PC).
+/// The language of this process (in tests, Korean: what they compare against does not hang on this PC; English
+/// only for a picture taken by hand with DOPPEL_TEST_LANG=en, such as `tray::menu_preview`).
 pub fn lang() -> Lang {
     if cfg!(test) {
-        return Lang::Ko;
+        return if std::env::var_os("DOPPEL_TEST_LANG").is_some_and(|v| v == "en") { Lang::En } else { Lang::Ko };
     }
     match NOW.load(Ordering::Relaxed) {
         1 => Lang::En,

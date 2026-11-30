@@ -23,16 +23,14 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
-    IsIconic, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindowAsync,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_NULL, WM_TIMER, WNDCLASSW,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    GetSystemMetrics, HICON, ICONINFO, IsIconic, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
+    SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_TIMER, WNDCLASSW,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use crate::text::{Lang, W};
+use crate::tray_menu::Item;
 use crate::watch_agent::agent_style;
 
 const CALLBACK: u32 = WM_APP + 1;
@@ -118,6 +116,8 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         let _ = FreeConsole();
+        // The menu is laid out at the DPI of the screen it opens on (`tray_menu`), not scaled up blurred.
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("doppeldesk");
         let mut st = State { local, sessions: Vec::new(), known: Vec::new(), asking: Vec::new(), look: None, icon: None, tip: String::new() };
         st.sessions = scan(&st.local);
@@ -368,46 +368,49 @@ fn short_units(text: &str, n: usize) -> String {
     format!("{kept}…")
 }
 
+/// The items of the tray's menu (`tray_menu`): the sessions first, each a line that opens it in the viewer, then
+/// the commands.
+fn menu_items(sessions: &[Session]) -> Vec<Item> {
+    let checked = |id, text: &str, on: bool| Item::cmd(id, None, text).checked(on);
+    let off = |text: &str| Item::cmd(0, None, text).off();
+    let mut items = vec![Item::Heading(W::TraySessions.s().into())];
+    if sessions.is_empty() {
+        items.push(off(W::TrayNoSessions.s()));
+    }
+    for (i, s) in sessions.iter().enumerate() {
+        let (sub, when) = session_parts(s);
+        items.push(Item::Session { id: CMD_SESSION + i, dot: dot(s), name: s.agent.clone(), sub, when });
+    }
+    items.push(Item::Line);
+    items.push(Item::cmd(CMD_WATCH, Some(crate::tray_menu::EYE), W::TrayOpenViewer.s()));
+    items.push(checked(CMD_NOTIFY, W::TrayNotify.s(), notify_on()));
+    items.push(if autostart_fits() { checked(CMD_AUTOSTART, W::TrayAutostart.s(), autostart_on()) } else { off(W::TrayAutostartTooLong.s()) });
+    // The language of the tray and of viewers opened from now on: the same as Windows, or one chosen. The value
+    // shown is the language in use.
+    let chosen = crate::text::chosen();
+    let more = [(CMD_LANG_WINDOWS, W::TrayLanguageWindows, chosen.is_none()), (CMD_LANG_EN, W::TrayEnglish, chosen == Some(Lang::En)), (CMD_LANG_KO, W::TrayKorean, chosen == Some(Lang::Ko))]
+        .into_iter()
+        .map(|(id, text, on)| checked(id, text.s(), on))
+        .collect();
+    let value = if crate::text::lang() == Lang::Ko { W::TrayKorean } else { W::TrayEnglish }.s().into();
+    items.push(Item::Cmd { id: 0, icon: None, text: W::TrayLanguage.s().into(), check: false, value, more, on: true });
+    items.push(Item::Line);
+    items.push(Item::cmd(CMD_QUIT, None, W::TrayQuit.s()));
+    items
+}
+
 fn menu(hwnd: HWND, pt: POINT) {
     let sessions = STATE.with_borrow(|s| s.as_ref().map(|s| s.sessions.clone()).unwrap_or_default());
     unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        let item = |flags, id: usize, text: &str| {
-            let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
-        };
-        if sessions.is_empty() {
-            item(MF_STRING | MF_GRAYED, 0, W::TrayNoSessions.s());
-        }
-        // Lines to read, not to choose: the viewer follows whichever session acted last and cannot be pointed at
-        // one, so a row that opened it would promise a session it does not show. Not greyed: they are not off.
-        for (i, line) in sessions.iter().map(session_line).enumerate() {
-            item(MF_STRING | MF_DISABLED, CMD_SESSION + i, &line);
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        item(MF_STRING, CMD_WATCH, W::TrayOpenViewer.s());
-        let _ = SetMenuDefaultItem(m, CMD_WATCH as u32, 0);
-        item(MF_STRING | if notify_on() { MF_CHECKED } else { Default::default() }, CMD_NOTIFY, W::TrayNotify.s());
-        if autostart_fits() {
-            item(MF_STRING | if autostart_on() { MF_CHECKED } else { Default::default() }, CMD_AUTOSTART, W::TrayAutostart.s());
-        } else {
-            item(MF_STRING | MF_GRAYED, 0, W::TrayAutostartTooLong.s());
-        }
-        // The language of the tray and of viewers opened from now on: the same as Windows, or one chosen.
-        if let Ok(sub) = CreatePopupMenu() {
-            let chosen = crate::text::chosen();
-            for (id, text, on) in [(CMD_LANG_WINDOWS, W::TrayLanguageWindows, chosen.is_none()), (CMD_LANG_EN, W::TrayEnglish, chosen == Some(Lang::En)), (CMD_LANG_KO, W::TrayKorean, chosen == Some(Lang::Ko))] {
-                let _ = AppendMenuW(sub, MF_STRING | if on { MF_CHECKED } else { Default::default() }, id, &HSTRING::from(text.s()));
-            }
-            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(W::TrayLanguage.s()));
-        }
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        item(MF_STRING, CMD_QUIT, W::TrayQuit.s());
-        // Without this the menu stays open when the person clicks elsewhere.
+        // The shell let this window come to the front for the click on the icon: the menu takes that over.
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None).0 as usize;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
+        let cmd = crate::tray_menu::show(pt, menu_items(&sessions)).unwrap_or(0);
         match cmd {
+            CMD_SESSION.. => {
+                if let Some(s) = sessions.get(cmd - CMD_SESSION) {
+                    open_watch_at(Some(&s.dir));
+                }
+            }
             CMD_WATCH => open_watch(),
             CMD_NOTIFY => set_notify(!notify_on()),
             CMD_AUTOSTART => set_autostart(!autostart_on()),
@@ -426,11 +429,20 @@ fn menu(hwnd: HWND, pt: POINT) {
 
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 fn open_watch() {
+    open_watch_at(None);
+}
+
+/// The same, showing the session of folder `session` when it is given (`watch::SHOW_SESSION`: sent to a viewer
+/// that is open, given to one that starts).
+pub(crate) fn open_watch_at(session: Option<&Path>) {
     thread_local! {
         static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
     }
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
+            if let Some(dir) = session {
+                crate::watch::show_session(h, dir);
+            }
             if IsIconic(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE); // a hung viewer must not hang the tray
             }
@@ -447,7 +459,12 @@ fn open_watch() {
     if let Ok(exe) = std::env::current_exe() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the viewer makes its own window; no console beside it
-        if let Ok(child) = std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("watch").creation_flags(CREATE_NO_WINDOW);
+        if let Some(dir) = session {
+            cmd.arg("--session").arg(dir);
+        }
+        if let Ok(child) = cmd.spawn() {
             STARTED.set(Some((Instant::now(), child)));
         }
     }
@@ -547,18 +564,24 @@ fn ago(secs: u64) -> String {
     }
 }
 
-fn session_line(s: &Session) -> String {
-    match &s.hold {
-        Some(h) if h.person => return W::SessionByPerson.with(&[("agent", &s.agent), ("backend", s.backend)]),
-        Some(h) => return W::SessionWaits.with(&[("agent", &s.agent), ("backend", s.backend), ("reason", &short(h.reason.as_deref().unwrap_or_default(), 40))]),
-        None => {}
-    }
-    let when = match s.idle {
-        Some(i) if i < BUSY.as_millis() as u64 => W::SessionBusy.with(&[("ago", &ago(i / 1000))]),
-        Some(i) => W::SessionQuiet.with(&[("ago", &ago(i / 1000))]),
-        None => W::NoActionsYet.s().into(),
+/// A session's line in the menu under its agent's name: what it is doing, and when it last acted (empty before
+/// its first action).
+fn session_parts(s: &Session) -> (String, String) {
+    let when = s.idle.map(|i| ago(i / 1000)).unwrap_or_default();
+    let sub = match (&s.hold, s.idle) {
+        (Some(h), _) if h.person => W::SessionByPerson.s().into(),
+        (Some(h), _) => W::SessionWaits.with(&[("reason", &short(h.reason.as_deref().unwrap_or_default(), 40))]),
+        (None, Some(i)) if i < BUSY.as_millis() as u64 => W::SessionBusy.with(&[("backend", s.backend)]),
+        (None, Some(_)) => W::SessionQuiet.with(&[("backend", s.backend)]),
+        (None, None) => W::SessionNoActions.with(&[("backend", s.backend)]),
     };
-    format!("{} · {} · {}", s.agent, s.backend, when)
+    (sub, when)
+}
+
+/// A session's dot in the menu: its agent's colour while it works or waits for the person, else grey (as the
+/// mock-up has it: a bright dot by a quiet session read as the busy one).
+fn dot(s: &Session) -> (u8, u8, u8) {
+    if s.hold.is_some() || s.idle.is_some_and(|i| i < BUSY.as_millis() as u64) { s.colour } else { GREY }
 }
 
 fn tip(sessions: &[Session]) -> String {
@@ -767,7 +790,8 @@ mod tests {
     fn a_session_that_asks_for_the_person_shows_and_is_announced() {
         let mut a = session("codex", Some(600));
         a.hold = Some(doppel_proto::Hold { person: false, reason: Some("메일 계정에 로그인해 줘".into()), since_ms: 0 });
-        assert_eq!(session_line(&a), "Codex · 숨은 데스크탑 · 사람을 기다림: 메일 계정에 로그인해 줘");
+        assert_eq!(session_parts(&a), ("사람을 기다림: 메일 계정에 로그인해 줘".to_string(), "10분 전".to_string()));
+        assert_eq!(dot(&a), a.colour, "a session that waits for the person has its agent's colour");
         assert_eq!(call_notice(&[&a]), ("Codex가 부름".to_string(), "메일 계정에 로그인해 줘 · 눌러서 보기 창 열기".to_string()));
         let busy = session("claude-code", Some(1));
         assert_eq!(look(&[busy.clone(), a.clone()]), (a.colour, true), "the one that waits for the person wins the icon");
@@ -788,7 +812,7 @@ mod tests {
         assert!(!held_back(true, false) && !held_back(false, true) && !held_back(false, false));
         // A person in control: no call any more, and the line says who drives.
         a.hold = Some(doppel_proto::Hold { person: true, reason: None, since_ms: 0 });
-        assert_eq!(session_line(&a), "Codex · 숨은 데스크탑 · 사람이 조작 중 (에이전트는 멈춤)");
+        assert_eq!(session_parts(&a).0, "사람이 조작 중 (에이전트는 멈춤)");
         assert!(a.asks().is_none());
         assert_eq!(short("abcdef", 3), "abc…");
     }
@@ -799,9 +823,24 @@ mod tests {
         assert_eq!(ago(42), "42초 전");
         assert_eq!(ago(185), "3분 전");
         assert_eq!(ago(7300), "2시간 전");
-        assert_eq!(session_line(&session("claude-code", Some(2))), "Claude Code · 숨은 데스크탑 · 작업 중 · 방금 동작");
-        assert_eq!(session_line(&session("codex", Some(600))), "Codex · 숨은 데스크탑 · 조용함 · 마지막 동작 10분 전");
-        assert_eq!(session_line(&session("", None)), "에이전트 · 숨은 데스크탑 · 아직 동작 없음");
+        let busy = session("claude-code", Some(2));
+        assert_eq!(session_parts(&busy), ("작업 중 · 숨은 데스크탑".to_string(), "방금".to_string()));
+        assert_eq!(dot(&busy), busy.colour);
+        let quiet = session("codex", Some(600));
+        assert_eq!(session_parts(&quiet), ("조용함 · 숨은 데스크탑".to_string(), "10분 전".to_string()));
+        assert_eq!(dot(&quiet), GREY);
+        let new = session("", None);
+        assert_eq!(session_parts(&new), ("아직 동작 없음 · 숨은 데스크탑".to_string(), String::new()));
+        assert_eq!(dot(&new), GREY);
+        // The menu: the sessions under their heading, each a line that opens it; then the commands.
+        let items = menu_items(&[busy.clone(), quiet]);
+        assert_eq!(items[0], Item::Heading("세션".into()));
+        assert!(matches!(&items[1], Item::Session { id, name, .. } if *id == CMD_SESSION && name == "Claude Code"));
+        assert!(matches!(&items[2], Item::Session { id, .. } if *id == CMD_SESSION + 1));
+        assert!(matches!(&items[4], Item::Cmd { id, .. } if *id == CMD_WATCH));
+        assert!(matches!(items.last(), Some(Item::Cmd { id, .. }) if *id == CMD_QUIT));
+        let empty = menu_items(&[]);
+        assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
         assert_eq!(tip(&[session("codex", Some(2)), session("claude-code", Some(900))]), "doppeldesk · 세션 2개, 작업 중 1개");
         assert_eq!(tip(&[session("codex", None)]), "doppeldesk · 세션 1개, 모두 조용함");
@@ -895,6 +934,41 @@ mod tests {
     #[test]
     fn run_command_quotes_the_path() {
         assert_eq!(run_command(Path::new(r"C:\Users\A B\doppel.exe")), "\"C:\\Users\\A B\\doppel.exe\" tray");
+    }
+}
+
+/// `DOPPEL_MENU_PICTURES=<folder> cargo test menu_preview -- --ignored` draws the menu with two sessions, the
+/// first lit, and its language menu, at 100 % and 150 %, as BMP files for a person to look at (no window, nothing
+/// on a screen; DOPPEL_TEST_LANG=en for English).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn menu_preview() {
+    let Some(folder) = std::env::var_os("DOPPEL_MENU_PICTURES").map(PathBuf::from) else { return };
+    let (mut busy, mut quiet) = (agent_style("claude-code"), agent_style("codex"));
+    let session = |(agent, colour): &mut (String, (u8, u8, u8)), idle| Session { dir: PathBuf::from(&*agent), backend: W::HiddenDesktop.s(), agent: std::mem::take(agent), colour: *colour, idle, named: true, ready: SystemTime::UNIX_EPOCH, hold: None };
+    let sessions = [session(&mut busy, Some(1_000)), session(&mut quiet, Some(24 * 60_000))];
+    let items = menu_items(&sessions);
+    let lang = if crate::text::lang() == Lang::Ko { "ko" } else { "en" };
+    let more = items.iter().find_map(|i| match i { Item::Cmd { more, .. } if !more.is_empty() => Some(more.clone()), _ => None }).unwrap();
+    for (k, size) in [(1.0, "100"), (1.5, "150")] {
+        for (name, what, hot) in [("menu", &items, Some(1)), ("language", &more, Some(0))] {
+            let (w, h, px) = crate::tray_menu::picture(what, hot, k).unwrap();
+            // A BMP: its header, then the rows bottom first.
+            let mut out = Vec::new();
+            let data = w * h * 4;
+            out.extend(b"BM");
+            for v in [54 + data, 0, 54, 40, w, 0u32.wrapping_sub(h)] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(1u16.to_le_bytes());
+            out.extend(32u16.to_le_bytes());
+            for v in [0u32, data, 2835, 2835, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(&px);
+            std::fs::write(folder.join(format!("{name}-{lang}-{size}.bmp")), out).unwrap();
+        }
     }
 }
 

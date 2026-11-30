@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -118,7 +118,8 @@ fn hangul_runs(wide: &[u16]) -> Vec<(u32, u32)> {
 pub struct Canvas {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
-    target: Option<ID2D1HwndRenderTarget>,
+    /// The window's render target (`begin`), or in tests a picture's (`begin_picture`).
+    target: Option<ID2D1RenderTarget>,
     /// The pictures last shown, as bitmaps of the target, and which one each is (`Pixels::n`); and the same
     /// pictures dimmed, when they were shown so. One of each for every place a picture is kept for (`SLOTS`).
     picture: [Option<(u64, ID2D1Bitmap)>; SLOTS],
@@ -207,7 +208,7 @@ impl Canvas {
             // for another one while the window stays as it is.
             if let Some(t) = &self.target {
                 let now = t.GetPixelSize();
-                if (now.width, now.height) != (size.width, size.height) && t.Resize(&size).is_err() {
+                if (now.width, now.height) != (size.width, size.height) && t.cast::<ID2D1HwndRenderTarget>().ok().is_none_or(|t| t.Resize(&size).is_err()) {
                     self.target = None;
                 }
             }
@@ -215,7 +216,7 @@ impl Canvas {
                 // 96 DPI: this window lays itself out in pixels.
                 let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
                 let of = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
-                self.target = self.d2d.CreateHwndRenderTarget(&props, &of).ok();
+                self.target = self.d2d.CreateHwndRenderTarget(&props, &of).ok().and_then(|t| t.cast().ok());
                 (self.picture, self.dim) = Default::default(); // a bitmap belongs to the target it was made for
             }
             let Some(t) = &self.target else { return false };
@@ -225,6 +226,48 @@ impl Canvas {
             t.SetTransform(&Matrix3x2::identity());
         }
         true
+    }
+
+    /// Start drawing into a picture `w` x `h` instead of a window, at `scale` (a picture of what a window draws,
+    /// taken without a screen; `picture_end` gives its pixels).
+    #[cfg(test)]
+    pub fn begin_picture(&mut self, w: u32, h: u32, scale: f32) -> Option<windows::Win32::Graphics::Imaging::IWICBitmap> {
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
+        use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            self.target = Some(self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props).ok()?);
+            (self.picture, self.dim) = Default::default();
+            self.scale = scale;
+            let t = self.target.as_ref()?;
+            t.BeginDraw();
+            self.moves.borrow_mut().clear();
+            t.SetTransform(&Matrix3x2::identity());
+            Some(bitmap)
+        }
+    }
+
+    /// End drawing into the picture of `begin_picture`: its pixels, BGRA rows top first.
+    #[cfg(test)]
+    pub fn picture_end(&mut self, bitmap: &windows::Win32::Graphics::Imaging::IWICBitmap) -> Option<(u32, u32, Vec<u8>)> {
+        self.end().ok()?;
+        self.target = None;
+        let (mut w, mut h) = (0, 0);
+        unsafe {
+            bitmap.GetSize(&mut w, &mut h).ok()?;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            bitmap.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+            Some((w, h, px))
+        }
     }
 
     /// End the paint: Ok when it is on the window. A target the system took back (the display driver was
@@ -239,7 +282,7 @@ impl Canvas {
         })
     }
 
-    fn brush(&self, c: Rgb, a: f32) -> Option<(&ID2D1HwndRenderTarget, ID2D1SolidColorBrush)> {
+    fn brush(&self, c: Rgb, a: f32) -> Option<(&ID2D1RenderTarget, ID2D1SolidColorBrush)> {
         let t = self.target.as_ref()?;
         Some((t, unsafe { t.CreateSolidColorBrush(&colour(c, a), None) }.ok()?))
     }

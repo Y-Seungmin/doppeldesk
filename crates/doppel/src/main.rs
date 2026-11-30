@@ -10,6 +10,7 @@ mod skill;
 mod text;
 mod tools;
 mod tray;
+mod tray_menu;
 mod view;
 mod view_input;
 mod watch;
@@ -66,7 +67,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("watch") => {
-            if let Err(e) = watch::run() {
+            // `--session DIR`: the session to show first (the tray's menu passes it).
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+            let session = match args.as_slice() {
+                [] => None,
+                [flag, dir] if flag == "--session" => Some(std::path::PathBuf::from(dir)),
+                _ => {
+                    eprintln!("usage: doppel watch [--session DIR]");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = watch::run(session) {
                 eprintln!("doppel watch: {e}");
                 std::process::exit(1);
             }

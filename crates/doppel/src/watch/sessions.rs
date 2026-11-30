@@ -76,6 +76,12 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
     control || quiet_for.is_some_and(|t| t < Duration::from_secs(5))
 }
 
+/// Whether a session chosen in the tray (`age` ago) is still waited for: not while the person is in control
+/// here (their desktop is not taken from them), not once it is on screen, not past `CHOSEN_WAITS`.
+fn keeps_chosen(control: bool, on_screen: bool, age: Duration) -> bool {
+    !control && !on_screen && age < CHOSEN_WAITS
+}
+
 /// Beat, pick up new frames and actions, advance the pointer. True when the window needs repainting.
 pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     let now = Instant::now();
@@ -120,6 +126,10 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     }
     // Stay on the session shown while it is alive; otherwise take whichever has news.
     let current = s.shown.as_ref().map(|(_, d, _)| d.clone());
+    // A session chosen in the tray's menu is shown in place of the others, as soon as its picture comes; given
+    // up when it is on screen, after `CHOSEN_WAITS`, or at once while the person is in control here.
+    s.chosen = s.chosen.take().filter(|(d, t)| keeps_chosen(s.ctl.on, current.as_ref() == Some(d), now.saturating_duration_since(*t)));
+    let chosen = s.chosen.as_ref().map(|(d, _)| d.clone());
     // While the person is in control of it, it is never left for another one's news, however long it shows
     // nothing new: their clicks and keys must not lose their desktop (only when its folder is gone).
     // The one on screen is looked at first: with news in this look it is alive (`seen`), and no other is taken
@@ -131,10 +141,14 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // Only JPEG frames are this viewer's: a Sixel frame (for doppel view) has another picture and size.
         let Some(l) = read_live(&dir, true).filter(|l| l.jpeg) else { continue };
         let old = s.shown.as_ref().filter(|(_, d, _)| *d == dir).map(|(_, _, l)| l.clone());
-        if old.as_ref() == Some(&l) || (current_alive && Some(&dir) != current.as_ref()) {
+        let wanted = chosen.as_ref() == Some(&dir);
+        if chosen.is_some() && !wanted {
             continue;
         }
-        if l.key() == seen_frame && old.is_none() && !(quiet && beating(&dir, l.session)) {
+        if old.as_ref() == Some(&l) || (current_alive && !wanted && Some(&dir) != current.as_ref()) {
+            continue;
+        }
+        if l.key() == seen_frame && old.is_none() && !wanted && !(quiet && beating(&dir, l.session)) {
             continue; // a frame left behind by a stopped session
         }
         if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
@@ -170,6 +184,9 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // The log is of the session on screen: it begins anew with another one (only now, when that one's
         // picture is taken: one that is refused leaves the screen and the log as they were).
         let mut late = false;
+        if wanted {
+            s.chosen = None;
+        }
         if began {
             // Only now: while the other session's picture could not be read yet, the one on screen was as it
             // is (its pointer, its last action, whether it is heard from).
@@ -347,6 +364,15 @@ fn ask(s: &mut State, hwnd: HWND, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_chosen_in_the_tray_is_waited_for_a_while() {
+        let s = Duration::from_secs;
+        assert!(keeps_chosen(false, false, s(0)) && keeps_chosen(false, false, CHOSEN_WAITS - Duration::from_millis(1)));
+        assert!(!keeps_chosen(false, false, CHOSEN_WAITS), "given up: the window follows again");
+        assert!(!keeps_chosen(true, false, s(0)), "the person in control here keeps their desktop");
+        assert!(!keeps_chosen(false, true, s(0)), "on screen: nothing left to wait for");
+    }
 
     #[test]
     fn the_session_in_control_is_not_left_for_news() {
