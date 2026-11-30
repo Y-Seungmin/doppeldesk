@@ -128,13 +128,6 @@ def menu_items(tray, again=True, choose=""):
     return items, invoked
 
 
-def watch_lines():
-    """The command lines of the doppel watch processes running."""
-    q = "Get-CimInstance Win32_Process -Filter \"Name like 'doppel%'\" | ForEach-Object CommandLine"
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", q], capture_output=True, text=True, timeout=60).stdout
-    return [line for line in out.splitlines() if " watch" in line]
-
-
 if u.FindWindowW("DoppeldeskTray", None) or windows_of("DoppeldeskWatch"):
     sys.exit("a doppel tray or doppel watch is already running; close it first (this test counts and closes viewers)")
 tray_p = subprocess.Popen([DOPPEL, "tray"])
@@ -161,12 +154,8 @@ try:
     items, invoked = menu_items(tray, choose="tray-test, ")
     mine = [n for n, _, _ in items if n.startswith("tray-test, ")]
     check("the session is read with its agent, work and backend", len(mine) == 1 and (("숨은 데스크탑" in mine[0] and "작업 중" in mine[0]) or ("Hidden desktop" in mine[0] and "Working" in mine[0])), str(names))
-    # Chosen by its name, it opens the viewer on that session: the viewer is started with its folder.
-    folder = os.path.join("hidden", str(c.p.pid), "")
-    started = wait(lambda: [line for line in watch_lines() if "--session" in line and folder in line] or None, 10)
-    shown = started and wait(lambda: windows_of("DoppeldeskWatch") or None, 10)  # its window comes after its process
-    check("the session's line opens the viewer on that session", invoked and shown, str(started))
-    # With the viewer open, the session is sent to it (WM_COPYDATA): no second viewer.
+    # Chosen by its name, it opens the viewer, as "Open the viewer" does (the viewer follows the sessions itself).
+    check("the session's line opens the viewer", invoked and wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
     _, again = menu_items(tray, choose="tray-test, ")
     time.sleep(1.5)
     check("chosen again with the viewer open: still one viewer", again and len(windows_of("DoppeldeskWatch")) == 1)

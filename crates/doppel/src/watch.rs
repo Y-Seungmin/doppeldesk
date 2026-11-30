@@ -311,11 +311,8 @@ struct State {
     sheet: Option<Tiles>,
     /// A dialog to ask the person with, as soon as this state is not in use.
     want: Option<Want>,
-    /// The session the person chose in the tray's menu (its folder), and when: shown in place of the one that
-    /// acted last, as soon as its picture comes (`sessions::tick`; given up after `CHOSEN_WAITS`).
-    chosen: Option<(PathBuf, Instant)>,
     /// The folders of the sessions found that run (`tray::running`, as the tray lists them), looked at with each
-    /// beat: only these are taken as chosen, or by an empty screen, or among the agents told apart.
+    /// beat: only these come on screen, are heard from, or are among the agents told apart.
     running: Vec<PathBuf>,
     /// What is on its way in the window.
     mv: Motion,
@@ -410,8 +407,7 @@ thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `session`: the folder of the session to show first (`doppel watch --session DIR`, from the tray's menu).
-pub fn run(session: Option<PathBuf>) -> Result<(), String> {
+pub fn run() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -476,7 +472,6 @@ pub fn run(session: Option<PathBuf>) -> Result<(), String> {
                 wall,
                 sheet: None,
                 want: None,
-                chosen: session.map(|d| (d, now)),
                 running: Vec::new(),
                 wic,
                 canvas: canvas.into(),
@@ -533,34 +528,6 @@ pub fn run(session: Option<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// What a WM_COPYDATA that names a session to show carries in `dwData` ("dpS1").
-const SHOW_SESSION: usize = 0x6470_5331;
-/// How long a session chosen in the tray waits for its picture before the window goes back to following.
-const CHOSEN_WAITS: Duration = Duration::from_secs(3);
-
-/// Ask the viewer window `h` (of another process) to show the session of folder `dir`. Not waited for longer
-/// than a second: a viewer that hangs must not hang the tray.
-pub(crate) fn show_session(h: HWND, dir: &std::path::Path) {
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    let data = COPYDATASTRUCT { dwData: SHOW_SESSION, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as _ };
-    unsafe {
-        let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
-    }
-}
-
-/// The folder a WM_COPYDATA names, when it is one of `SHOW_SESSION` of a sensible length.
-fn shown_session(data: &windows::Win32::System::DataExchange::COPYDATASTRUCT) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    if data.dwData != SHOW_SESSION || data.lpData.is_null() || !data.cbData.is_multiple_of(2) || data.cbData > 4096 {
-        return None;
-    }
-    let units = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
-    Some(PathBuf::from(std::ffi::OsString::from_wide(units)))
 }
 
 /// The window, for `console_ends` (0: none yet).
@@ -625,21 +592,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
-            }
-            windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
-                // The tray asks for a session: looked for at once (only a session the window finds itself is shown).
-                let Some(dir) = (lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT).as_ref().and_then(shown_session) else { return LRESULT(0) };
-                let changed = STATE.with_borrow_mut(|s| {
-                    s.as_mut().map(|s| {
-                        s.chosen = Some((dir, Instant::now()));
-                        s.last_beat = Instant::now() - Duration::from_secs(10);
-                        tick(s, hwnd)
-                    })
-                });
-                if changed == Some(true) {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                LRESULT(1)
             }
             WM_GETMINMAXINFO => {
                 // No smaller than `LEAST`, on the screen it is on.
@@ -808,21 +760,6 @@ pub(crate) const LEAST: (f32, f32) = (600.0, 440.0);
 mod tests {
     use super::*;
     use paint::{pressed_size, toast_level};
-
-    #[test]
-    fn a_session_is_taken_only_from_a_message_that_names_one() {
-        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-        let wide: Vec<u16> = "C:\\x\\hidden\\7\\mailbox".encode_utf16().collect();
-        let data = |dw: usize, units: &[u16], bytes: u32| COPYDATASTRUCT { dwData: dw, cbData: bytes, lpData: units.as_ptr() as _ };
-        let bytes = (wide.len() * 2) as u32;
-        assert_eq!(shown_session(&data(SHOW_SESSION, &wide, bytes)), Some(PathBuf::from("C:\\x\\hidden\\7\\mailbox")));
-        assert_eq!(shown_session(&data(SHOW_SESSION + 1, &wide, bytes)), None, "another program's message");
-        assert_eq!(shown_session(&data(SHOW_SESSION, &wide, bytes - 1)), None, "half a character");
-        let long = vec![b'a' as u16; 2049];
-        assert_eq!(shown_session(&data(SHOW_SESSION, &long, 4098)), None, "longer than a folder's name can be");
-        assert!(shown_session(&data(SHOW_SESSION, &long, 4096)).is_some());
-        assert_eq!(shown_session(&COPYDATASTRUCT { dwData: SHOW_SESSION, cbData: 4, lpData: std::ptr::null_mut() }), None);
-    }
 
     #[test]
     fn the_smallest_window_holds_the_settings_sheet() {

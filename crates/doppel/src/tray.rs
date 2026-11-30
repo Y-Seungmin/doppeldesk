@@ -237,7 +237,6 @@ fn remove_icon(hwnd: HWND) {
 
 /// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
 fn tick(hwnd: HWND) {
-    deliver();
     let mut notice: Option<(String, String)> = None;
     let mut call = false;
     let mut announced: Vec<(PathBuf, SystemTime)> = Vec::new();
@@ -423,12 +422,8 @@ fn menu(hwnd: HWND, pt: POINT) {
         let skill = crate::skill::default_dir().ok().map(|d| crate::skill::installed(&d));
         let cmd = crate::tray_menu::show(hwnd, pt, &menu_items(&sessions, skill)).unwrap_or(0);
         match cmd {
-            CMD_SESSION.. => {
-                if let Some(s) = sessions.get(cmd - CMD_SESSION) {
-                    open_watch_at(Some(&s.dir));
-                }
-            }
-            CMD_WATCH => open_watch(),
+            // A session's line opens the viewer, as "Open the viewer" does (it follows the sessions by itself).
+            CMD_WATCH | CMD_SESSION.. => open_watch(),
             CMD_NOTIFY => set_notify(!notify_on()),
             CMD_AUTOSTART => set_autostart(!autostart_on()),
             CMD_SKILL => install_skill(hwnd),
@@ -470,43 +465,13 @@ pub(crate) fn start() {
     }
 }
 
-thread_local! {
-    /// A session chosen while the viewer was starting, and when: sent once its window is there (`deliver`).
-    static PENDING: std::cell::RefCell<Option<(PathBuf, Instant)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// How long a session chosen while the viewer starts waits for its window.
-const PENDING_WAITS: Duration = Duration::from_secs(10);
-
-/// Send the viewer the session chosen while it was starting, once it has a window (looked at with each scan).
-fn deliver() {
-    let Some((dir, at)) = PENDING.take() else { return };
-    match unsafe { FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) } {
-        Ok(h) => crate::watch::show_session(h, &dir),
-        Err(_) if at.elapsed() < PENDING_WAITS => PENDING.set(Some((dir, at))),
-        Err(_) => {}
-    }
-}
-
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
-fn open_watch() {
-    open_watch_at(None);
-}
-
-/// The same, showing the session of folder `session` when it is given (`watch::SHOW_SESSION`: sent to a viewer
-/// that is open, given to one that starts).
-pub(crate) fn open_watch_at(session: Option<&Path>) {
+pub(crate) fn open_watch() {
     thread_local! {
         static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
     }
-    // This choice replaces one still waiting for a viewer's window (that viewer may be gone): it is sent now, given
-    // to a viewer started now, or kept for the one starting.
-    PENDING.set(None);
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
-            if let Some(dir) = session {
-                crate::watch::show_session(h, dir);
-            }
             if IsIconic(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE); // a hung viewer must not hang the tray
             }
@@ -518,21 +483,12 @@ pub(crate) fn open_watch_at(session: Option<&Path>) {
         s.as_mut().is_some_and(|(t, child)| t.elapsed() < Duration::from_secs(5) && matches!(child.try_wait(), Ok(None)))
     });
     if starting {
-        // The viewer just started has no window yet: it is told the session when it has one (`deliver`).
-        if let Some(dir) = session {
-            PENDING.set(Some((dir.to_path_buf(), Instant::now())));
-        }
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000; // the viewer makes its own window; no console beside it
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("watch").creation_flags(CREATE_NO_WINDOW);
-        if let Some(dir) = session {
-            cmd.arg("--session").arg(dir);
-        }
-        if let Ok(child) = cmd.spawn() {
+        if let Ok(child) = std::process::Command::new(exe).arg("watch").creation_flags(CREATE_NO_WINDOW).spawn() {
             STARTED.set(Some((Instant::now(), child)));
         }
     }

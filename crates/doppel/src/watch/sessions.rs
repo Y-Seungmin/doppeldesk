@@ -76,12 +76,6 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
     control || quiet_for.is_some_and(|t| t < Duration::from_secs(5))
 }
 
-/// Whether a session chosen in the tray (`age` ago) is still waited for: not while the person is in control
-/// here (their desktop is not taken from them), not once it is on screen, not past `CHOSEN_WAITS`.
-fn keeps_chosen(control: bool, on_screen: bool, age: Duration) -> bool {
-    !control && !on_screen && age < CHOSEN_WAITS
-}
-
 /// Whether the session on screen is heard from: its guest beats (`beats`) and it runs (`runs`: in `State::running`; a
 /// Sandbox's guest goes on beating when only the host's server ended). Not heard from, it stays with its last
 /// picture, said to be disconnected, and no new picture of it is taken.
@@ -95,26 +89,13 @@ fn running_of(sources: &[Source]) -> Vec<PathBuf> {
     sources.iter().filter(|x| crate::tray::running(&x.name, &x.dir)).map(|x| x.dir.clone()).collect()
 }
 
-/// A session chosen in the tray (`dir`, from the command line or the tray's message) as this window found its folder
-/// (`/` or `\`, a separator at the end, the case of ASCII letters may differ), so that it is compared with the same
-/// value from then on. None, and so dropped at once, when it is not found or does not run: a session the tray
-/// lists is always found (its mailbox is made before it is ready).
-fn chosen_found(sources: &[Source], running: &[PathBuf], dir: &std::path::Path) -> Option<PathBuf> {
-    let parts = |p: &std::path::Path| p.components().map(|c| c.as_os_str().to_ascii_lowercase()).collect::<Vec<_>>();
-    let found = sources.iter().map(|x| &x.dir).find(|x| parts(x) == parts(dir))?;
-    running.contains(found).then(|| found.clone())
-}
-
 /// Whether a session not on screen (another folder than the one shown, or the same one started again) comes on
 /// screen in this look: the one way a session does. Never one that does not run (`runs`: in `State::running`); then
-/// the one chosen in the tray (`wanted`) once no hand-back to the session on screen is going out (`handing_back`: it
-/// is for that session and would be dropped with it, `control_tick`; the person taking control again drops the
-/// chosen one, `keeps_chosen`); another one while the one on screen is not kept (`kept`: `stays`), with a picture
-/// not read before (`news`), or on an empty screen (`quiet`) when its guest beats (`beats`: looked at only then).
-/// The session on screen does not come this way: when its server ends, its last picture stays, said to be not heard
-/// from (`hearing`).
-fn comes_on(runs: bool, wanted: bool, handing_back: bool, kept: bool, news: bool, quiet: bool, beats: impl FnOnce() -> bool) -> bool {
-    runs && if wanted { !handing_back } else { !kept && (news || (quiet && beats())) }
+/// while the one on screen is not kept (`kept`: `stays`), with a picture not read before (`news`), or on an empty
+/// screen (`quiet`) when its guest beats (`beats`: looked at only then). The session on screen does not come this
+/// way: when its server ends, its last picture stays, said to be not heard from (`hearing`).
+fn comes_on(runs: bool, kept: bool, news: bool, quiet: bool, beats: impl FnOnce() -> bool) -> bool {
+    runs && !kept && (news || (quiet && beats()))
 }
 
 /// Beat, pick up new frames and actions, advance the pointer. True when the window needs repainting.
@@ -131,9 +112,6 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.beat += 1;
         refresh(&mut s.sources, &s.local, true);
         s.running = running_of(&s.sources);
-        // A session chosen in the tray, taken in with the beat its coming forces (`chosen_found`), and dropped with a
-        // later one when it ends.
-        s.chosen = s.chosen.take().and_then(|(d, t)| Some((chosen_found(&s.sources, &s.running, &d)?, t)));
         // The session on screen is over (its folder is gone): the screen is empty again, until another shows.
         if s.shown.as_ref().is_some_and(|(_, d, _)| !s.sources.iter().any(|x| x.dir == *d)) {
             s.last = Some((s.agent.0.clone(), now));
@@ -165,17 +143,6 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     }
     // Stay on the session shown while it is alive; otherwise take whichever has news.
     let current = s.shown.as_ref().map(|(_, d, _)| d.clone());
-    // A session chosen in the tray's menu is shown in place of the others, as soon as its picture comes; given
-    // up when it is on screen, after `CHOSEN_WAITS`, or at once while the person is in control here.
-    // Chosen while on screen already: it counts as news of it just now, so it stays as a session that just showed
-    // something does (`stays`), not left in this same look for another one's news.
-    if let Some((d, _)) = s.chosen.as_ref().filter(|(d, _)| !s.ctl.on && current.as_ref() == Some(d))
-        && let Some(src) = s.sources.iter_mut().find(|x| x.dir == *d)
-    {
-        src.seen = Some(now);
-    }
-    s.chosen = s.chosen.take().filter(|(d, t)| keeps_chosen(s.ctl.on, current.as_ref() == Some(d), now.saturating_duration_since(*t)));
-    let chosen = s.chosen.as_ref().map(|(d, _)| d.clone());
     // While the person is in control of it, it is never left for another one's news, however long it shows
     // nothing new: their clicks and keys must not lose their desktop (only when its folder is gone).
     // The one on screen is looked at first: with news in this look it is alive (`seen`), and no other is taken
@@ -187,18 +154,13 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // Only JPEG frames are this viewer's: a Sixel frame (for doppel view) has another picture and size.
         let Some(l) = read_live(&dir, true).filter(|l| l.jpeg) else { continue };
         let old = s.shown.as_ref().filter(|(_, d, _)| *d == dir).map(|(_, _, l)| l.clone());
-        let wanted = chosen.as_ref() == Some(&dir);
-        if chosen.is_some() && !wanted {
-            continue;
-        }
         if old.as_ref() == Some(&l) {
             continue;
         }
         // Another session than the one on screen (or the same folder started again): it comes on screen only this way.
         let began = s.shown.as_ref().is_none_or(|(_, d, shown)| *d != dir || shown.session != l.session);
-        let handing_back = s.ctl.say.release || s.ctl.outstanding.is_some();
         let kept = current_alive && Some(&dir) != current.as_ref();
-        if began && !comes_on(s.running.contains(&dir), wanted, handing_back, kept, l.key() != seen_frame, quiet, || beating(&dir, l.session)) {
+        if began && !comes_on(s.running.contains(&dir), kept, l.key() != seen_frame, quiet, || beating(&dir, l.session)) {
             continue;
         }
         if !began && !s.running.contains(&dir) {
@@ -215,12 +177,8 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
                 Decoded::Frame(f) => f,
                 Decoded::NotYet => continue,
                 Decoded::Refused => {
-                    // Not read again, and no news of that session: another one's is taken. Chosen, it is
-                    // waited for no more (its picture is not read again either).
+                    // Not read again, and no news of that session: another one's is taken.
                     (s.sources[i].frame, s.sources[i].seen) = (l.key(), None);
-                    if wanted {
-                        s.chosen = None;
-                    }
                     continue;
                 }
             };
@@ -239,9 +197,6 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         // The log is of the session on screen: it begins anew with another one (only now, when that one's
         // picture is taken: one that is refused leaves the screen and the log as they were).
         let mut late = false;
-        if wanted {
-            s.chosen = None;
-        }
         if began {
             // Only now: while the other session's picture could not be read yet, the one on screen was as it
             // is (its pointer, its last action, whether it is heard from).
@@ -423,39 +378,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_chosen_in_the_tray_is_waited_for_a_while() {
-        let s = Duration::from_secs;
-        assert!(keeps_chosen(false, false, s(0)) && keeps_chosen(false, false, CHOSEN_WAITS - Duration::from_millis(1)));
-        assert!(!keeps_chosen(false, false, CHOSEN_WAITS), "given up: the window follows again");
-        assert!(!keeps_chosen(true, false, s(0)), "the person in control here keeps their desktop");
-        assert!(!keeps_chosen(false, true, s(0)), "on screen: nothing left to wait for");
-    }
-
-    #[test]
-    fn a_hand_back_going_out_is_not_dropped_for_a_chosen_session() {
-        // ctrl+] was pressed: the hand-back is written next, then answered; the chosen session waits for it ...
-        assert!(!comes_on(true, true, true, false, true, false, || true));
-        assert!(comes_on(true, true, false, false, false, false, || unreachable!()), "then it comes, old picture or new");
-        // ... kept meanwhile (not given up before CHOSEN_WAITS), and the person taking control again is not held up
-        // by it: the chosen one is dropped at once.
-        assert!(keeps_chosen(false, false, Duration::from_millis(500)));
-        assert!(!keeps_chosen(true, false, Duration::ZERO));
-    }
-
-    #[test]
     fn a_session_comes_on_screen_only_while_it_runs() {
         let beats = || true;
         // The review's case: A on screen went away (the screen is empty); B, a Sandbox whose server ended, left a
         // picture not read before (its guest may still beat): not taken. Running, it is.
-        assert!(!comes_on(false, false, false, false, true, true, beats));
-        assert!(comes_on(true, false, false, false, true, true, beats));
-        // Not running: not by news either, nor chosen.
-        assert!(!comes_on(false, false, false, false, true, false, beats) && !comes_on(false, true, false, false, true, false, beats));
+        assert!(!comes_on(false, false, true, true, beats));
+        assert!(comes_on(true, false, true, true, beats));
+        // Not running: not by news either.
+        assert!(!comes_on(false, false, true, false, beats));
         // Running: an old picture only on an empty screen while its guest beats (asked only then); news unless the
         // one on screen is kept.
-        assert!(comes_on(true, false, false, false, false, true, beats) && !comes_on(true, false, false, false, false, true, || false));
-        assert!(!comes_on(true, false, false, false, false, false, || unreachable!()));
-        assert!(!comes_on(true, false, false, true, true, false, beats));
+        assert!(comes_on(true, false, false, true, beats) && !comes_on(true, false, false, true, || false));
+        assert!(!comes_on(true, false, false, false, || unreachable!()));
+        assert!(!comes_on(true, true, true, false, beats));
         // The session on screen does not come this way: when its server ends, its last picture stays, said to be
         // not heard from.
         assert!(hearing(None, false, Instant::now()).0.is_some());
@@ -484,25 +419,17 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_folder_is_the_one_found_and_must_run() {
-        let local = std::env::temp_dir().join(format!("doppel-chosen-test-{}", std::process::id()));
+    fn sessions_that_run_are_told_alike_for_both_backends() {
+        let local = std::env::temp_dir().join(format!("doppel-running-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&local);
         let mailbox = session_at(&local, true, ended_pid());
         let mut sources = Vec::new();
         refresh(&mut sources, &local, true);
-        // The review's case: a Sandbox whose server ended, its last picture still there, chosen with a separator at
-        // the end (other letters' case, `/` for `\`): the same folder, dropped at once for not running.
-        let written = PathBuf::from(format!("{}/", mailbox.display().to_string().to_ascii_uppercase().replace('\\', "/")));
+        // A Sandbox whose server ended, its last picture still there: not running.
         assert!(running_of(&sources).is_empty());
-        assert_eq!(chosen_found(&sources, &running_of(&sources), &written), None);
-        // Its server running (this test is a doppel*.exe): taken in as the folder found, the one value compared from
-        // then on.
+        // Its server running (this test is a doppel*.exe): running.
         std::fs::write(local.join("sandbox").join(doppel_proto::SERVER_PID_NAME), std::process::id().to_string()).unwrap();
-        let running = running_of(&sources);
-        assert_eq!(running, vec![mailbox.clone()]);
-        assert_eq!(chosen_found(&sources, &running, &written), Some(mailbox.clone()));
-        // A folder not found is dropped at once, not waited for.
-        assert_eq!(chosen_found(&sources, &running, &local.join("hidden").join("1").join("mailbox")), None);
+        assert_eq!(running_of(&sources), vec![mailbox.clone()]);
         // A hidden desktop's session is told running by the same check as a Sandbox's.
         let (hidden, gone) = (session_at(&local, false, std::process::id()), session_at(&local, false, ended_pid()));
         refresh(&mut sources, &local, true);

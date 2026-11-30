@@ -1,7 +1,7 @@
 //! doppel: MCP server (stdio) that gives an agent its own Windows desktop.
 //! Backends: Windows Sandbox on Pro/Enterprise/Education, a hidden desktop (CreateDesktop) on Home.
 //!
-//! Usage: doppel (from Explorer: the tray and the viewer) | doppel mcp | doppel watch [--session DIR] | doppel view | doppel tray | doppel skill [install [--dir DIR]] | doppel --version
+//! Usage: doppel (from Explorer: the tray and the viewer) | doppel mcp | doppel watch | doppel view | doppel tray | doppel skill [install [--dir DIR]] | doppel --version
 
 mod hidden;
 mod mailbox;
@@ -79,18 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("watch") => {
-            // `--session DIR`: the session to show first (the tray's menu passes it).
-            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
-            let session = match args.as_slice() {
-                [] => None,
-                // Made whole as the sessions found are (from the current folder), else a relative one is never one of them.
-                [flag, dir] if flag == "--session" => Some(std::path::absolute(dir).unwrap_or_else(|_| dir.into())),
-                _ => {
-                    eprintln!("usage: doppel watch [--session DIR]");
-                    std::process::exit(2);
-                }
-            };
-            if let Err(e) = watch::run(session) {
+            if let Err(e) = watch::run() {
                 eprintln!("doppel watch: {e}");
                 std::process::exit(1);
             }
@@ -113,10 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None if console_alone() => {
             let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
             tray::start();
-            tray::open_watch_at(None);
+            tray::open_watch();
         }
         _ => {
-            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer; --session DIR shows that session first\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel --version");
+            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel --version");
             std::process::exit(2);
         }
     }

@@ -132,7 +132,7 @@ puts an icon in the notification area. Its colour says what is going on: the col
 while it works, light teal once it has gone quiet, and a grey outline when no agent has a session. A click opens the
 `doppel watch` window (or brings it forward). The menu, dark like the window, lists the sessions first, each with
 its agent, what it does, its backend and when it last acted (or that it waits for you, or that you are in control);
-choosing one opens the window on that session. Under them: switches for a notice when a new session starts and for
+choosing one opens the window, which follows the sessions by itself. Under them: switches for a notice when a new session starts and for
 starting the tray when Windows starts (a `doppeldesk` entry under the user's Run key), and "Install the Claude Code
 skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, into
 `~/.claude/skills`, as `doppel skill install` does). Sessions belong to the agents' MCP servers, so the tray only
