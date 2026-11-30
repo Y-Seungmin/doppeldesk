@@ -20,8 +20,10 @@ def idle_seconds():
 
 
 def screensaver():
+    """Whether a screensaver runs; None when Windows could not be asked."""
     on = w.BOOL(0)
-    ctypes.windll.user32.SystemParametersInfoW(0x72, 0, ctypes.byref(on), 0)  # SPI_GETSCREENSAVERRUNNING
+    if not ctypes.windll.user32.SystemParametersInfoW(0x72, 0, ctypes.byref(on), 0):  # SPI_GETSCREENSAVERRUNNING
+        return None
     return bool(on.value)
 
 
@@ -54,6 +56,7 @@ def main(argv):
     idle = idle_seconds()
     why = [r for r, bad in (("you used the PC %.0f s ago (less than %.0f)" % (idle, need), idle < need),
                             ("the screensaver runs", screen and saver),
+                            ("whether a screensaver runs could not be asked", screen and saver is None),
                             ("the processes could not be listed", open_ is None),
                             ("doppel watch is open: %s" % "; ".join(open_ or []), bool(open_))) if bad]
     if why:

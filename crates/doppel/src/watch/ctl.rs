@@ -188,11 +188,12 @@ pub(super) fn capture_lost(s: &mut State) -> bool {
     true
 }
 
-/// The person leaves control: the desktop is handed back to the agent with the next thing sent.
+/// The person leaves control: the desktop is handed back to the agent with the next thing sent. What they typed
+/// and the IME committed before, not sent yet (a batch before still waits for its answer), goes with it: the
+/// hand-back goes with the last of the input, and the guest runs a batch's input before its hand-back.
 fn leave(ctl: &mut Ctl) {
     ctl.on = false;
     ctl.say.turn(false);
-    ctl.pending.clear();
     let_go(ctl);
     ctl.problem = None;
 }
@@ -536,7 +537,10 @@ pub(super) fn control_tick(s: &mut State) -> bool {
         s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
     }
     if !s.ctl.on {
-        s.ctl.pending.clear();
+        // (What was typed before a hand-back goes with it: `leave`.)
+        if !s.ctl.say.release {
+            s.ctl.pending.clear();
+        }
         // Nothing half done is carried into the next control (of this session or another): a part of a wheel
         // notch, half a character, a click waiting for its second press, a button still held down (its
         // release would be a click at the place it was pressed, on whatever is controlled by then).
@@ -682,6 +686,15 @@ mod tests {
             queue(&mut pending, a);
         }
         assert_eq!(pending, [part(DragPart::Move, 1), Action::Key { keys: "esc".into() }, part(DragPart::Move, 2), Action::TypeText { text: "ab".into() }]);
+    }
+
+    #[test]
+    fn what_was_typed_before_the_hand_back_goes_with_it() {
+        let mut ctl = Ctl { on: true, ..Default::default() };
+        ctl.say.acked = true;
+        ctl.pending = vec![Action::TypeText { text: "가".into() }];
+        leave(&mut ctl);
+        assert!(!ctl.on && ctl.say.release && ctl.pending == [Action::TypeText { text: "가".into() }]);
     }
 
     #[test]

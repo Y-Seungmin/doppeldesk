@@ -23,7 +23,8 @@ pub(super) struct Ime {
     open: bool,
     /// Counts the times this window took control (`took`): each control has a number of its own, never used again.
     control: u64,
-    /// The control the composition going on began in; 0: it began outside one. None: none is going on.
+    /// The control the composition going on, or the last one, began in; 0: it began outside one. None: none was
+    /// since control was last taken.
     began: Option<u64>,
     /// Whether control was confirmed at the last tick (`settle`).
     held: bool,
@@ -41,9 +42,13 @@ impl Ime {
         (drawn != self.told.replace(drawn)).then_some(drawn).flatten()
     }
 
-    /// This window took control: a control of a new number.
+    /// This window took control: a control of a new number. A composition that ended before is of no control
+    /// from now on (one still going is still of the one it began in).
     pub(super) fn took(&mut self) {
         self.control += 1;
+        if !self.open {
+            self.began = None;
+        }
     }
 
     /// The IME begins a composition (`WM_IME_STARTCOMPOSITION`): in this control if there is one (`on`), else
@@ -56,8 +61,9 @@ impl Ime {
     /// it (None: that could not be read, what is drawn stays). The one place that decides what goes on to the
     /// agent desktop: what was committed, at once (the key that made the IME commit comes after this message),
     /// only in control (`on`), and not when its composition began outside this control (in one before it, or
-    /// outside any: the IME may not have given it up when that ended). One that comes with none going on (some
-    /// IMEs commit without composing) is of this control. Control characters are not typed text (keys bring
+    /// outside any: the IME may not have given it up when that ended), also when it comes after that composition's
+    /// end (Microsoft's Korean IME ends one, then commits it). One with no composition since control was taken
+    /// (some IMEs commit without composing) is of this control. Control characters are not typed text (keys bring
     /// them). What is composed is kept only while this window's control is confirmed (`live`). What goes on, and
     /// whether what is drawn changes.
     pub(super) fn composed(&mut self, result: Option<String>, now: Option<String>, on: bool, live: bool) -> (Option<String>, bool) {
@@ -70,9 +76,10 @@ impl Ime {
         (sent, changed)
     }
 
-    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. True when what is drawn changes.
+    /// The composition ended (`WM_IME_ENDCOMPOSITION`): committed, or given up. Whose it was is kept, for what
+    /// the IME commits after its end (`composed`). True when what is drawn changes.
     pub(super) fn ended(&mut self) -> bool {
-        (self.began, self.open) = (None, false);
+        self.open = false;
         !std::mem::take(&mut self.text).is_empty()
     }
 
@@ -473,6 +480,10 @@ mod tests {
         // A result that comes alone, with no composition (some IMEs, the emoji panel), is this control's, also
         // after a composition of the control before ended.
         assert_eq!(sent(&[Take, Start, Comp(Some("한"), Some("")), End, Leave, Take, Comp(Some("글"), None), Key("enter")]), ["한", "글", "<enter>"]);
+        // Committed after its end (Microsoft's Korean IME): judged by the composition it came from, of this control
+        // or of none.
+        assert_eq!(sent(&[Take, Start, Comp(None, Some("가")), End, Comp(Some("가"), Some("")), Key("enter")]), ["가", "<enter>"]);
+        assert_eq!(sent(&[Start, Comp(None, Some("겨")), Take, End, Comp(Some("겨 "), None), Start, Comp(Some("나"), Some("")), End]), ["나"]);
         // Not in control: nothing goes on, a composition's or one alone.
         assert_eq!(sent(&[Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), Vec::<String>::new());
         // Each control has a number of its own.
