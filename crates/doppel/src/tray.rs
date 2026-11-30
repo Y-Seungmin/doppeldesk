@@ -866,12 +866,12 @@ mod tests {
         let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
         let server = Server(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child.id()) }.unwrap());
         assert!(server.runs());
+        // Only a doppel*.exe is opened as a session's server: this test is one; cmd, running, is not.
+        assert!(Server::open(&format!("hidden desktop {}", std::process::id()), Path::new("x")).is_some());
+        assert!(Server::open(&format!("hidden desktop {}", child.id()), Path::new("x")).is_none());
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!server.runs());
-        // Only a doppel*.exe is opened as a session's server (this test is one; cmd is not).
-        assert!(Server::open(&format!("hidden desktop {}", std::process::id()), Path::new("x")).is_some());
-        assert!(Server::open(&format!("hidden desktop {}", child.id()), Path::new("x")).is_none());
     }
 
     #[test]
