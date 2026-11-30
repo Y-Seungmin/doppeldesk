@@ -337,9 +337,16 @@ fn notice_flags(call: bool) -> windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FL
 /// The notice for agents that just started asking for the person.
 fn call_notice(calls: &[&Session]) -> (String, String) {
     match calls {
-        [one] => (W::TrayCalls.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), W::TrayClickToOpenAfter.with(&[("what", &short(one.asks().unwrap_or_default(), 120))])),
+        [one] => (W::TrayCalls.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), call_body(one.asks().unwrap_or_default())),
         _ => (W::TrayCallsMany.with(&[("n", &calls.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
+}
+
+/// The text of a call's notice: what the agent asks, cut so that the whole fits the balloon's 255 UTF-16 units
+/// (NOTIFYICONDATAW szInfo) with the words after it whole.
+fn call_body(reason: &str) -> String {
+    let room = 255 - W::TrayClickToOpenAfter.with(&[("what", "")]).encode_utf16().count();
+    W::TrayClickToOpenAfter.with(&[("what", &short_units(reason, room.saturating_sub(1)))])
 }
 
 /// `text` cut to `n` characters, with an ellipsis when something was cut.
@@ -853,6 +860,14 @@ mod tests {
         let mut pair = [7u16; 3];
         fill(&mut pair, "a😀"); // the emoji's two halves do not fit: no half is left
         assert_eq!(pair, [b'a' as u16, 0, 0]);
+    }
+
+    #[test]
+    fn a_calls_notice_fits_the_balloon_with_its_last_words_whole() {
+        let body = call_body(&"\u{1F600}".repeat(120));
+        let tail = W::TrayClickToOpenAfter.s().split("{what}").nth(1).unwrap();
+        assert!(body.encode_utf16().count() <= 255 && body.ends_with(tail), "{} units", body.encode_utf16().count());
+        assert_eq!(call_body("sign in for me"), W::TrayClickToOpenAfter.with(&[("what", "sign in for me")]));
     }
 
     #[test]

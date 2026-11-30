@@ -64,10 +64,10 @@ doppel watch
 
 opens a window that shows the agent's desktop like a remote desktop: the picture in full colour (up to about 10
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
-bottom saying what it just did ("clicked "Save"", "typed ..."). The pointer and the agent's name tag take the
+bottom saying what it just did ("Clicked "Save"", "Typed: ..."). The pointer and the agent's name tag take the
 agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
 corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
-bottom begins with one word for the state (working, waiting, in control, lost). At the right of the picture is a
+bottom begins with one word for the state (Working, Idle, In control, Needs you, Disconnected). At the right of the picture is a
 log of what the agent did since the window shows its session, the newest first, each with how long ago (a window
 narrower than 760 has no room for it). The picture follows the agent like a camera: it goes in on the window the
 agent works in (up to 2.4 times, closer on the place it types in), moves only when an action leaves the middle of
@@ -134,8 +134,8 @@ watches; it never stops one. When an agent asks for you, the icon takes its colo
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
 
-The window and the tray speak English or Korean: the language Windows shows its own words in, unless another is
-chosen under Language in the tray's menu (kept in HKCU\Software\doppeldesk, `Language`). A window already open
+The window and the tray speak English or Korean: Korean when Windows shows its own words in Korean, English in any
+other language, unless another is chosen under Language in the tray's menu (kept in HKCU\Software\doppeldesk, `Language`). A window already open
 keeps its language until it is opened again.
 
 ## Launching apps on the hidden desktop
