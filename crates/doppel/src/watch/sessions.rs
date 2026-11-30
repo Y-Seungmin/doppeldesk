@@ -450,17 +450,18 @@ mod tests {
         assert!(beating(&mailbox, 7));
         assert!(!heard(beating(&mailbox, 7), running_of(&sources).contains(&mailbox)), "said to be disconnected, no new picture taken");
         let name = sources.iter().find(|x| x.dir == mailbox).unwrap().name.clone();
-        assert!(!crate::tray::server_runs(&name, &mailbox), "control of it ends (`ctl::back_to_watching`)");
+        let server_runs = || crate::tray::Server::open(&name, &mailbox).is_some_and(|s| s.runs());
+        assert!(!server_runs(), "control of it ends (`ctl::back_to_watching`)");
         // Its server running: heard from.
         std::fs::write(local.join("sandbox").join(doppel_proto::SERVER_PID_NAME), std::process::id().to_string()).unwrap();
         assert!(heard(beating(&mailbox, 7), running_of(&sources).contains(&mailbox)));
-        assert!(crate::tray::server_runs(&name, &mailbox));
+        assert!(server_runs());
         // Its guest's beat 20 s late, its server running: not among those that run, but control of it is not ended
         // for that (input that gets no answer ends it).
         let beat = std::fs::File::options().write(true).open(mailbox.join(doppel_proto::GUEST_ALIVE_NAME)).unwrap();
         beat.set_modified(std::time::SystemTime::now() - Duration::from_secs(20)).unwrap();
         drop(beat);
-        assert!(!running_of(&sources).contains(&mailbox) && crate::tray::server_runs(&name, &mailbox));
+        assert!(!running_of(&sources).contains(&mailbox) && server_runs());
         // Its guest silent, server or not: not heard from (as before).
         assert!(!heard(beating(&mailbox, 8), true));
         let _ = std::fs::remove_dir_all(&local);

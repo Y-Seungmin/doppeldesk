@@ -328,6 +328,9 @@ struct Ctl {
     /// Input not sent yet, and the folder and session it was given to: it never goes anywhere else.
     pending: Vec<Action>,
     pending_for: Option<(PathBuf, u64)>,
+    /// The MCP server of the session in control (folder and id), kept open while it is (`ctl::control_tick`); none
+    /// when it was not running when looked for.
+    server: Option<((PathBuf, u64), Option<crate::tray::Server>)>,
     outstanding: Option<(u64, Instant)>,
     seq: u64,
     problem: Option<String>,

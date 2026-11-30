@@ -532,8 +532,16 @@ pub(super) fn control_tick(s: &mut State) -> bool {
     let before = (s.ctl.on, s.ctl.say.acked, s.ctl.problem.clone());
     let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
     // Its server is looked at here, just before anything is sent (not `State::running`, made once a second, nor its
-    // guest's beat: a late beat is no ended server, and input that gets no answer ends control by itself).
-    let ended = s.ctl.on && s.shown.as_ref().is_some_and(|(name, d, _)| !crate::tray::server_runs(name, d));
+    // guest's beat: a late beat is no ended server, and input that gets no answer ends control by itself). It is
+    // opened once for the session in control (`Ctl::server`) and only asked after that.
+    let ended = s.ctl.on
+        && s.shown.as_ref().is_some_and(|(name, d, l)| {
+            let of = (d.clone(), l.session);
+            if s.ctl.server.as_ref().is_none_or(|(o, _)| *o != of) {
+                s.ctl.server = Some((of, crate::tray::Server::open(name, d)));
+            }
+            !s.ctl.server.as_ref().is_some_and(|(_, server)| server.as_ref().is_some_and(crate::tray::Server::runs))
+        });
     if s.ctl.on && back_to_watching(here.as_ref(), s.ctl.pending_for.as_ref(), ended) {
         s.ctl.on = false;
         s.ctl.say.clear();
@@ -543,6 +551,7 @@ pub(super) fn control_tick(s: &mut State) -> bool {
         s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
     }
     if !s.ctl.on {
+        s.ctl.server = None;
         s.ctl.pending.clear();
         // Nothing half done is carried into the next control (of this session or another): a part of a wheel
         // notch, half a character, a click waiting for its second press, a button still held down (its
