@@ -201,7 +201,9 @@ def hung(c, mb, v, n0):
     guest = guest_of(c.p.pid)
     t0 = time.time()
     said = c.call("session_stop")[0]["content"][0]["text"]
-    gone = guest is not None and said.startswith("stopped") and ended_within(guest, 10)
+    # Ten seconds from asking, the wait for the answer among them.
+    left = 10 - (time.time() - t0)
+    gone = guest is not None and said.startswith("stopped") and left > 0 and ended_within(guest, left)
     check("hung: the session ends, its guest with it, while that window still sleeps", gone, "guest %s, %.1f s: %s" % (guest, time.time() - t0, said[:80]))
     return True
 

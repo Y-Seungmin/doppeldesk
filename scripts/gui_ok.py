@@ -3,7 +3,7 @@ and no doppel watch of yours is open (a watch test borrows the real Ctrl key, an
 watch gets in your way or fails). With --screen, also only while no screensaver runs (pictures of a window come out
 blank under it). Otherwise, or when it cannot tell, it says why and runs nothing (exit 3).
 Usage: python scripts/gui_ok.py [--idle SECONDS] [--screen] -- COMMAND [ARGS...]"""
-import ctypes, math, re, subprocess, sys
+import ctypes, math, shlex, subprocess, sys
 from ctypes import wintypes as w
 
 
@@ -37,8 +37,17 @@ def watches():
                        capture_output=True, text=True)
     if r.returncode != 0:
         return None
-    # `watch` as its own word, quoted or not.
-    return [line.strip() for line in r.stdout.splitlines() if re.search(r'(^|\s)"?watch"?(\s|$)', line) or "not readable" in line]
+    return [line.strip() for line in r.stdout.splitlines() if runs_watch(line) or "not readable" in line]
+
+
+def runs_watch(line):
+    """Whether a doppel.exe command line runs `watch`: the first word after the program (doppel takes its command
+    there), not a word of the program's path (C:\\QA watch builds\\doppel.exe). One that cannot be split counts."""
+    try:
+        words = shlex.split(line, posix=False)
+    except ValueError:
+        return True
+    return len(words) > 1 and words[1].strip('"').lower() == "watch"
 
 
 def main(argv):
