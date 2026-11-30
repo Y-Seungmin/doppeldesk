@@ -130,6 +130,7 @@ pub fn describe(a: &LastAction) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::sessions::look_order;
 
     fn act(kind: &str, x: Option<i32>, text: &str) -> LastAction {
         LastAction { n: 1, kind: kind.into(), x, y: x, rect: None, text: text.into(), failed: Vec::new() }
