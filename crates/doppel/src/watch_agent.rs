@@ -16,7 +16,7 @@ const FIXED: [Fixed; 8] = [
     (|c| c.contains("codex"), "Codex", (127, 119, 221)),
     (|c| c.contains("gemini"), "Gemini", (66, 133, 244)),
     (|c| c.contains("antigravity"), "Antigravity", (66, 133, 244)), // Gemini CLI's successor: Gemini's colour (the user, 2026-11-30)
-    (|c| c.starts_with("opencode"), "OpenCode", (212, 83, 126)),
+    (|c| c == "opencode", "OpenCode", (212, 83, 126)), // the whole name, as measured: other tools may begin with it
     (|c| c.contains("hermes"), "Hermes", (186, 140, 30)),
     (|c| c == "cursor", "Cursor", (40, 160, 180)), // the whole name: "cursor" is in other tools' names
 ];
@@ -193,6 +193,10 @@ mod tests {
         for (client, name) in [("antigravity-client", "Antigravity"), ("opencode", "OpenCode"), ("hermes-agent", "Hermes"), ("Cursor", "Cursor"), ("codex-mcp-client", "Codex")] {
             assert_eq!(agent_style(client).0, name, "{client}");
         }
+        // A tool whose name only begins with OpenCode's is not OpenCode: both running are told apart.
+        let both = ["opencode".to_string(), "opencode-helper-cli".to_string()];
+        assert_eq!(style_among(&both[1], &both).0, "opencode-helper");
+        assert_ne!(style_among(&both[0], &both), style_among(&both[1], &both));
         // Another agent's name without its client's tail; its colour is none of a named agent's.
         assert_eq!(agent_style("foo-mcp-client").0, "foo");
         assert_eq!(agent_style("Foo-CLI").0, "Foo");
