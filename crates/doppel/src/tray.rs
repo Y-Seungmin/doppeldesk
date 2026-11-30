@@ -496,13 +496,18 @@ pub(crate) fn open_watch() {
 
 /// Whether the session of folder `dir` (`name`: as `view::session_dirs` names it) runs: its helper reported ready
 /// and still beats, and its MCP server still runs (a hidden desktop's folder is named by it, a Sandbox's mailbox has
-/// `server.pid`). The tray lists these; the viewer takes only these as chosen in the menu and as agents running.
+/// `server.pid`). The tray lists these; the viewer shows only these (`State::running`) and tells them apart as agents.
 pub(crate) fn running(name: &str, dir: &Path) -> bool {
+    let beat = crate::view::beat_modified(dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    dir.join(doppel_proto::READY_NAME).exists() && server_runs(name, dir) && beat.is_some_and(|age| age < GUEST_GONE)
+}
+
+/// Whether the MCP server of the session of folder `dir` still runs (`running` without the helper's part).
+pub(crate) fn server_runs(name: &str, dir: &Path) -> bool {
     let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
     // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.
     let server = hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
-    let beat = crate::view::beat_modified(dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
-    dir.join(doppel_proto::READY_NAME).exists() && server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) && beat.is_some_and(|age| age < GUEST_GONE)
+    server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid))
 }
 
 /// The running sessions (`running`).
