@@ -868,8 +868,7 @@ mod tests {
         // a state, with either hint, in both languages: a problem made longer later fails here.
         let problems = [
             W::ProblemGaveUp, W::ProblemEarlierSession, W::ProblemOtherViewer, W::ProblemControlEnded, W::ProblemNotReleased, W::ProblemStopping, W::ProblemNotInControl,
-            W::ProblemExpired, W::ProblemOldHelper, W::ProblemNotGiven, W::ProblemNoAnswer, W::ProblemNotWritten, W::ProblemTooBig, W::NoScreenToControl, W::BackToWatching,
-            W::ProblemSomeWent,
+            W::ProblemExpired, W::ProblemOldHelper, W::ProblemNotGiven, W::ProblemNoAnswer, W::ProblemMayNotHave, W::ProblemTooBig, W::NoScreenToControl, W::BackToWatching,
         ];
         let words = [W::Working, W::Idle, W::Lost, W::TakingOver, W::InControl, W::Asking, W::OtherWindowInControl];
         let mut wrong = Vec::new();
@@ -879,7 +878,7 @@ mod tests {
                 let (x, room) = status_span(&c, &l, hint.in_lang(lang));
                 for word in words.map(|w| w.in_lang(lang)) {
                     for p in problems {
-                        let problem = format!(" · ({})", p.in_lang(lang).replace("{done}", "99").replace("{total}", "99"));
+                        let problem = format!(" · ({})", p.in_lang(lang));
                         let (word_end, start, end) = status_places(&c, l.k, x, room, word, &act, &problem);
                         // The problem whole; what was done gives way first, all of it before the word does.
                         let whole = room - end >= c.width(&problem, SMALL);

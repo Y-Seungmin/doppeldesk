@@ -480,7 +480,7 @@ fn scan(local: &Path) -> Vec<Session> {
             .ok()
             .and_then(|raw| acted_ms(&raw, written))
             .map(|t| doppel_proto::now_ms().saturating_sub(t));
-        let backend = if name == "sandbox" { "Sandbox" } else { W::HiddenDesktop.s() };
+        let backend = if name == "sandbox" { W::Sandbox.s() } else { W::HiddenDesktop.s() };
         let hold = crate::view::read_alive(&dir).and_then(|a| a.hold);
         out.push(Session { dir, backend, agent, colour, idle, named, ready, hold });
     }

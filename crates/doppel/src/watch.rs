@@ -1599,14 +1599,11 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
 /// English texts, shared with `doppel view`; this window says them in its own words (`text`). One that is not
 /// known is shown as it is.
 fn problem_text(p: &str) -> String {
-    // A batch the agent desktop stopped at one of its inputs (doppel-guest `run_inputs`): every one before it went
-    // through, so a batch stopped after its first says how many did (why that one failed says nothing was run);
-    // one stopped at its first is said as why.
-    if let Some((at, why)) = p.strip_prefix("input ").and_then(|r| r.split_once(", the rest skipped: ")) {
-        return match at.strip_suffix(" failed").and_then(|a| a.split_once(" of ")).and_then(|(n, total)| Some((n.parse::<usize>().ok()?, total))) {
-            Some((n, total)) if n > 1 => W::ProblemSomeWent.with(&[("done", &(n - 1).to_string()), ("total", total)]),
-            _ => problem_text(why),
-        };
+    // A batch the agent desktop stopped at one of its inputs (doppel-guest `run_inputs`): what of it ran is not
+    // known here (inputs before it, a part of that one: text typed up to a window that stopped answering), so it
+    // is said as what may be so, not as why that input failed.
+    if p.starts_with("input ") && p.contains(", the rest skipped: ") {
+        return W::ProblemMayNotHave.s().to_string();
     }
     const KNOWN: [(&str, W); 13] = [
         ("the viewer had already given up on it", W::ProblemGaveUp),
@@ -1620,13 +1617,14 @@ fn problem_text(p: &str) -> String {
         ("this session's helper is from an older doppeldesk", W::ProblemOldHelper),
         ("the agent desktop did not give this viewer control", W::ProblemNotGiven),
         ("some input got no answer", W::ProblemNoAnswer),
-        ("could not write to the agent desktop's input file", W::ProblemNotWritten),
+        // A write can fail after the batch is in the file (mailbox.rs write_in_place: write_all, then sync_all).
+        ("could not write to the agent desktop's input file", W::ProblemMayNotHave),
         ("an input too big to send was dropped", W::ProblemTooBig),
     ];
     match KNOWN.iter().find(|(en, _)| p.starts_with(en)) {
         // The system's own words for why the file could not be written come after the last ": ".
         Some((en, said)) if en.starts_with("could not write") => match p.rsplit_once("): ") {
-            Some((_, why)) => format!("{}: {why}", said.s()),
+            Some((_, why)) => format!("{}: {why}", said.s().trim_end_matches('.')),
             None => said.s().to_string(),
         },
         Some((_, said)) => said.s().to_string(),
@@ -3307,16 +3305,16 @@ mod tests {
             let ko = problem_text(en);
             assert!(!ko.is_ascii() && !ko.contains("viewer") && !ko.contains("control"), "{en} -> {ko}");
         }
+        // A write that failed may have failed after the batch was in the file (mailbox.rs write_in_place: write_all,
+        // then sync_all): said as what may be so, with the system's words.
         assert_eq!(problem_text("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
-                   "에이전트 화면에 입력을 보내지 못함: 지정된 경로를 찾을 수 없습니다. (os error 3)");
-        // A batch the agent desktop stopped at one of its inputs: those before it went through (doppel-guest
-        // run_inputs), so a batch stopped after the first says so, not why (which says nothing was run); one
-        // stopped at its first is said as why.
-        assert_eq!(problem_text("input 2 of 4 failed, the rest skipped: the viewer had already given up on it (the agent desktop was busy)"),
-                   "입력 4개 중 앞의 1개만 실행됨, 나머지는 안 됨");
-        assert_eq!(problem_text("input 1 of 3 failed, the rest skipped: expired before it could run (the agent desktop was busy); nothing was done"),
-                   "에이전트 화면이 바빠서 입력이 실행되지 못함");
-        assert_eq!(problem_text("input 1 of 3 failed, the rest skipped: the window did not answer"), "the window did not answer");
+                   "입력 일부가 실행되지 않았을 수 있음, 화면을 확인하기: 지정된 경로를 찾을 수 없습니다. (os error 3)");
+        // A batch the agent desktop stopped at one of its inputs: what ran of it is not known here (inputs before
+        // it, a part of it), so it is said as what may be so, whichever input and whatever why.
+        for p in ["input 2 of 4 failed, the rest skipped: the viewer had already given up on it (the agent desktop was busy)",
+                  "input 1 of 3 failed, the rest skipped: the window did not answer"] {
+            assert_eq!(problem_text(p), "입력 일부가 실행되지 않았을 수 있음, 화면을 확인하기", "{p}");
+        }
         assert_eq!(problem_text("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
         assert_eq!(problem_text("something new"), "something new");
     }
