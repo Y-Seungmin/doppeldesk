@@ -1,7 +1,7 @@
 //! doppel: MCP server (stdio) that gives an agent its own Windows desktop.
 //! Backends: Windows Sandbox on Pro/Enterprise/Education, a hidden desktop (CreateDesktop) on Home.
 //!
-//! Usage: doppel mcp | doppel watch | doppel view | doppel tray | doppel skill [install [--dir DIR]] | doppel --version
+//! Usage: doppel (from Explorer: the tray and the viewer) | doppel mcp | doppel watch [--session DIR] | doppel view | doppel tray | doppel skill [install [--dir DIR]] | doppel --version
 
 mod hidden;
 mod mailbox;
@@ -46,6 +46,18 @@ fn record_panics() {
         crash_line(&dir, &info.to_string());
         before(info);
     }));
+}
+
+/// Whether this process is alone on its console: Windows made the console for it (started from Explorer), no shell
+/// shares it.
+fn console_alone() -> bool {
+    let mut ids = [0u32; 4];
+    alone(unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut ids) })
+}
+
+/// From how many processes share the console (`GetConsoleProcessList`; 0: it failed, or there is no console).
+fn alone(count: u32) -> bool {
+    count == 1
 }
 
 #[tokio::main]
@@ -95,8 +107,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("--version") | Some("-V") => println!("doppel {}", env!("CARGO_PKG_VERSION")),
+        // Opened by itself (a double click in Explorer: the console is this process's alone): the tray and the
+        // viewer, with no console. Typed in a terminal (the console is the shell's too): the usage, as before.
+        None if console_alone() => {
+            let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
+            tray::start();
+            tray::open_watch_at(None);
+        }
         _ => {
-            eprintln!("usage: doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel --version");
+            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel --version");
             std::process::exit(2);
         }
     }
@@ -105,6 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opened_by_itself_only_when_alone_on_its_console() {
+        assert!(super::alone(1), "a double click: Windows made the console for this process");
+        assert!(!super::alone(2) && !super::alone(3), "a shell shares it: the usage, as before");
+        assert!(!super::alone(0), "no console, or the call failed: not taken for a double click");
+    }
+
     #[test]
     fn a_crash_is_added_to_the_log_with_what_ran() {
         let dir = std::env::temp_dir().join(format!("doppel-crash-test-{}", std::process::id()));

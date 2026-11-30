@@ -456,6 +456,15 @@ fn install_skill(hwnd: HWND) {
     }
 }
 
+/// Start the tray as a process of its own, with no console (one that finds a tray running quits at once).
+pub(crate) fn start() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("tray").creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+}
+
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 fn open_watch() {
     open_watch_at(None);
