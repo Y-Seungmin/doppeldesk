@@ -190,9 +190,28 @@ pub(super) fn ink_on((r, g, b): Rgb) -> Rgb {
     if 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 >= 140.0 { (0x1a, 0x1a, 0x1a) } else { (0xf2, 0xf2, 0xf2) }
 }
 
+/// How high a line of Malgun Gothic (`Font::typed`) is, in ems: (its ascent 2229 + descent 495) / 2048 units,
+/// as Windows and browsers set a line of it, and as high as their caret.
+const LINE: f32 = 2724.0 / 2048.0;
+
 /// The size of the letters for a caret `high` pixels high in the window: the caret is as high as a line.
 pub(super) fn letter_size(high: f32, k: f32) -> f32 {
-    (high / k.max(0.1) * 0.72).clamp(7.0, 160.0)
+    (high / k.max(0.1) / LINE).clamp(7.0, 160.0)
+}
+
+/// The colour of the letters already on the caret's line `c` (agent desktop pixels), left of it, `ground` telling
+/// the picture's colour at a point and `back` the line's ground: of the pixels there, the one farthest from the
+/// ground, if it is far enough to be a letter's (JPEG's own noise is not). None where nothing is written there or
+/// the picture does not have it: the ink then goes by the ground alone (`ink_on`).
+pub(super) fn ink_beside(ground: &dyn Fn((i32, i32)) -> Option<Rgb>, c: [i32; 4], back: Rgb) -> Option<Rgb> {
+    let far = |(r, g, b): Rgb| (r as i32 - back.0 as i32).abs() + (g as i32 - back.1 as i32).abs() + (b as i32 - back.2 as i32).abs();
+    let wide = (c[3] as i64 - c[1] as i64).clamp(1, 200) as i32 * 2;
+    let (x0, x1) = (c[0].saturating_sub(wide), c[0].saturating_sub(1));
+    (c[1]..c[3].min(c[1].saturating_add(200)))
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .filter_map(ground)
+        .max_by_key(|p| far(*p))
+        .filter(|p| far(*p) >= 150)
 }
 
 /// Where the box beside a press at `p` (window pixels) goes, `size` large: right of it, left of it where the
@@ -215,19 +234,20 @@ pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Pla
     match at {
         Place::Caret(c) => {
             let (a, z) = (spot((c[0] as f64, c[1] as f64)), spot((c[2] as f64, c[3] as f64)));
-            let font = Font::text(letter_size((z.1 - a.1) as f32, k), 400);
+            let font = Font::typed(letter_size((z.1 - a.1) as f32, k));
             let left = near(a.0);
             let r = RECT { left, top: near(a.1), right: left + canvas.width(text, font) + px(k, 2.0), bottom: near(z.1) };
             // The line's own ground, a little right of the caret near its top (where letters seldom reach).
             let back = ground((c[2].saturating_add(2), c[1].saturating_add(1))).unwrap_or(look::WHITE);
             canvas.fill(r, back, 1.0);
-            canvas.text_grey(r, text, font, ink_on(back));
+            // In the colour of the letters before it on the line, as it will be once committed.
+            canvas.text_grey(r, text, font, ink_beside(ground, c, back).unwrap_or(ink_on(back)));
             canvas.fill(RECT { top: r.bottom - under.ceil() as i32, ..r }, colour, 1.0);
             Some(r)
         }
         Place::Beside(p) => {
             let (x, y) = spot((p.0 as f64, p.1 as f64));
-            let font = Font::text(15.0, 400);
+            let font = Font::typed(15.0);
             let r = beside_at((near(x), near(y)), (canvas.width(text, font) + px(k, 12.0), px(k, 28.0)), k, inside);
             let back = ground(p).unwrap_or(look::WHITE);
             canvas.fill_round(r, px(k, 5.0) as f32, back, 1.0);
@@ -268,6 +288,31 @@ mod tests {
         assert!(!ime.settle(true));
         ime.composed(Some(String::new()), true, true);
         assert!(!ime.settle(false));
+    }
+
+    #[test]
+    fn the_composition_takes_the_colour_of_the_letters_before_it_on_the_line() {
+        let caret = [100, 10, 101, 30];
+        let white = (255, 255, 255);
+        // Blue letters (anti-aliased: lighter at their edges) left of the caret on a white line.
+        let written = |p: (i32, i32)| Some(match p {
+            (80, 20) => (0x20, 0x40, 0xc0),
+            (81, 20) => (0x90, 0xa0, 0xe0),
+            _ => white,
+        });
+        assert_eq!(ink_beside(&written, caret, white), Some((0x20, 0x40, 0xc0)));
+        // Nothing written before it (JPEG noise only): none, the ink goes by the ground.
+        let noise = |p: (i32, i32)| Some(if p.0 % 7 == 0 { (240, 238, 236) } else { white });
+        assert_eq!(ink_beside(&noise, caret, white), None);
+        // No picture there, or nothing left of the caret: none.
+        assert_eq!(ink_beside(&|_| None, caret, white), None);
+        assert_eq!(ink_beside(&written, [0, 10, 1, 30], white), None);
+        // Light letters on a dark line.
+        let dark = (0x1e, 0x1e, 0x1e);
+        let light = |p: (i32, i32)| Some(if p == (90, 15) { (0xd4, 0xd4, 0xd4) } else { dark });
+        assert_eq!(ink_beside(&light, caret, dark), Some((0xd4, 0xd4, 0xd4)));
+        // A caret far off the desktop's numbers: no overflow.
+        assert_eq!(ink_beside(&|_| None, [i32::MIN, i32::MAX - 1, i32::MIN, i32::MAX], white), None);
     }
 
     #[test]
@@ -381,7 +426,9 @@ mod tests {
         assert_eq!(ground_at(&f, [0, 0, 0, 4], (0, 0)), None);
         assert_eq!(ink_on((255, 255, 255)), (0x1a, 0x1a, 0x1a));
         assert_eq!(ink_on((0x1e, 0x1e, 0x1e)), (0xf2, 0xf2, 0xf2));
-        // A caret 30 window pixels high at 125 %: letters of 17.28 (as large as the line's).
-        assert!((letter_size(30.0, 1.25) - 17.28).abs() < 0.01);
+        // A caret 30 window pixels high at 125 %: letters of 18.04 (24 at 125 %, as large as the line's: a box of
+        // Malgun Gothic 16 pt, 21.3 pixels at 100 %, has a caret 28 to 29 high).
+        assert!((letter_size(30.0, 1.25) - 18.04).abs() < 0.01);
+        assert!((letter_size(28.4, 1.0) - 21.35).abs() < 0.01);
     }
 }

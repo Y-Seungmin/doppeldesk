@@ -27,12 +27,14 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub type Rgb = (u8, u8, u8);
 
-/// Which of the window's typefaces: the one for text, the one for headings, the one whose glyphs are icons.
+/// Which of the window's typefaces: the one for text, the one for headings, the one whose glyphs are icons, the
+/// one for what a person types into an app (`FAMILIES`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Face {
     Text,
     Display,
     Icons,
+    Typed,
 }
 
 /// A font: its face, its size (the em, in pixels of a 96 DPI screen) and weight (400 normal, 600 semibold).
@@ -51,10 +53,21 @@ impl Font {
     pub const fn icon(size: f32) -> Font {
         Font { face: Face::Icons, size, weight: 400 }
     }
+
+    pub const fn typed(size: f32) -> Font {
+        Font { face: Face::Typed, size, weight: 400 }
+    }
 }
 
-/// The families asked for, per face, first the one of Windows 11 and then the one every Windows 10 has.
-const FAMILIES: [[&str; 2]; 3] = [["Segoe UI Variable Text", "Segoe UI"], ["Segoe UI Variable Display", "Segoe UI"], ["Segoe Fluent Icons", "Segoe MDL2 Assets"]];
+/// The families asked for, per face, first the one of Windows 11 and then the one every Windows 10 has. What a
+/// person types (an IME's composition) is in Malgun Gothic, Hangul too: Windows' own Korean font, the one an app's
+/// box shows typed Korean in unless it chose another, so it keeps its shape when it is committed into it.
+const FAMILIES: [[&str; 2]; 4] = [
+    ["Segoe UI Variable Text", "Segoe UI"],
+    ["Segoe UI Variable Display", "Segoe UI"],
+    ["Segoe Fluent Icons", "Segoe MDL2 Assets"],
+    ["Malgun Gothic", "Malgun Gothic"],
+];
 /// Hangul is in none of them: it is set in the Korean font a browser takes for it on this PC, the one that came
 /// with Windows 11 24H2 where it is there, else the one every Windows has.
 const HANGUL: [&str; 2] = ["Noto Sans KR", "Malgun Gothic"];
@@ -126,7 +139,7 @@ pub struct Canvas {
     picture: [Option<(u64, ID2D1Bitmap)>; SLOTS],
     dim: [Option<(u64, ID2D1Bitmap)>; SLOTS],
     /// The family of each face that this PC has (`FAMILIES`), and the one for Hangul (`HANGUL`).
-    families: [HSTRING; 3],
+    families: [HSTRING; 4],
     hangul: HSTRING,
     /// Lines that are joined and ended round.
     round: Option<ID2D1StrokeStyle>,
@@ -544,7 +557,7 @@ impl Canvas {
             let _ = format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
             let wide: Vec<u16> = one_line(s).encode_utf16().collect();
             let layout = self.dw.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0)).ok()?;
-            for (start, length) in hangul_runs(&wide) {
+            for (start, length) in hangul_runs(&wide).into_iter().filter(|_| font.face != Face::Typed) {
                 let _ = layout.SetFontFamilyName(&self.hangul, DWRITE_TEXT_RANGE { startPosition: start, length });
             }
             Some(layout)
