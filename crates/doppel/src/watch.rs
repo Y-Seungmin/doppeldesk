@@ -806,6 +806,21 @@ mod tests {
     use paint::{pressed_size, toast_level};
 
     #[test]
+    fn a_session_is_taken_only_from_a_message_that_names_one() {
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+        let wide: Vec<u16> = "C:\\x\\hidden\\7\\mailbox".encode_utf16().collect();
+        let data = |dw: usize, units: &[u16], bytes: u32| COPYDATASTRUCT { dwData: dw, cbData: bytes, lpData: units.as_ptr() as _ };
+        let bytes = (wide.len() * 2) as u32;
+        assert_eq!(shown_session(&data(SHOW_SESSION, &wide, bytes)), Some(PathBuf::from("C:\\x\\hidden\\7\\mailbox")));
+        assert_eq!(shown_session(&data(SHOW_SESSION + 1, &wide, bytes)), None, "another program's message");
+        assert_eq!(shown_session(&data(SHOW_SESSION, &wide, bytes - 1)), None, "half a character");
+        let long = vec![b'a' as u16; 2049];
+        assert_eq!(shown_session(&data(SHOW_SESSION, &long, 4098)), None, "longer than a folder's name can be");
+        assert!(shown_session(&data(SHOW_SESSION, &long, 4096)).is_some());
+        assert_eq!(shown_session(&COPYDATASTRUCT { dwData: SHOW_SESSION, cbData: 4, lpData: std::ptr::null_mut() }), None);
+    }
+
+    #[test]
     fn the_smallest_window_holds_the_settings_sheet() {
         for k in [1.0, 1.25, 1.5, 2.0, 3.0] {
             let area = RECT { left: 0, top: 0, right: px(k, LEAST.0), bottom: px(k, LEAST.1) };
