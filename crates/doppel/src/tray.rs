@@ -24,8 +24,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetSystemMetrics, HICON, ICONINFO, IsIconic, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
-    SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_TIMER, WNDCLASSW,
+    HICON, ICONINFO, IsIconic, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
+    SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DRAWITEM, WM_MEASUREITEM, WM_TIMER,
+    WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -175,6 +176,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            // The menu's items are drawn by doppeldesk (`tray_menu`): it is told so as their owner.
+            WM_MEASUREITEM if crate::tray_menu::measure(lp) => LRESULT(1),
+            WM_DRAWITEM if crate::tray_menu::draw(lp) => LRESULT(1),
             WM_DESTROY => {
                 remove_icon(hwnd);
                 PostQuitMessage(0);
@@ -231,6 +235,7 @@ fn remove_icon(hwnd: HWND) {
 
 /// Look at the sessions again; change the icon or tip only when they would look different, and announce new ones.
 fn tick(hwnd: HWND) {
+    deliver();
     let mut notice: Option<(String, String)> = None;
     let mut call = false;
     let mut announced: Vec<(PathBuf, SystemTime)> = Vec::new();
@@ -413,10 +418,8 @@ fn menu_items(sessions: &[Session], skill: Option<Installed>) -> Vec<Item> {
 fn menu(hwnd: HWND, pt: POINT) {
     let sessions = STATE.with_borrow(|s| s.as_ref().map(|s| s.sessions.clone()).unwrap_or_default());
     unsafe {
-        // The shell let this window come to the front for the click on the icon: the menu takes that over.
-        let _ = SetForegroundWindow(hwnd);
         let skill = crate::skill::default_dir().ok().map(|d| crate::skill::installed(&d));
-        let cmd = crate::tray_menu::show(pt, menu_items(&sessions, skill)).unwrap_or(0);
+        let cmd = crate::tray_menu::show(hwnd, pt, &menu_items(&sessions, skill)).unwrap_or(0);
         match cmd {
             CMD_SESSION.. => {
                 if let Some(s) = sessions.get(cmd - CMD_SESSION) {
@@ -465,6 +468,24 @@ pub(crate) fn start() {
     }
 }
 
+thread_local! {
+    /// A session chosen while the viewer was starting, and when: sent once its window is there (`deliver`).
+    static PENDING: std::cell::RefCell<Option<(PathBuf, Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long a session chosen while the viewer starts waits for its window.
+const PENDING_WAITS: Duration = Duration::from_secs(10);
+
+/// Send the viewer the session chosen while it was starting, once it has a window (looked at with each scan).
+fn deliver() {
+    let Some((dir, at)) = PENDING.take() else { return };
+    match unsafe { FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) } {
+        Ok(h) => crate::watch::show_session(h, &dir),
+        Err(_) if at.elapsed() < PENDING_WAITS => PENDING.set(Some((dir, at))),
+        Err(_) => {}
+    }
+}
+
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 fn open_watch() {
     open_watch_at(None);
@@ -492,6 +513,10 @@ pub(crate) fn open_watch_at(session: Option<&Path>) {
         s.as_mut().is_some_and(|(t, child)| t.elapsed() < Duration::from_secs(5) && matches!(child.try_wait(), Ok(None)))
     });
     if starting {
+        // The viewer just started has no window yet: it is told the session when it has one (`deliver`).
+        if let Some(dir) = session {
+            PENDING.set(Some((dir.to_path_buf(), Instant::now())));
+        }
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -708,7 +733,13 @@ fn icon_pixels(size: usize, (r, g, b): (u8, u8, u8), strong: bool) -> Vec<u32> {
 }
 
 fn make_icon(colour: (u8, u8, u8), strong: bool) -> Option<HICON> {
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+    // The small icon's size at the DPI of the screen the taskbar's notification area is on (this process is
+    // per-monitor aware: GetSystemMetrics would give the size at the system's DPI).
+    let size = unsafe {
+        let dpi = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).map_or_else(|_| windows::Win32::UI::HiDpi::GetDpiForSystem(), |t| windows::Win32::UI::HiDpi::GetDpiForWindow(t));
+        windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96))
+    }
+    .clamp(16, 64) as usize;
     icon_of(&icon_pixels(size, colour, strong), size)
 }
 

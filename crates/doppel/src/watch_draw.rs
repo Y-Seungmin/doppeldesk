@@ -4,6 +4,7 @@
 //! from 0 to 1.
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -208,8 +209,9 @@ impl Canvas {
             // for another one while the window stays as it is.
             if let Some(t) = &self.target {
                 let now = t.GetPixelSize();
-                if (now.width, now.height) != (size.width, size.height) && t.cast::<ID2D1HwndRenderTarget>().ok().is_none_or(|t| t.Resize(&size).is_err()) {
-                    self.target = None;
+                match t.cast::<ID2D1HwndRenderTarget>() {
+                    Ok(h) if (now.width, now.height) == (size.width, size.height) || h.Resize(&size).is_ok() => {}
+                    _ => self.target = None, // not the window's (a menu item's), or it could not be resized
                 }
             }
             if self.target.is_none() {
@@ -224,6 +226,37 @@ impl Canvas {
             // No group is open: a paint that ended in the middle of one left nothing behind.
             self.moves.borrow_mut().clear();
             t.SetTransform(&Matrix3x2::identity());
+        }
+        true
+    }
+
+    /// Start drawing into the part `at` of a device context someone else paints (an owner-drawn menu item's, in
+    /// WM_DRAWITEM), at `scale`; coordinates are then that part's, from its top-left corner. False when it cannot.
+    pub fn begin_dc(&mut self, hdc: HDC, at: RECT, scale: f32) -> bool {
+        unsafe {
+            let dc = match self.target.as_ref().and_then(|t| t.cast::<ID2D1DCRenderTarget>().ok()) {
+                Some(dc) => dc,
+                None => {
+                    let props = D2D1_RENDER_TARGET_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    };
+                    let Ok(dc) = self.d2d.CreateDCRenderTarget(&props) else { return false };
+                    (self.picture, self.dim) = Default::default();
+                    dc
+                }
+            };
+            if dc.BindDC(hdc, &at).is_err() {
+                return false;
+            }
+            let Ok(t) = dc.cast::<ID2D1RenderTarget>() else { return false };
+            self.scale = scale;
+            t.BeginDraw();
+            self.moves.borrow_mut().clear();
+            t.SetTransform(&Matrix3x2::identity());
+            self.target = Some(t);
         }
         true
     }

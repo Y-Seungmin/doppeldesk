@@ -55,13 +55,13 @@ words! {
     TrayEnglish: "English", "English";
     TrayKorean: "한국어", "한국어";
     TrayQuit: "Quit", "끝내기";
-    TraySkill: "Install agent skill (optional)", "에이전트 스킬 설치 (선택)";
+    TraySkill: "Install the Claude Code skill (optional)", "Claude Code용 스킬 설치 (선택)";
     TraySkillNo: "Not installed", "안 깔림";
     TraySkillSame: "Installed", "깔림";
     TraySkillDiffers: "Not this version's", "이 버전 것과 다름";
-    TraySkillDone: "Agent skill installed", "에이전트 스킬을 설치했음";
-    TraySkillWhere: "For Claude Code: {path}", "Claude Code용: {path}";
-    TraySkillFailed: "Couldn't install the agent skill", "에이전트 스킬을 설치하지 못했음";
+    TraySkillDone: "Claude Code skill installed", "Claude Code용 스킬을 설치했음";
+    TraySkillWhere: "In {path}", "{path}에 넣었음";
+    TraySkillFailed: "Couldn't install the Claude Code skill", "Claude Code용 스킬을 설치하지 못했음";
     TraySessions: "Sessions", "세션";
     SessionByPerson: "You're in control (agent paused)", "사람이 조작 중 (에이전트는 멈춤)";
     SessionWaits: "Waiting for you: {reason}", "사람을 기다림: {reason}";

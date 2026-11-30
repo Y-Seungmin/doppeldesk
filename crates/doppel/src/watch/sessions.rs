@@ -128,6 +128,13 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     let current = s.shown.as_ref().map(|(_, d, _)| d.clone());
     // A session chosen in the tray's menu is shown in place of the others, as soon as its picture comes; given
     // up when it is on screen, after `CHOSEN_WAITS`, or at once while the person is in control here.
+    // Chosen while on screen already: it counts as news of it just now, so it stays as a session that just showed
+    // something does (`stays`), not left in this same look for another one's news.
+    if let Some((d, _)) = s.chosen.as_ref().filter(|(d, _)| !s.ctl.on && current.as_ref() == Some(d))
+        && let Some(src) = s.sources.iter_mut().find(|x| x.dir == *d)
+    {
+        src.seen = Some(now);
+    }
     s.chosen = s.chosen.take().filter(|(d, t)| keeps_chosen(s.ctl.on, current.as_ref() == Some(d), now.saturating_duration_since(*t)));
     let chosen = s.chosen.as_ref().map(|(d, _)| d.clone());
     // While the person is in control of it, it is never left for another one's news, however long it shows
