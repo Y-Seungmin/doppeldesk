@@ -30,8 +30,13 @@ class GUID(ctypes.Structure):
     _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
 
 
+class VALUE(ctypes.Union):  # VARIANT's value: as big as its biggest member, two pointers (16 bytes in 64-bit, 8 in 32-bit)
+    _fields_ = [("val", ctypes.c_longlong), ("record", ctypes.c_void_p * 2)]
+
+
 class VARIANT(ctypes.Structure):
-    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort), ("val", ctypes.c_longlong), ("pad", ctypes.c_longlong)]
+    _anonymous_ = ("u",)
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort), ("u", VALUE)]
 
 
 IID_IAccessible = GUID(0x618736E0, 0x3C3D, 0x11CF, (ctypes.c_ubyte * 8)(0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71))
@@ -52,7 +57,7 @@ def msaa(popup, choose=""):
     get_state, act = method(14, VARIANT, ctypes.POINTER(VARIANT)), method(25, VARIANT)
     items, chosen = [], False
     for child in range(1, count.value + 1):
-        v = VARIANT(3, 0, 0, 0, child, 0)  # VT_I4
+        v = VARIANT(3, 0, 0, 0, VALUE(child))  # VT_I4
         role, state, bstr = VARIANT(), VARIANT(), ctypes.c_void_p()
         get_role(acc, v, ctypes.byref(role))
         if role.val != ROLE_MENUITEM:
@@ -159,7 +164,8 @@ try:
     # Chosen by its name, it opens the viewer on that session: the viewer is started with its folder.
     folder = os.path.join("hidden", str(c.p.pid), "")
     started = wait(lambda: [line for line in watch_lines() if "--session" in line and folder in line] or None, 10)
-    check("the session's line opens the viewer on that session", invoked and started and windows_of("DoppeldeskWatch"), str(started))
+    shown = started and wait(lambda: windows_of("DoppeldeskWatch") or None, 10)  # its window comes after its process
+    check("the session's line opens the viewer on that session", invoked and shown, str(started))
     # With the viewer open, the session is sent to it (WM_COPYDATA): no second viewer.
     _, again = menu_items(tray, choose="tray-test, ")
     time.sleep(1.5)

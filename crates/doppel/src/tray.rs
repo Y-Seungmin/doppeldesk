@@ -502,6 +502,7 @@ pub(crate) fn open_watch_at(session: Option<&Path>) {
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
             if let Some(dir) = session {
+                PENDING.set(None); // one chosen before, still waiting for the window, would come after this one
                 crate::watch::show_session(h, dir);
             }
             if IsIconic(h).as_bool() {
@@ -535,20 +536,23 @@ pub(crate) fn open_watch_at(session: Option<&Path>) {
     }
 }
 
-/// The running sessions: their helper reported ready and still beats, and their MCP server still runs (a hidden
-/// desktop's folder is named by it, a Sandbox's mailbox has `server.pid`).
+/// Whether the session of folder `dir` (`name`: as `view::session_dirs` names it) runs: its helper reported ready
+/// and still beats, and its MCP server still runs (a hidden desktop's folder is named by it, a Sandbox's mailbox has
+/// `server.pid`). The tray lists these; the viewer takes only these as chosen in the menu and as agents running.
+pub(crate) fn running(name: &str, dir: &Path) -> bool {
+    let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
+    // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.
+    let server = hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
+    let beat = crate::view::beat_modified(dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    dir.join(doppel_proto::READY_NAME).exists() && server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) && beat.is_some_and(|age| age < GUEST_GONE)
+}
+
+/// The running sessions (`running`).
 fn scan(local: &Path) -> Vec<Session> {
     let mut out = Vec::new();
     for (name, dir) in crate::view::session_dirs(local) {
         let Some(ready) = modified(&dir.join(doppel_proto::READY_NAME)) else { continue };
-        let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
-        // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.
-        let server = hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
-        if !server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) {
-            continue;
-        }
-        let beat = crate::view::beat_modified(&dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
-        if !beat.is_some_and(|age| age < GUEST_GONE) {
+        if !running(&name, &dir) {
             continue;
         }
         let client = read_small(&dir.join(doppel_proto::AGENT_NAME));
@@ -652,7 +656,7 @@ fn session_parts(s: &Session) -> (String, String) {
 /// A session's dot in the menu: its agent's colour while it works or waits for the person, else grey (as the
 /// mock-up has it: a bright dot by a quiet session read as the busy one).
 fn dot(s: &Session) -> (u8, u8, u8) {
-    if s.hold.is_some() || s.idle.is_some_and(|i| i < BUSY.as_millis() as u64) { s.colour } else { GREY }
+    if s.asks().is_some() || s.idle.is_some_and(|i| i < BUSY.as_millis() as u64) { s.colour } else { GREY }
 }
 
 fn tip(sessions: &[Session]) -> String {
@@ -891,6 +895,7 @@ mod tests {
         a.hold = Some(doppel_proto::Hold { person: true, reason: None, since_ms: 0 });
         assert_eq!(session_parts(&a).0, "사람이 조작 중 (에이전트는 멈춤)");
         assert!(a.asks().is_none());
+        assert_eq!(dot(&a), GREY, "in the person's hands, quiet: no agent at work, none waiting");
         assert_eq!(short("abcdef", 3), "abc…");
     }
 

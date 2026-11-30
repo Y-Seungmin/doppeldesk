@@ -130,6 +130,9 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     // up when it is on screen, after `CHOSEN_WAITS`, or at once while the person is in control here.
     // Chosen while on screen already: it counts as news of it just now, so it stays as a session that just showed
     // something does (`stays`), not left in this same look for another one's news.
+    // Not one that does not run (its server ended after the tray's menu was opened): its folder may still hold its
+    // last picture.
+    s.chosen = s.chosen.take().filter(|(d, _)| s.sources.iter().find(|x| x.dir == *d).is_none_or(|x| crate::tray::running(&x.name, &x.dir)));
     if let Some((d, _)) = s.chosen.as_ref().filter(|(d, _)| !s.ctl.on && current.as_ref() == Some(d))
         && let Some(src) = s.sources.iter_mut().find(|x| x.dir == *d)
     {
@@ -307,8 +310,8 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     }
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).unwrap_or_default();
-        // Among the agents of the sessions found, as the tray gives them: two agents are told apart the same way.
-        let clients: Vec<String> = s.sources.iter().map(|x| crate::tray::read_small(&x.dir.join(AGENT_NAME))).collect();
+        // Among the agents of the sessions running, as the tray gives them: two agents are told apart the same way.
+        let clients: Vec<String> = s.sources.iter().filter(|x| crate::tray::running(&x.name, &x.dir)).map(|x| crate::tray::read_small(&x.dir.join(AGENT_NAME))).collect();
         let style = crate::watch_agent::style_among(&client, &clients);
         changed |= style != s.agent;
         s.agent = style;

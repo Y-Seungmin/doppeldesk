@@ -18,7 +18,7 @@ const FIXED: [Fixed; 8] = [
     (|c| c.contains("antigravity"), "Antigravity", (66, 133, 244)), // Gemini CLI's successor: Gemini's colour (the user, 2026-11-30)
     (|c| c.starts_with("opencode"), "OpenCode", (212, 83, 126)),
     (|c| c.contains("hermes"), "Hermes", (186, 140, 30)),
-    (|c| c.contains("cursor"), "Cursor", (40, 160, 180)),
+    (|c| c == "cursor", "Cursor", (40, 160, 180)), // the whole name: "cursor" is in other tools' names
 ];
 
 /// Which client is that agent, its name, its colour.
@@ -46,31 +46,30 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
 /// name, takes its own colour (a named agent's, or the one another's name falls on) unless an agent before it took
 /// it; then a named agent takes the first free colour of `OTHERS`, another agent the next free one after its own.
 /// So Gemini and Antigravity, of one colour, differ when both run; an agent keeps its colour from day to day unless
-/// it meets one of the same; the tray and the viewer give the same list the same colours.
+/// it meets one of the same; the tray and the viewer give the same list the same colours. A client that gives no
+/// name is one more agent ("Agent"), of the first colour of `OTHERS`.
 pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     let client = shown_name(client);
     let c = client.trim().to_lowercase();
-    if c.is_empty() {
-        return (W::Agent.s().into(), (29, 158, 117));
-    }
-    let hash = |s: &str| s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
+    // The place in OTHERS another agent's name falls on (a client with no name: the first).
+    let own = |s: &str| if s.is_empty() { 0 } else { s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % OTHERS.len() };
     // Who an agent is: a named one by its place in FIXED, another one by what its client calls itself.
     let who = |c: &str| FIXED.iter().position(|(is, _, _)| is(c)).ok_or_else(|| c.to_string());
     let me = who(&c);
-    let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| shown_name(x).trim().to_lowercase()).filter(|x| !x.is_empty()).map(|x| who(&x)).collect();
+    let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| who(&shown_name(x).trim().to_lowercase())).collect();
     running.push(me.clone());
     running.sort(); // Ok (named) before Err (other); each by place or name
     running.dedup();
     let mut taken: Vec<(u8, u8, u8)> = Vec::new();
     let mut mine = (0, 0, 0);
     for agent in &running {
-        let first = match agent {
-            Ok(i) => FIXED[*i].2,
-            Err(name) => OTHERS[hash(name) % OTHERS.len()],
-        };
         let start = match agent {
             Ok(_) => 0,
-            Err(name) => hash(name) % OTHERS.len(),
+            Err(name) => own(name),
+        };
+        let first = match agent {
+            Ok(i) => FIXED[*i].2,
+            Err(_) => OTHERS[start],
         };
         let colour = if taken.contains(&first) {
             (0..OTHERS.len()).map(|step| OTHERS[(start + step) % OTHERS.len()]).find(|c| !taken.contains(c)).unwrap_or(first)
@@ -84,6 +83,7 @@ pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     }
     let name = match &me {
         Ok(i) => FIXED[*i].1.to_string(),
+        Err(name) if name.is_empty() => W::Agent.s().into(),
         Err(_) => trimmed(client.trim()),
     };
     (name, mine)
@@ -235,6 +235,13 @@ mod tests {
         let three = vec![gemini.clone(), antigravity.clone(), other.to_string()];
         let colours: Vec<_> = three.iter().map(|n| style_among(n, &three).1).collect();
         assert!(colours[0] != colours[1] && colours[1] != colours[2] && colours[0] != colours[2], "{colours:?}");
+        // A client that gives no name is an agent too: one whose name falls on its colour moves on.
+        let nameless = vec![String::new(), other.to_string()];
+        assert_eq!(style_among("", &nameless), (W::Agent.s().to_string(), OTHERS[0]));
+        assert_ne!(style_among(other, &nameless).1, OTHERS[0]);
+        // Cursor is matched by its whole name: another tool with "cursor" in its name is another agent.
+        assert_eq!(agent_style("cursor-tools-cli").0, "cursor-tools");
+        assert_ne!(style_among("cursor-tools-cli", &["Cursor".to_string()]).1, agent_style("Cursor").1);
     }
 
     #[test]

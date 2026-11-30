@@ -83,7 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
             let session = match args.as_slice() {
                 [] => None,
-                [flag, dir] if flag == "--session" => Some(std::path::PathBuf::from(dir)),
+                // Made whole as the sessions found are (from the current folder), else a relative one is never one of them.
+                [flag, dir] if flag == "--session" => Some(std::path::absolute(dir).unwrap_or_else(|_| dir.into())),
                 _ => {
                     eprintln!("usage: doppel watch [--session DIR]");
                     std::process::exit(2);
