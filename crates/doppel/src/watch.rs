@@ -20,11 +20,7 @@ use std::time::{Duration, Instant};
 use doppel_proto::{AGENT_NAME, LastAction, Live, View, encode_view, live_file};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_VendorMicrosoftBuiltIn, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
-};
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,10 +35,11 @@ use windows::core::{HSTRING, w};
 
 use crate::text::W;
 use crate::watch_agent::{agent_style, darker, known_agents};
+use crate::watch_frame::{Decoded, Frame, SLOT_FRAME, SLOT_TILE, SLOT_TINT, SLOT_TINT_WAS, SLOT_UNDER, SLOT_WAITS, SLOT_WALL, SLOT_WALL_WAS, Tiles, WALL_MAX, Wall, decode, tile_of, tiles_of, wall_of};
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
 use crate::watch_back as back;
 use crate::watch_cam::{self as cam, Camera};
-use crate::watch_draw::{Canvas, Font, Pixels, Rgb, dimmed};
+use crate::watch_draw::{Canvas, Font, Rgb, dimmed};
 use crate::watch_look::{self as look, Bar, Lead, layout, px};
 use crate::watch_move::{self as mv, Shown, Swap};
 use crate::watch_set::{self as set, Backdrop};
@@ -85,76 +82,6 @@ const LOCK_EARLY: Duration = Duration::from_millis(120);
 const LOCK_CLOSE: Duration = Duration::from_millis(220);
 const LOCK_HOLD: Duration = Duration::from_millis(1100);
 const LOCK_FADE: Duration = Duration::from_millis(250);
-
-struct Frame {
-    w: i32,
-    h: i32,
-    bgra: Vec<u8>,
-    /// Which picture this is, counted from 1 as they are decoded: the canvas keeps the bitmap it made of it.
-    n: u64,
-}
-
-/// The pictures decoded so far (`Frame::n`).
-static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl Frame {
-    /// A picture that was just read: it has a number of its own.
-    fn new(w: i32, h: i32, bgra: Vec<u8>) -> Frame {
-        Frame { w, h, bgra, n: FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
-    }
-
-    fn pixels(&self) -> Pixels<'_> {
-        Pixels { n: self.n, w: self.w, h: self.h, bgra: &self.bgra }
-    }
-}
-
-/// The places the canvas keeps a picture in (`Canvas::picture`): the agent desktop's and the one that lies
-/// under it, the backdrop, the tint of the window, and from SLOT_TILE on the backdrops of the settings sheet.
-const SLOT_FRAME: usize = 0;
-const SLOT_UNDER: usize = 1;
-const SLOT_WALL: usize = 2;
-const SLOT_TINT: usize = 3;
-const SLOT_TILE: usize = 4;
-/// (The backdrop before, and its tint, while another comes over them.)
-const SLOT_WALL_WAS: usize = 12;
-const SLOT_TINT_WAS: usize = 13;
-const SLOT_WAITS: usize = 14;
-
-/// The longest side of the backdrop as it is kept, of its small copy that tints the window, and of a tile
-/// of the settings sheet.
-const WALL_MAX: u32 = 2560;
-const TINT_MAX: u32 = 160;
-const TILE_MAX: u32 = 192;
-
-/// What is drawn for the backdrop the person chose (`Backdrop`): behind the agent's windows, and as a tint
-/// of the window's own parts. Nothing of it: the agent desktop is shown as it is.
-#[derive(Default)]
-struct Wall {
-    /// A picture, and a small soft copy of it for the tint.
-    picture: Option<Frame>,
-    tint: Option<Frame>,
-    /// Or a colour, when it is no picture.
-    colour: Option<Rgb>,
-}
-
-impl Wall {
-    /// Whether anything is drawn for it.
-    fn shows(&self) -> bool {
-        self.tint.is_some() || self.colour.is_some()
-    }
-}
-
-/// Which tile of the settings sheet is `b`'s.
-fn tile_of(b: &Backdrop) -> usize {
-    match b {
-        Backdrop::Auto => 0,
-        Backdrop::Pel => 1,
-        Backdrop::Builtin(i) => 2 + i,
-        Backdrop::File(_) => 5,
-        Backdrop::Colour(_) => 6,
-        Backdrop::None => 7,
-    }
-}
 
 /// What moves in the window by itself, and since when: each thing is drawn by how far along it is
 /// (`watch_move`). `settle` keeps it in step with what is so.
@@ -288,46 +215,6 @@ fn in_motion(s: &State, now: Instant) -> bool {
         || s.back.is_some_and(|t| now.saturating_duration_since(t) < BACK_FLASH + Duration::from_millis(40))
         // A new row of the log makes room for itself and is lit a moment.
         || s.log.front().is_some_and(|(_, t)| mv::going(Some(*t), now, 1100))
-}
-
-/// What is drawn for `b`. A picture that cannot be read (it is gone, or no picture) is the wallpaper of this
-/// PC; no wallpaper that is a picture, the colour of this PC's desktop.
-fn wall_of(wic: &IWICImagingFactory, b: &Backdrop) -> Wall {
-    match b {
-        Backdrop::None => Wall::default(),
-        Backdrop::Colour(c) => Wall { colour: Some(*c), ..Default::default() },
-        Backdrop::Pel => match back::load_kept(wic, back::PEL_WALL, WALL_MAX) {
-            Some((w, h, bgra)) => {
-                let tint = back::load_kept(wic, back::PEL_WALL, TINT_MAX).map(|small| back::tint(&small, look::WIN)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
-                Wall { picture: Some(Frame::new(w, h, bgra)), tint, colour: None }
-            }
-            None => wall_of(wic, &Backdrop::Auto),
-        },
-        _ => {
-            for path in back::files_of(b) {
-                if let Some((w, h, bgra)) = back::load(wic, &path, WALL_MAX) {
-                    let tint = back::load(wic, &path, TINT_MAX).map(|small| back::tint(&small, look::WIN)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
-                    return Wall { picture: Some(Frame::new(w, h, bgra)), tint, colour: None };
-                }
-            }
-            Wall { colour: Some(back::desk_colour()), ..Default::default() }
-        }
-    }
-}
-
-/// The pictures of the settings sheet's tiles: the wallpaper, doppeldesk's own, three of Windows', and the file
-/// that is chosen.
-/// None where there is no such picture on this PC.
-type Tiles = [Option<Frame>; 6];
-
-fn tiles_of(wic: &IWICImagingFactory, b: &Backdrop) -> Tiles {
-    let small = |path: Option<PathBuf>| path.and_then(|p| back::load(wic, &p, TILE_MAX)).map(|(w, h, bgra)| Frame::new(w, h, bgra));
-    let file = match b {
-        Backdrop::File(p) => Some(p.clone()),
-        _ => None,
-    };
-    let own = back::load_kept(wic, back::PEL_WALL, TILE_MAX).map(|(w, h, bgra)| Frame::new(w, h, bgra));
-    [small(back::wallpaper()), own, small(set::builtin_path(0)), small(set::builtin_path(1)), small(set::builtin_path(2)), small(file)]
 }
 
 /// The title bar's colour (Windows 11; an older one keeps its own): the window's dark grey, tinted as the
@@ -2215,60 +2102,6 @@ fn pointer_now(s: &State, now: Instant) -> (f64, f64) {
     (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
 }
 
-/// The longest side of a picture that is shown (the biggest screens are 8K, 7680 wide).
-const SIDE_MAX: u32 = 16384;
-/// The most pixels of a picture that is shown: a little over 8K (7680 x 4320 is 33 million; 140 MB as BGRA).
-/// SIDE_MAX alone lets a small file ask for 16384 x 16384, a gigabyte.
-const PIXELS_MAX: u64 = 35_000_000;
-
-/// Bytes of a `w` x `h` picture as BGRA, or None for one that is not shown: no width or height, a side past
-/// SIDE_MAX or more pixels than PIXELS_MAX (what the file says its size is decides how much memory is asked for).
-fn frame_len(w: u32, h: u32) -> Option<usize> {
-    if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX || w as u64 * h as u64 > PIXELS_MAX {
-        return None;
-    }
-    (w as usize).checked_mul(h as usize)?.checked_mul(4)
-}
-
-/// A frame's file, read.
-enum Decoded {
-    Frame(Frame),
-    /// Not there or not readable just now (a frame is announced a moment before its file is in place): try again.
-    NotYet,
-    /// Read, and not a picture that is shown (too big a file, not a JPEG, no size or too big a size): it never
-    /// becomes one, so it is not read again.
-    Refused,
-}
-
-fn decode(wic: &IWICImagingFactory, path: &std::path::Path) -> Decoded {
-    // The file is the agent desktop's (a Sandbox guest can write anything there): read up to a limit, given to
-    // the JPEG decoder only (not to whichever codec of this PC claims the file), and no bigger than a screen.
-    match doppel_proto::read_capped(path, doppel_proto::PICTURE_MAX) {
-        Ok(raw) => decode_jpeg(wic, &raw).map_or(Decoded::Refused, Decoded::Frame),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Decoded::Refused,
-        Err(_) => Decoded::NotYet,
-    }
-}
-
-fn decode_jpeg(wic: &IWICImagingFactory, raw: &[u8]) -> Option<Frame> {
-    unsafe {
-        let stream = wic.CreateStream().ok()?;
-        stream.InitializeFromMemory(raw).ok()?;
-        // Windows' own JPEG decoder before any other that is installed for JPEG (the vendor is a preference).
-        let dec = wic.CreateDecoder(&GUID_ContainerFormatJpeg, &GUID_VendorMicrosoftBuiltIn).ok()?;
-        dec.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        let len = frame_len(w, h)?;
-        let conv = wic.CreateFormatConverter().ok()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let mut bgra = vec![0u8; len];
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
-        Some(Frame::new(w as i32, h as i32, bgra))
-    }
-}
-
 /// The picture's place in the window: in the middle of its room (`Layout::room`), with the shape of the agent
 /// desktop (`desk`, its size).
 fn picture_rect(room: RECT, desk: (i32, i32)) -> RECT {
@@ -2969,18 +2802,6 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_has_a_size_that_can_be_shown() {
-        assert_eq!(frame_len(1920, 1200), Some(1920 * 1200 * 4));
-        assert_eq!(frame_len(7680, 4320), Some(7680 * 4320 * 4), "8K");
-        assert_eq!(frame_len(SIDE_MAX, 2000), Some(SIDE_MAX as usize * 2000 * 4), "a long strip of screens");
-        // Nothing to show, or more than any screen: w * h * 4 wrapped to 0 in 32 bits for 32768 x 32768; each side
-        // allowed but a gigabyte together.
-        for (w, h) in [(0, 10), (10, 0), (32768, 32768), (SIDE_MAX + 1, 1), (1, SIDE_MAX + 1), (u32::MAX, u32::MAX), (SIDE_MAX, SIDE_MAX), (8192, 8192), (7000, 5001)] {
-            assert_eq!(frame_len(w, h), None, "{w}x{h}");
-        }
-    }
-
-    #[test]
     fn the_outline_of_a_dragged_window_goes_with_the_pointer() {
         let held = doppel_proto::Held { start: [100, 100, 800, 600], part: 2, limits: [1, 1, i32::MAX, i32::MAX], inset: [7, 0, 7, 7], from: [300, 110] };
         assert_eq!(outline(Some(held), (300, 110), (300, 110)), Some([107, 100, 893, 693]));
@@ -3165,26 +2986,6 @@ mod tests {
         }
         let r = picture_rect(RECT { left: 0, top: 0, right: 960, bottom: 540 }, (f.w, f.h));
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, 960, 540));
-    }
-
-    #[test]
-    fn only_a_jpeg_is_decoded() {
-        let wic: IWICImagingFactory = unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
-        };
-        let path = std::env::temp_dir().join(format!("doppel-decode-{}.jpg", std::process::id()));
-        // A 1x1 BMP (a codec every Windows has) under a .jpg name: not a JPEG, not decoded.
-        let mut bmp = vec![b'B', b'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0];
-        bmp.resize(54, 0);
-        bmp.extend([0, 0, 255, 0]);
-        std::fs::write(&path, &bmp).unwrap();
-        assert!(matches!(decode(&wic, &path), Decoded::Refused));
-        std::fs::write(&path, b"not a picture").unwrap();
-        assert!(matches!(decode(&wic, &path), Decoded::Refused));
-        // Not there (yet): tried again, not refused.
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(decode(&wic, &path), Decoded::NotYet));
     }
 
     #[test]
