@@ -65,7 +65,7 @@ doppel watch
 
 opens a window that shows the agent's desktop like a remote desktop: the picture in full colour (up to about 10
 frames a second), a pointer that glides to wherever the agent clicks, with a ring on each click, and a line at the
-bottom saying what it just did ("Clicked "Save"", "Typed: ..."). The pointer and the agent's name tag take the
+bottom saying what it just did ("Clicked "Save"", "Typed"). The pointer and the agent's name tag take the
 agent's colour, picked from the name its MCP client reports (Claude Code orange, Codex purple, others by name);
 corner brackets close in on what it is about to click. The header names the agent and its desktop; the line at the
 bottom begins with one word for the state (Working, Idle, In control, Needs you, Disconnected). At the right of the picture is a
@@ -180,9 +180,10 @@ empty, not how long it is), and no reply says what it reads after `type_text` or
 what the screen shows (the dots). A box whose program does not say it is a password box (UI Automation's
 IsPassword, or a Win32 edit box's ES_PASSWORD style) is not known as one: what it gives, such as one dot per
 character, shows as its value. What the agent types (`type_text`) or puts in a box (`set_value`), of any box, is not
-in the files `doppel watch` reads: its status line says only that something was typed, or which box was set. An app
-that puts the value into a control's name or its window's title is not covered: names and titles are told as they
-are (in replies, in `doppel watch`'s log and in the list of minimized windows).
+in the files `doppel watch` reads: its status line says only that something was typed, or which box was set. What
+is hidden is a password box's value itself and what is typed. An app that puts the value into anything else it tells
+about itself (a control's name, automation id or help text, its window's title) is not covered: those are told as
+they are (in replies, in `doppel watch`'s log and in the list of minimized windows).
 
 ## Layout
 
