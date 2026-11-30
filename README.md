@@ -93,7 +93,7 @@ and stays watching. What you type while in control is not kept: not in the files
 status line. Text you compose with an IME (Korean, Japanese, Chinese) shows on the picture where the agent's text box
 has its caret, as high as the caret and underlined, and is typed on the agent desktop only when the IME commits it.
 A program that does not tell where its caret is (WPF) gets it beside where you last clicked, or on the status line
-while nothing was clicked yet; doppeldesk does not place the IME's own candidate list (Hanja). The agent cannot stop the session (`session_stop`) while you are in control or while it waits
+while nothing was clicked yet. The IME's own candidate list (Hanja) opens under the composition drawn on the picture. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
 for you; closing the agent's own program still ends its desktop.
 
 While no session is open, the window says what will appear there and whether Claude Code and Codex have doppeldesk

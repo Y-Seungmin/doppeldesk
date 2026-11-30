@@ -1,7 +1,8 @@
 """Control from the doppel watch window, end to end without touching the real keyboard or mouse: the test posts the
 window messages a person's input would produce (with ctrl held in that window's thread keyboard state only), then
 reads the test form back through MCP. Hidden desktop; the doppel watch window is kept beside the screens (nothing
-of it shows, and it never takes the focus).
+of it shows, and it never takes the focus). What an IME commits is taken from its message, which a test cannot make:
+a debug build reads it from DOPPEL_TEST_COMMITTED instead, so that check needs one (DOPPEL_EXE=target/debug/doppel.exe).
 Run after `cargo build --release`: python scripts/watch_control.py"""
 import atexit, ctypes, json, os, re, shutil, subprocess, sys, tempfile, time, winreg
 from ctypes import wintypes as w
@@ -21,6 +22,11 @@ u = ctypes.windll.user32
 k32 = ctypes.windll.kernel32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_IME_CHAR, WM_IME_COMPOSITION = 0x100, 0x101, 0x102, 0x201, 0x202, 0x286, 0x10F
+WM_IME_STARTCOMPOSITION, WM_IME_ENDCOMPOSITION = 0x10D, 0x10E
+# What the IME commits, one piece per WM_IME_COMPOSITION that says it carries a result (a debug build's hook).
+os.environ["DOPPEL_TEST_COMMITTED"] = "한|글자"
+with open(DOPPEL, "rb") as f:
+    COMMITS = b"DOPPEL_TEST_COMMITTED" in f.read()
 results = []
 
 
@@ -318,12 +324,14 @@ try:
     time.sleep(0.5)
     for ch in "zqxj ":
         u.PostMessageW(h, WM_CHAR, ord(ch), 1)
-    # A syllable the IME composed, and the Enter that committed it (it comes first, the key behind it), then one
-    # more: the agent desktop gets them in that order. The first after a composition message (its result: a
-    # composition of this control), the second alone.
+    # A syllable the IME composed and committed with the Enter that made it commit (its message comes first, the key
+    # behind it), then two characters committed alone, with no composition: the agent desktop gets them in that
+    # order. A WM_IME_CHAR is never typed (what the IME commits came with its message already).
+    u.PostMessageW(h, WM_IME_STARTCOMPOSITION, 0, 0)
     u.PostMessageW(h, WM_IME_COMPOSITION, 0, 0x800)
-    u.PostMessageW(h, WM_IME_CHAR, ord("한"), 1); key(h, 0x0D)
-    u.PostMessageW(h, WM_IME_CHAR, ord("글"), 1)
+    u.PostMessageW(h, WM_IME_ENDCOMPOSITION, 0, 0); key(h, 0x0D)
+    u.PostMessageW(h, WM_IME_CHAR, ord("뭐"), 1)
+    u.PostMessageW(h, WM_IME_COMPOSITION, 0, 0x800)
     time.sleep(0.5)
     with_ctrl(h, lambda: key(h, 0x53))  # ctrl+s: the form saves and retitles itself
     time.sleep(1.5)
@@ -345,7 +353,10 @@ try:
     with_ctrl(h, lambda: key(h, 0xDD))  # back to watching
     saved = wait(lambda: "saved" in titles() or None, 5)
     typed = c.call("ui_tree", window="saved")[0]["content"][0]["text"] if saved else ""
-    check("typed characters, composed ones before the Enter that committed them, and ctrl+s go to the agent desktop", saved and 'value="zqxj 한\\r\\n글"' in typed, typed.splitlines()[1][:80] if typed else "")
+    if not COMMITS:
+        print("     (a release build: what the IME commits is not checked, it has no test hook)", flush=True)
+    value = 'value="zqxj 한\\r\\n글자"' if COMMITS else 'value="zqxj \\r\\n"'
+    check("typed characters, what the IME committed before the Enter that made it commit (no WM_IME_CHAR), and ctrl+s go to the agent desktop", saved and value in typed, typed.splitlines()[1][:80] if typed else "")
 
     u.PostMessageW(h, WM_CHAR, ord("Z"), 1)
     time.sleep(0.8)

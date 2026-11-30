@@ -49,7 +49,7 @@ mod sheet;
 
 use crate::text::W;
 use crate::watch_agent::{agent_style, darker, known_agents};
-use ctl::{OUTLINE_STAYS, Press, asked, capture_lost, control_tick, hand_back_on_close, input, outline, problem_text, shape_now, show_shape};
+use ctl::{OUTLINE_STAYS, Press, asked, capture_lost, commit, control_tick, hand_back_on_close, input, outline, problem_text, shape_now, show_shape};
 use log::{Event, ago, began_at, describe, failed, logged, row_of};
 use map::{Buttons, Chip, Chips, Mapping, Pictured, Pressed, button_pressed, chip_pressed, chips, control_pressed, desk_size, of_press, on_card, part_shown, picture_rect, seen_now, shown_id, to_agent, unit};
 use paint::{BACK_FLASH, BACK_SAID, Line, control_bar, desk, paint, pointer_now, status};
@@ -66,7 +66,7 @@ use crate::watch_set::{self as set, Backdrop};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -679,22 +679,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // The IME shows no box of its own here: what it composes is drawn on the picture (`ime`).
             WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, wp, ime::no_box(lp)),
-            WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
-                // (Not while the state is in use: then the next one says what is composed.)
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+                // An IME's messages come while the key or the press that made it compose is taken from the queue,
+                // and from this window's own calls to it (`ime::cancel`, `ime::windows_at`), all made while the
+                // state is not in use.
                 STATE.with(|s| {
                     if let Ok(mut s) = s.try_borrow_mut()
                         && let Some(s) = s.as_mut()
                     {
-                        let now = (msg == WM_IME_COMPOSITION).then(|| ime::composing(hwnd, lp));
-                        if s.ime.composed(now, s.ctl.on, s.ctl.on && s.ctl.say.acked) {
+                        let (typed, changed) = match msg {
+                            WM_IME_STARTCOMPOSITION => {
+                                s.ime.started(s.ctl.on);
+                                (None, false)
+                            }
+                            WM_IME_ENDCOMPOSITION => (None, s.ime.ended()),
+                            _ => s.ime.composed(ime::committed(hwnd, lp), ime::composing(hwnd, lp), s.ctl.on, s.ctl.on && s.ctl.say.acked),
+                        };
+                        // What it committed is sent at once, before the key that made it commit (which comes
+                        // after this message), as what the person types is.
+                        let sent = typed.is_some();
+                        if let Some(text) = typed {
+                            commit(s, text);
+                            control_tick(s);
+                        }
+                        if sent || changed {
                             settle(s, Instant::now());
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
                 });
-                // What it commits still comes as WM_IME_CHAR (`ctl::input`).
-                DefWindowProcW(hwnd, msg, wp, lp)
+                // What it committed was taken here: not left to DefWindowProc, which would make it a WM_IME_CHAR,
+                // and that a WM_CHAR posted behind the key that committed it (measured 2026-11-29: "가" then Enter
+                // reached the agent desktop as Enter then "가"). Its start and end go on as before.
+                if msg == WM_IME_COMPOSITION {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
             }
+            // Never typed: what the IME commits comes with its WM_IME_COMPOSITION (above). Not left to DefWindowProc
+            // either, which would make it a WM_CHAR.
+            WM_IME_CHAR => LRESULT(0),
             WM_CAPTURECHANGED => {
                 // Not while this window's own handling of a press or a release takes or lets go of the mouse
                 // (the state is in use then, and that handling ends the drag itself).
@@ -708,7 +733,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_IME_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL => {
                 // What the person did is sent at once (when no batch is on its way), not at the next timer tick.
                 let (used, want) = STATE.with_borrow_mut(|s| {

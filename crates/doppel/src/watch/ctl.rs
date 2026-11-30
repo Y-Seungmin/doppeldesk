@@ -172,6 +172,11 @@ fn pass(s: &mut State, a: Action) {
     }
 }
 
+/// What the IME committed, as the person typed it (`ime::Ime::composed` decides whether it goes on).
+pub(super) fn commit(s: &mut State, text: String) {
+    pass(s, Action::TypeText { text });
+}
+
 /// The mouse was taken from this window (another one came to the front) while a button was held on the
 /// picture: that press is over. One that had not moved is no click any more (a release that comes here later,
 /// after the other window let go of the mouse, clicks nothing); a drag that was passed on will not get its
@@ -389,14 +394,8 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             msg == WM_SYSKEYDOWN // let a plain key go on to become WM_CHAR
         }
-        // A character the IME composed comes as WM_IME_CHAR when the key that ends the composition (Enter, an
-        // arrow, a space) is handled; left to DefWindowProc it would come back as a WM_CHAR posted behind that key
-        // (measured 2026-11-29: "가" then Enter reached the agent desktop as Enter then "가"). Sent as it comes.
-        WM_CHAR | WM_IME_CHAR => {
-            // (What the IME commits of a composition begun outside this control stays here.)
-            if msg == WM_IME_CHAR && !s.ime.commits() {
-                return true;
-            }
+        // A character typed without an IME (what an IME commits comes with its WM_IME_COMPOSITION, `commit`).
+        WM_CHAR => {
             if let Some(c) = typed(&mut s.ctl.high, wp.0 as u16) {
                 ctl(s, Action::TypeText { text: c.to_string() });
             }
@@ -683,6 +682,16 @@ mod tests {
             queue(&mut pending, a);
         }
         assert_eq!(pending, [part(DragPart::Move, 1), Action::Key { keys: "esc".into() }, part(DragPart::Move, 2), Action::TypeText { text: "ab".into() }]);
+    }
+
+    #[test]
+    fn what_the_ime_commits_is_typed_whole_in_its_place_among_the_keys() {
+        let t = |text: &str| Action::TypeText { text: text.into() };
+        let mut pending = vec![];
+        for a in [t("zq"), t("日本語です😀"), Action::Key { keys: "enter".into() }, t("글")] {
+            queue(&mut pending, a);
+        }
+        assert_eq!(pending, [t("zq日本語です😀"), Action::Key { keys: "enter".into() }, t("글")]);
     }
 
     #[test]
