@@ -178,7 +178,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
-            // The menu's items are drawn by doppeldesk (`tray_menu`): it is told so as their owner.
+            // The menu's items are drawn by doppeldesk (`tray_menu`): it is told so as their owner. SAFETY: `lp` is
+            // that message's own LPARAM, as Windows sent it to this window procedure.
             WM_MEASUREITEM if crate::tray_menu::measure(lp) => LRESULT(1),
             WM_DRAWITEM if crate::tray_menu::draw(lp) => LRESULT(1),
             WM_DESTROY => {
@@ -1027,8 +1028,9 @@ fn menu_live() {
     use windows::Win32::UI::WindowsAndMessaging::{SM_CXSCREEN, SM_CYSCREEN};
     unsafe extern "system" fn owner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
-            WM_MEASUREITEM if crate::tray_menu::measure(lp) => LRESULT(1),
-            WM_DRAWITEM if crate::tray_menu::draw(lp) => LRESULT(1),
+            // SAFETY: `lp` is that message's own LPARAM, as Windows sent it to this window procedure.
+            WM_MEASUREITEM if unsafe { crate::tray_menu::measure(lp) } => LRESULT(1),
+            WM_DRAWITEM if unsafe { crate::tray_menu::draw(lp) } => LRESULT(1),
             _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         }
     }

@@ -261,7 +261,12 @@ fn width(c: &Canvas, item: &Item, k: f32) -> f32 {
 }
 
 /// WM_MEASUREITEM from the menu's owner: true when it was one of this menu's items, measured.
-pub fn measure(lp: LPARAM) -> bool {
+///
+/// # Safety
+/// `lp` is the LPARAM of a WM_MEASUREITEM the owner's window procedure got: null, or a MEASUREITEMSTRUCT that is
+/// valid and not used elsewhere while this runs.
+pub unsafe fn measure(lp: LPARAM) -> bool {
+    // SAFETY: the caller's promise above.
     let Some(m) = (unsafe { (lp.0 as *mut MEASUREITEMSTRUCT).as_mut() }) else { return false };
     if m.CtlType != ODT_MENU {
         return false;
@@ -276,7 +281,12 @@ pub fn measure(lp: LPARAM) -> bool {
 }
 
 /// WM_DRAWITEM from the menu's owner: true when it was one of this menu's items, drawn.
-pub fn draw(lp: LPARAM) -> bool {
+///
+/// # Safety
+/// `lp` is the LPARAM of a WM_DRAWITEM the owner's window procedure got: null, or a DRAWITEMSTRUCT that is valid
+/// while this runs.
+pub unsafe fn draw(lp: LPARAM) -> bool {
+    // SAFETY: the caller's promise above.
     let Some(d) = (unsafe { (lp.0 as *const DRAWITEMSTRUCT).as_ref() }) else { return false };
     if d.CtlType != ODT_MENU {
         return false;
