@@ -466,15 +466,17 @@ pub fn minimap(c: &Canvas, k: f32, at: RECT, desk: (f64, f64), view: [f64; 4], w
     c.text(chip, &zoom, font, (0xdd, 0xdd, 0xdd), true);
 }
 
-/// What the status line says: a dot in `dot` and a word for the state in `ink`, what happened last (`act`),
-/// and at the right end how control is taken (`hint`). What moves in it: how much of the word and of what
-/// happened shows (`level`: one that is said no more goes, then the next comes), and how far the ring that
-/// goes out from the dot while the agent works has gone (`ping`, 0 to 1).
+/// What the status line says: a dot in `dot` and a word for the state in `ink`, what happened last (`act`), a
+/// problem after that (`problem`, with what goes between them), and at the right end how control is taken
+/// (`hint`). What moves in it: how much of the word and of what happened shows (`level`: one that is said no
+/// more goes, then the next comes), and how far the ring that goes out from the dot while the agent works has
+/// gone (`ping`, 0 to 1).
 pub struct Status<'a> {
     pub dot: Rgb,
     pub ink: Rgb,
     pub word: &'a str,
     pub act: &'a str,
+    pub problem: &'a str,
     pub hint: &'a str,
     pub level: f32,
     pub ping: Option<f32>,
@@ -482,14 +484,14 @@ pub struct Status<'a> {
 
 /// The line under the header, and the status line.
 pub fn chrome(c: &Canvas, l: &Layout, s: &Status) {
-    let Status { dot: colour, ink, word, act, hint, level, ping } = *s;
+    let Status { dot: colour, ink, word, act, problem, hint, level, ping } = *s;
     let k = l.k;
     let w = line(k, 1.0) as i32;
     c.fill(RECT { top: l.head.bottom - w, ..l.head }, LINE, 1.0);
     c.fill(l.foot, BAR_BG, 1.0 - 0.34 * l.glass.clamp(0.0, 1.0));
     c.fill(RECT { bottom: (l.foot.top + w).min(l.foot.bottom), ..l.foot }, LINE, 1.0);
     let text = RECT { top: (l.foot.top + w).min(l.foot.bottom), ..l.foot };
-    let (y, mut x) = (mid(text), l.foot.left + px(k, 14.0));
+    let (y, x) = (mid(text), l.foot.left + px(k, 14.0));
     let right = l.foot.right - px(k, 14.0) - c.width(hint, SMALL);
     c.text(row(text, right, l.foot.right), hint, SMALL, DIM, false);
     c.disc((x as f32 + 4.0 * k, y as f32), 4.0 * k, colour, 1.0);
@@ -500,12 +502,30 @@ pub fn chrome(c: &Canvas, l: &Layout, s: &Status) {
         c.ring((x + px(k, 4.0), y), 7.0 * k * size, 2.0 * k * size, colour, 0.8 * (1.0 - far));
         c.unclip();
     }
-    x += px(k, 8.0) + px(k, 12.0);
-    let room = right - px(k, 12.0);
+    let (x, room) = status_span(c, l, hint);
+    let (word_end, start, end) = status_places(c, k, x, room, word, act, problem);
     faded(c, text, level, (0.0, 0.0), || {
-        c.text(row(text, x, room), word, SMALL, ink, false);
-        c.text(row(text, x + c.width(word, SMALL) + px(k, 12.0), room), act, SMALL, MUT, false);
+        c.text(row(text, x, word_end), word, SMALL, ink, false);
+        c.text(row(text, start, end), act, SMALL, MUT, false);
+        c.text(row(text, end, room), problem, SMALL, MUT, false);
     });
+}
+
+/// Where the status line's words go: from after its dot to before the hint at its right end.
+fn status_span(c: &Canvas, l: &Layout, hint: &str) -> (i32, i32) {
+    let k = l.k;
+    (l.foot.left + px(k, 14.0) + px(k, 8.0) + px(k, 12.0), l.foot.right - px(k, 14.0) - c.width(hint, SMALL) - px(k, 12.0))
+}
+
+/// Where the status line's parts go, from `x` to `room`: the word to `word_end`, what happened from `start` to
+/// `end`, the problem from there. What the person has to do comes first: the problem is said whole, and the
+/// rest gives way to it, cut with an ellipsis: what happened first, all of it, then the word (the dot still
+/// says the state), as a call's notice keeps its last words whole.
+fn status_places(c: &Canvas, k: f32, x: i32, room: i32, word: &str, act: &str, problem: &str) -> (i32, i32, i32) {
+    let (gap, need) = (px(k, 12.0), c.width(problem, SMALL));
+    let word_end = (x + c.width(word, SMALL)).min(room - need - gap).max(x);
+    let start = word_end + gap;
+    (word_end, start, (start + c.width(act, SMALL)).min(room - need).max(start))
 }
 
 /// The toast that says a session has opened, in the middle of the window, over the header's lower half:
@@ -838,6 +858,43 @@ pub fn empty(c: &Canvas, l: &Layout, agents: &[Known], last: &str, age: Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_the_least_width_a_problem_is_said_whole_and_the_rest_gives_way() {
+        use crate::text::Lang;
+        let c = Canvas::new().unwrap();
+        let l = layout(RECT { left: 0, top: 0, right: crate::watch::LEAST.0 as i32, bottom: crate::watch::LEAST.1 as i32 }, 1.0);
+        // Every problem the status line says (watch.rs: problem_text's, and the window's own) after every word for
+        // a state, with either hint, in both languages: a problem made longer later fails here.
+        let problems = [
+            W::ProblemGaveUp, W::ProblemEarlierSession, W::ProblemOtherViewer, W::ProblemControlEnded, W::ProblemNotReleased, W::ProblemStopping, W::ProblemNotInControl,
+            W::ProblemExpired, W::ProblemOldHelper, W::ProblemNotGiven, W::ProblemNoAnswer, W::ProblemNotWritten, W::ProblemTooBig, W::NoScreenToControl, W::BackToWatching,
+        ];
+        let words = [W::Working, W::Idle, W::Lost, W::TakingOver, W::InControl, W::Asking, W::OtherWindowInControl];
+        let mut wrong = Vec::new();
+        for lang in [Lang::En, Lang::Ko] {
+            let act = format!("{} · 3 s", W::DescClick.in_lang(lang).replace("{target}", "\"Save\""));
+            for hint in [W::HintGiveBack, W::HintTake] {
+                let (x, room) = status_span(&c, &l, hint.in_lang(lang));
+                for word in words.map(|w| w.in_lang(lang)) {
+                    for p in problems {
+                        let problem = format!(" · ({})", p.in_lang(lang));
+                        let (word_end, start, end) = status_places(&c, l.k, x, room, word, &act, &problem);
+                        // The problem whole; what was done gives way first, all of it before the word does.
+                        let whole = room - end >= c.width(&problem, SMALL);
+                        let in_order = word_end == x + c.width(word, SMALL) || end == start;
+                        if !whole || !in_order {
+                            wrong.push(format!("{lang:?} {word} {p:?}: {} px, the line {}", c.width(&problem, SMALL), room - x));
+                        }
+                    }
+                }
+                // Where all of it fits, nothing is cut.
+                let (word_end, start, end) = status_places(&c, l.k, x, room, "a", "x", " · (y)");
+                assert_eq!((word_end - x, end - start), (c.width("a", SMALL), c.width("x", SMALL)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     #[test]
     fn the_picture_that_waits_is_drawn_only_where_it_is_whole_beside_the_parts() {

@@ -118,12 +118,12 @@ words! {
     ProblemGaveUp: "The agent screen was too busy and your input timed out.", "에이전트 화면이 바빠서 입력이 제때 실행되지 못함, 실행된 것 없음";
     ProblemEarlierSession: "That input was for an earlier session and didn't go through.", "이전 세션에 보낸 입력이라 실행되지 않음";
     ProblemOtherViewer: "Another viewer has control, so your input didn't go through.", "다른 보기 창이 조작 중이라 실행되지 않음";
-    ProblemControlEnded: "Control had ended, so nothing went through · Ctrl+] to take it again", "조작이 이미 끝나 있었음(5초 동안 소식이 없었거나 세션이 넘어감), 실행된 것 없음 · Ctrl+]로 다시 잡기";
+    ProblemControlEnded: "Control had ended, so nothing went through · Ctrl+] to take it again", "조작이 끝나 있어서 실행된 것 없음 · Ctrl+]로 다시 잡기";
     ProblemNotReleased: "This window is still releasing control. Try again in 5 s.", "이 창의 조작이 아직 안 풀림, 5초 안에 풀리니 그 뒤에 다시 잡기";
     ProblemStopping: "The agent is ending the session, so you can't take control.", "에이전트가 세션을 끝내는 중이라 조작을 잡지 못함";
     ProblemNotInControl: "Take control first to send input · Ctrl+]", "조작 중인 창의 입력만 실행됨 · Ctrl+]로 먼저 잡기";
     ProblemExpired: "The agent screen was too busy and your input didn't go through.", "에이전트 화면이 바빠서 입력이 실행되지 못함";
-    ProblemOldHelper: "This session is from an older version. Restart it to take control.", "이 세션의 도우미가 예전 버전이라 조작을 잡지 못함(이 버전으로 세션을 다시 시작)";
+    ProblemOldHelper: "This session is from an older version. Restart it to take control.", "예전 버전에서 시작한 세션임, 다시 시작해야 조작 가능";
     ProblemNotGiven: "The agent screen didn't hand over control.", "에이전트 화면이 이 창에 조작을 주지 않음";
     ProblemNoAnswer: "Some input wasn't acknowledged.", "입력에 답이 없음";
     ProblemNotWritten: "Couldn't send your input to the agent screen.", "에이전트 화면에 입력을 보내지 못함";
@@ -292,46 +292,83 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_call_gives_the_names_its_words_fill_in() {
-        // Each `W::Key.with(&[("name", ..), ..])` in the files that use the words gives every `{name}` of its key
-        // (of both keys where an `if` picks one); a call is on one line.
-        let mut seen = 0;
-        for src in [include_str!("tray.rs"), include_str!("watch.rs"), include_str!("watch_look.rs")] {
-            for line in src.lines().filter(|l| l.contains(".with(&[")) {
-                let parts: Vec<&str> = line.split(".with(&[").collect();
-                for i in 1..parts.len() {
-                    let args = parts[i].split("])").next().unwrap_or_default();
-                    let given: Vec<&str> = args.split("(\"").skip(1).filter_map(|p| p.split_once("\",").map(|(n, _)| n)).collect();
-                    let head = parts[i - 1].rsplit("])").next().unwrap_or_default().trim_end();
-                    // The receiver of this .with, just before it: `W::Key`, or `(if .. { W::A } else { W::B })`.
-                    let receiver = if head.ends_with(')') {
-                        let (mut depth, mut start) = (0, 0);
-                        for (j, ch) in head.char_indices().rev() {
-                            depth += match ch { ')' => 1, '(' => -1, _ => 0 };
-                            if depth == 0 {
-                                start = j;
-                                break;
-                            }
-                        }
-                        &head[start..]
-                    } else {
-                        &head[head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_')).map_or(0, |j| j + 1)..]
-                    };
-                    let keys: Vec<&str> = receiver.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()).collect();
-                    // A call whose receiver is not a key written there could not be checked: write it so.
-                    assert!(!keys.is_empty(), "a call of words whose receiver is not W::Key on its line: {line}");
-                    for key in keys {
-                        let k = *W::ALL.iter().find(|k| format!("{k:?}") == key).unwrap_or_else(|| panic!("no key {key}: {line}"));
-                        for n in names(k.in_lang(Lang::En)) {
-                            assert!(given.contains(&n), "{key} fills in {{{n}}}, not given: {line}");
-                        }
-                        seen += 1;
+    /// The names a call's list gives: the `("name", ..)` tuples right inside it, not tuples in a value. `rest`:
+    /// what follows `.with(&[` on the line.
+    fn given_names(rest: &str) -> Vec<&str> {
+        let (mut depth, mut quoted, mut escaped, mut out) = (0, false, false, Vec::new());
+        for (j, ch) in rest.char_indices() {
+            if quoted {
+                (quoted, escaped) = (escaped || ch != '"', !escaped && ch == '\\');
+                continue;
+            }
+            match ch {
+                '"' => quoted = true,
+                '(' | '[' | '{' => {
+                    if depth == 0 && ch == '(' {
+                        out.extend(rest[j + 1..].strip_prefix('"').and_then(|r| r.split_once("\",")).map(|(n, _)| n));
                     }
+                    depth += 1;
+                }
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Each `W::Key.with(&[("name", ..), ..])` in `src` checked: it gives every `{name}` of its key (of both keys
+    /// where an `if` picks one); a call is on one line. How many keys were checked, or what is wrong.
+    fn check_calls(src: &str) -> Result<usize, String> {
+        let mut seen = 0;
+        for line in src.lines().filter(|l| l.contains(".with(&[")) {
+            let parts: Vec<&str> = line.split(".with(&[").collect();
+            for i in 1..parts.len() {
+                let rest = parts[i..].join(".with(&[");
+                let given = given_names(&rest);
+                let head = parts[i - 1].rsplit("])").next().unwrap_or_default().trim_end();
+                // The receiver of this .with, just before it: `W::Key`, or `(if .. { W::A } else { W::B })`.
+                let receiver = if head.ends_with(')') {
+                    let (mut depth, mut start) = (0, 0);
+                    for (j, ch) in head.char_indices().rev() {
+                        depth += match ch { ')' => 1, '(' => -1, _ => 0 };
+                        if depth == 0 {
+                            start = j;
+                            break;
+                        }
+                    }
+                    &head[start..]
+                } else {
+                    &head[head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_')).map_or(0, |j| j + 1)..]
+                };
+                let keys: Vec<&str> = receiver.split("W::").skip(1).filter_map(|p| p.split(|c: char| !c.is_ascii_alphanumeric()).next()).collect();
+                // A call whose receiver is not a key written there could not be checked: write it so.
+                if keys.is_empty() {
+                    return Err(format!("a call of words whose receiver is not W::Key on its line: {line}"));
+                }
+                for key in keys {
+                    let k = *W::ALL.iter().find(|k| format!("{k:?}") == key).ok_or_else(|| format!("no key {key}: {line}"))?;
+                    if let Some(n) = names(k.in_lang(Lang::En)).into_iter().find(|n| !given.contains(n)) {
+                        return Err(format!("{key} fills in {{{n}}}, not given: {line}"));
+                    }
+                    seen += 1;
                 }
             }
         }
+        Ok(seen)
+    }
+
+    #[test]
+    fn every_call_gives_the_names_its_words_fill_in() {
+        let mut seen = 0;
+        for src in [include_str!("tray.rs"), include_str!("watch.rs"), include_str!("watch_look.rs")] {
+            seen += check_calls(src).unwrap_or_else(|e| panic!("{e}"));
+        }
         assert!(seen > 30, "only {seen} calls found");
+        // Only the names at the top of the list are given: one in a value (a tuple there) is not.
+        assert!(check_calls(r#"W::DescClick.with(&[("wrong", &format!("{:?}", ("target", "Save")))])"#).is_err());
+        assert!(check_calls(r#"W::DescClick.with(&[("target", &W::FailedSaid.with(&[("what", "x")]))])"#) == Ok(2));
+        assert!(check_calls(r#"W::FailedSaid.with(&[("x", &W::FailedSaid.with(&[("what", "y")]))])"#).is_err());
     }
 
     #[test]

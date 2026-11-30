@@ -337,16 +337,16 @@ fn notice_flags(call: bool) -> windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FL
 /// The notice for agents that just started asking for the person.
 fn call_notice(calls: &[&Session]) -> (String, String) {
     match calls {
-        [one] => (W::TrayCalls.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), call_body(one.asks().unwrap_or_default())),
+        [one] => (W::TrayCalls.with(&[("agent", &short_units(&one.agent, NAME_UNITS))]), call_body(W::TrayClickToOpenAfter.s(), one.asks().unwrap_or_default())),
         _ => (W::TrayCallsMany.with(&[("n", &calls.len().to_string())]), W::TrayClickToOpen.s().into()),
     }
 }
 
-/// The text of a call's notice: what the agent asks, cut so that the whole fits the balloon's 255 UTF-16 units
-/// (NOTIFYICONDATAW szInfo) with the words after it whole.
-fn call_body(reason: &str) -> String {
-    let room = 255 - W::TrayClickToOpenAfter.with(&[("what", "")]).encode_utf16().count();
-    W::TrayClickToOpenAfter.with(&[("what", &short_units(reason, room.saturating_sub(1)))])
+/// The text of a call's notice (`after`: the words with `{what}` in them): what the agent asks, cut so that the
+/// whole fits the balloon's 255 UTF-16 units (NOTIFYICONDATAW szInfo) with the words after it whole.
+fn call_body(after: &str, reason: &str) -> String {
+    let room = 255 - crate::text::fill(after, &[("what", "")]).encode_utf16().count();
+    crate::text::fill(after, &[("what", &short_units(reason, room))])
 }
 
 /// `text` cut to `n` characters, with an ellipsis when something was cut.
@@ -358,13 +358,13 @@ fn short(text: &str, n: usize) -> String {
 /// longest words around it, the title fits its 63.
 pub(crate) const NAME_UNITS: usize = 20;
 
-/// `text` cut to `n` UTF-16 units, whole characters only, with an ellipsis when something was cut.
+/// `text` in at most `n` UTF-16 units, whole characters only: cut, with an ellipsis, when it is longer.
 fn short_units(text: &str, n: usize) -> String {
     if text.encode_utf16().count() <= n {
         return text.to_string();
     }
     let mut used = 0;
-    let kept: String = text.chars().take_while(|c| { used += c.len_utf16(); used <= n }).collect();
+    let kept: String = text.chars().take_while(|c| { used += c.len_utf16(); used < n }).collect();
     format!("{kept}…")
 }
 
@@ -864,10 +864,22 @@ mod tests {
 
     #[test]
     fn a_calls_notice_fits_the_balloon_with_its_last_words_whole() {
-        let body = call_body(&"\u{1F600}".repeat(120));
-        let tail = W::TrayClickToOpenAfter.s().split("{what}").nth(1).unwrap();
-        assert!(body.encode_utf16().count() <= 255 && body.ends_with(tail), "{} units", body.encode_utf16().count());
-        assert_eq!(call_body("sign in for me"), W::TrayClickToOpenAfter.with(&[("what", "sign in for me")]));
+        for l in [Lang::En, Lang::Ko] {
+            let after = W::TrayClickToOpenAfter.in_lang(l);
+            let (tail, room) = (after.split("{what}").nth(1).unwrap(), 255 - crate::text::fill(after, &[("what", "")]).encode_utf16().count());
+            let units = |s: &str| s.encode_utf16().count();
+            // Longer than the balloon in either language: cut, the words after it whole.
+            let long = "\u{1F600}".repeat(130);
+            let body = call_body(after, &long);
+            assert!(units(&body) <= 255 && body.ends_with(tail) && body != crate::text::fill(after, &[("what", &long)]), "{l:?}: {} units", units(&body));
+            // As long as there is room for: whole. One unit more: cut to make room for the ellipsis.
+            let just = "a".repeat(room);
+            assert_eq!(call_body(after, &just), crate::text::fill(after, &[("what", &just)]), "{l:?}");
+            let over = "a".repeat(room + 1);
+            assert_eq!(call_body(after, &over), crate::text::fill(after, &[("what", &format!("{}…", "a".repeat(room - 1)))]), "{l:?}");
+            assert_eq!(units(&call_body(after, &over)), 255);
+            assert_eq!(call_body(after, "sign in for me"), crate::text::fill(after, &[("what", "sign in for me")]));
+        }
     }
 
     #[test]
@@ -875,7 +887,8 @@ mod tests {
         assert_eq!(short_units("Claude Code", NAME_UNITS), "Claude Code");
         let wide = "\u{1F600}".repeat(24);
         let cut = short_units(&wide, NAME_UNITS);
-        assert_eq!(cut, format!("{}…", "\u{1F600}".repeat(10)));
+        assert_eq!(cut, format!("{}…", "\u{1F600}".repeat(9))); // 18 units and the ellipsis: within the 20
+        assert_eq!(short_units(&"a".repeat(NAME_UNITS), NAME_UNITS), "a".repeat(NAME_UNITS));
         assert!(W::TrayOpened.in_lang(Lang::En).replace("{agent}", &cut).encode_utf16().count() <= 63);
     }
 

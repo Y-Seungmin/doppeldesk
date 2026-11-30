@@ -87,6 +87,7 @@ const LOCK_FADE: Duration = Duration::from_millis(250);
 
 /// Display name and colour (r, g, b) for an MCP client name (`clientInfo.name`).
 pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
+    let client = &shown_name(client);
     let c = client.trim().to_lowercase();
     if c.contains("claude-code") || c == "claude code" {
         ("Claude Code".into(), (217, 119, 87))
@@ -103,6 +104,14 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
         let h = c.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
         (client.trim().chars().take(24).collect(), OTHERS[h as usize % OTHERS.len()])
     }
+}
+
+/// What a client calls itself (anything it chose) as it can be shown, in the window's header, the tray's menu
+/// and its notices: line breaks and tabs as spaces, other control characters (a NUL would end a notice's title
+/// there) and the marks that turn text around left out.
+fn shown_name(client: &str) -> String {
+    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    client.chars().filter_map(|c| if c.is_whitespace() { Some(' ') } else if c.is_control() || turns(c) { None } else { Some(c) }).collect()
 }
 
 fn darker((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
@@ -1590,6 +1599,11 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
 /// English texts, shared with `doppel view`; this window says them in its own words (`text`). One that is not
 /// known is shown as it is.
 fn problem_text(p: &str) -> String {
+    // A batch the agent desktop stopped at one of its inputs (doppel-guest `run_inputs`): said as why that one
+    // failed (which of them it was does not fit the status line, and the person needs only what to do).
+    if let Some((_, why)) = p.strip_prefix("input ").and_then(|r| r.split_once(", the rest skipped: ")) {
+        return problem_text(why);
+    }
     const KNOWN: [(&str, W); 13] = [
         ("the viewer had already given up on it", W::ProblemGaveUp),
         ("that input was meant for an earlier session", W::ProblemEarlierSession),
@@ -2390,7 +2404,7 @@ fn scale(hwnd: HWND) -> f32 {
 /// The smallest client area the window can be sized to, in units of a 96 DPI screen: the settings sheet
 /// (340 wide, under the header's last button, as high as its longest note) is all in it, and the header's
 /// buttons are.
-const LEAST: (f32, f32) = (600.0, 440.0);
+pub(crate) const LEAST: (f32, f32) = (600.0, 440.0);
 
 /// Whether the bar that says where input goes shows now.
 fn control_bar(ctl: &Ctl, now: Instant) -> bool {
@@ -2417,16 +2431,17 @@ impl Line {
         Line { dot: look::DIM, ink: look::FG, word: W::Idle.s(), said: String::new(), when: None, problem: None, held: false }
     }
 
-    /// What is said after the word.
-    fn text(&self) -> String {
+    /// What is said after the word: what happened, and after it a problem (with what goes between them), apart:
+    /// the problem is kept whole where what happened is cut.
+    fn text(&self) -> (String, String) {
         let said = match self.when {
             Some(t) => format!("{} · {}", self.said, ago(t.elapsed())),
             None => self.said.clone(),
         };
         match &self.problem {
-            Some(p) if said.is_empty() => p.clone(),
-            Some(p) => format!("{said} · ({p})"),
-            None => said,
+            Some(p) if said.is_empty() => (said, p.clone()),
+            Some(p) => (said, format!(" · ({p})")),
+            None => (said, String::new()),
         }
     }
 }
@@ -2823,7 +2838,8 @@ fn paint(s: &State, hwnd: HWND) -> bool {
     let (line, level) = s.mv.status.shown(now);
     let dot = s.mv.status.get().dot;
     let ping = s.action.as_ref().filter(|_| s.mv.status.get().word == W::Working.s()).and_then(|(_, t)| mv::turn((*t)?, now, PING));
-    look::chrome(&canvas, &l, &look::Status { dot, ink: line.ink, word: line.word, act: &line.text(), hint: if s.ctl.on { W::HintGiveBack.s() } else { W::HintTake.s() }, level, ping });
+    let (act, problem) = line.text();
+    look::chrome(&canvas, &l, &look::Status { dot, ink: line.ink, word: line.word, act: &act, problem: &problem, hint: if s.ctl.on { W::HintGiveBack.s() } else { W::HintTake.s() }, level, ping });
     // The toast of a session that just opened, over the header.
     if let (Some(level), Some((name, _, live))) = (s.mv.toast.map(|t| toast_level(t, now)).filter(|level| *level > 0.0), &s.shown) {
         let top = ((area.left + area.right) as f32 / 2.0, (l.head.top + px(k, 24.0)) as f32);
@@ -3289,6 +3305,10 @@ mod tests {
         }
         assert_eq!(problem_text("could not write to the agent desktop's input file (ctl.json): 지정된 경로를 찾을 수 없습니다. (os error 3)"),
                    "에이전트 화면에 입력을 보내지 못함: 지정된 경로를 찾을 수 없습니다. (os error 3)");
+        // A batch the agent desktop stopped at one of its inputs: why that one failed, as the others are said.
+        assert_eq!(problem_text("input 2 of 4 failed, the rest skipped: expired before it could run (the agent desktop was busy); nothing was done"),
+                   "에이전트 화면이 바빠서 입력이 실행되지 못함");
+        assert_eq!(problem_text("input 1 of 3 failed, the rest skipped: the window did not answer"), "the window did not answer");
         assert_eq!(problem_text("조작할 에이전트 화면이 아직 없음"), "조작할 에이전트 화면이 아직 없음");
         assert_eq!(problem_text("something new"), "something new");
     }
@@ -3319,6 +3339,12 @@ mod tests {
         assert_eq!(agent_style("codex-mcp-client").0, "Codex");
         assert_eq!(agent_style("codex-mcp-client").1, (127, 119, 221));
         assert_eq!(agent_style("").0, "에이전트");
+        // What a client calls itself is not trusted: line breaks are spaces, other control characters (a NUL would
+        // end a notice's title there) and the marks that turn text around are left out.
+        assert_eq!(agent_style("Demo\u{0}Beta").0, "DemoBeta");
+        assert_eq!(agent_style("Demo\nAgent\u{7}").0, "Demo Agent");
+        assert_eq!(agent_style("abc\u{202e}fed\u{2066}").0, "abcfed");
+        assert_eq!(agent_style("\u{0}\u{1b} ").0, "에이전트");
         let other = agent_style("my-agent");
         assert_eq!(other.0, "my-agent");
         assert_eq!(other, agent_style("my-agent"), "same name, same colour");
@@ -3586,11 +3612,12 @@ mod tests {
     #[test]
     fn the_status_line_says_how_long_ago_and_what_went_wrong() {
         let line = |said: &str, when: Option<Instant>, problem: Option<&str>| Line { said: said.to_string(), when, problem: problem.map(str::to_string), ..Line::waiting() };
-        assert_eq!(line("", None, None).text(), "");
-        assert_eq!(line("에이전트는 멈춰 있음", None, None).text(), "에이전트는 멈춰 있음");
-        assert_eq!(line("클릭", Some(Instant::now()), None).text(), "클릭 · 방금");
-        assert_eq!(line("", None, Some("안 됨")).text(), "안 됨");
-        assert_eq!(line("클릭", Some(Instant::now()), Some("안 됨")).text(), "클릭 · 방금 · (안 됨)");
+        let text = |l: Line| { let (a, b) = l.text(); (a, b.to_string()) };
+        assert_eq!(text(line("", None, None)), (String::new(), String::new()));
+        assert_eq!(text(line("에이전트는 멈춰 있음", None, None)), ("에이전트는 멈춰 있음".into(), String::new()));
+        assert_eq!(text(line("클릭", Some(Instant::now()), None)), ("클릭 · 방금".into(), String::new()));
+        assert_eq!(text(line("", None, Some("안 됨"))), (String::new(), "안 됨".into()));
+        assert_eq!(text(line("클릭", Some(Instant::now()), Some("안 됨"))), ("클릭 · 방금".into(), " · (안 됨)".into()));
         // Every backdrop has a tile of its own.
         let tiles: Vec<usize> = [Backdrop::Auto, Backdrop::Pel, Backdrop::Builtin(0), Backdrop::Builtin(2), Backdrop::File(PathBuf::from("a.png")), Backdrop::Colour((1, 2, 3)), Backdrop::None].iter().map(tile_of).collect();
         assert_eq!(tiles, [0, 1, 2, 4, 5, 6, 7]);

@@ -1,6 +1,6 @@
 <div align="center">
 
-English · [한국어](README.ko.md)
+English · [한국어](https://github.com/Y-Seungmin/doppeldesk/blob/main/README.ko.md)
 
 <img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
 
