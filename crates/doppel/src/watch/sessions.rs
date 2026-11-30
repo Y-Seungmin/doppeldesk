@@ -82,6 +82,23 @@ fn keeps_chosen(control: bool, on_screen: bool, age: Duration) -> bool {
     !control && !on_screen && age < CHOSEN_WAITS
 }
 
+/// Whether the session chosen in the tray may be taken in this look: not while a hand-back to the session on screen
+/// is still going out (`release`: written next; `outstanding`: a batch not answered yet), which is for that session
+/// and would be dropped with it (`control_tick`). Only the switch waits, while `keeps_chosen`; the hand-back, and the
+/// person taking control again (which drops the chosen one), go on as they did.
+fn takes_chosen(release: bool, outstanding: bool) -> bool {
+    !release && !outstanding
+}
+
+/// Whether a session not on screen whose picture was read before (`seen_before`) is passed over as one a stopped
+/// session left behind: unless it was chosen in the tray, or an empty screen (`quiet`) takes it alive (`alive`: its
+/// guest beats and its server runs, `tray::running`; a guest may beat a while after its server ended; looked at only
+/// then). The session on screen is not asked this: when its server ends, its last picture stays, said to be not
+/// heard from (`hearing`).
+fn left_behind(seen_before: bool, wanted: bool, quiet: bool, alive: impl FnOnce() -> bool) -> bool {
+    seen_before && !wanted && !(quiet && alive())
+}
+
 /// Beat, pick up new frames and actions, advance the pointer. True when the window needs repainting.
 pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     let now = Instant::now();
@@ -95,6 +112,7 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         s.last_beat = now;
         s.beat += 1;
         refresh(&mut s.sources, &s.local, true);
+        s.running = s.sources.iter().filter(|x| crate::tray::running(&x.name, &x.dir)).map(|x| x.dir.clone()).collect();
         // The session on screen is over (its folder is gone): the screen is empty again, until another shows.
         if s.shown.as_ref().is_some_and(|(_, d, _)| !s.sources.iter().any(|x| x.dir == *d)) {
             s.last = Some((s.agent.0.clone(), now));
@@ -130,9 +148,10 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     // up when it is on screen, after `CHOSEN_WAITS`, or at once while the person is in control here.
     // Chosen while on screen already: it counts as news of it just now, so it stays as a session that just showed
     // something does (`stays`), not left in this same look for another one's news.
-    // Not one that does not run (its server ended after the tray's menu was opened): its folder may still hold its
-    // last picture.
-    s.chosen = s.chosen.take().filter(|(d, _)| s.sources.iter().find(|x| x.dir == *d).is_none_or(|x| crate::tray::running(&x.name, &x.dir)));
+    // The folder as this window found it (the case of its letters may differ on the command line); not one that
+    // does not run (its server ended after the tray's menu was opened): its folder may still hold its last picture.
+    let found = |d: &PathBuf| s.sources.iter().map(|x| &x.dir).find(|x| x.as_os_str().eq_ignore_ascii_case(d.as_os_str())).cloned();
+    s.chosen = s.chosen.take().map(|(d, t)| (found(&d).unwrap_or(d), t)).filter(|(d, _)| found(d).is_none() || s.running.contains(d));
     if let Some((d, _)) = s.chosen.as_ref().filter(|(d, _)| !s.ctl.on && current.as_ref() == Some(d))
         && let Some(src) = s.sources.iter_mut().find(|x| x.dir == *d)
     {
@@ -155,11 +174,14 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
         if chosen.is_some() && !wanted {
             continue;
         }
+        if wanted && !takes_chosen(s.ctl.say.release, s.ctl.outstanding.is_some()) {
+            continue;
+        }
         if old.as_ref() == Some(&l) || (current_alive && !wanted && Some(&dir) != current.as_ref()) {
             continue;
         }
-        if l.key() == seen_frame && old.is_none() && !wanted && !(quiet && beating(&dir, l.session)) {
-            continue; // a frame left behind by a stopped session
+        if old.is_none() && left_behind(l.key() == seen_frame, wanted, quiet, || beating(&dir, l.session) && s.running.contains(&dir)) {
+            continue;
         }
         if l.key() == seen_frame && old.as_ref().is_some_and(|o| o.key() != l.key()) {
             continue; // read before and refused (too big, not a JPEG): not read again
@@ -174,8 +196,12 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
                 Decoded::Frame(f) => f,
                 Decoded::NotYet => continue,
                 Decoded::Refused => {
-                    // Not read again, and no news of that session: another one's is taken.
+                    // Not read again, and no news of that session: another one's is taken. Chosen, it is
+                    // waited for no more (its picture is not read again either).
                     (s.sources[i].frame, s.sources[i].seen) = (l.key(), None);
+                    if wanted {
+                        s.chosen = None;
+                    }
                     continue;
                 }
             };
@@ -311,7 +337,7 @@ pub(super) fn tick(s: &mut State, hwnd: HWND) -> bool {
     if dir.is_some() && (dir != s.agent_dir || now - s.last_beat < Duration::from_millis(40)) {
         let client = dir.as_ref().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).unwrap_or_default();
         // Among the agents of the sessions running, as the tray gives them: two agents are told apart the same way.
-        let clients: Vec<String> = s.sources.iter().filter(|x| crate::tray::running(&x.name, &x.dir)).map(|x| crate::tray::read_small(&x.dir.join(AGENT_NAME))).collect();
+        let clients: Vec<String> = s.running.iter().map(|d| crate::tray::read_small(&d.join(AGENT_NAME))).collect();
         let style = crate::watch_agent::style_among(&client, &clients);
         changed |= style != s.agent;
         s.agent = style;
@@ -384,6 +410,36 @@ mod tests {
         assert!(!keeps_chosen(false, false, CHOSEN_WAITS), "given up: the window follows again");
         assert!(!keeps_chosen(true, false, s(0)), "the person in control here keeps their desktop");
         assert!(!keeps_chosen(false, true, s(0)), "on screen: nothing left to wait for");
+    }
+
+    #[test]
+    fn a_hand_back_going_out_is_not_dropped_for_a_chosen_session() {
+        // ctrl+] was pressed: the hand-back is written next, then answered; the chosen session waits for both.
+        assert!(!takes_chosen(true, false) && !takes_chosen(false, true) && !takes_chosen(true, true));
+        assert!(takes_chosen(false, false));
+        // Waiting, it is kept (not given up before CHOSEN_WAITS) ...
+        assert!(keeps_chosen(false, false, Duration::from_millis(500)));
+        // ... and the person taking control again is not held up by it: the chosen one is dropped at once.
+        assert!(!keeps_chosen(true, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_empty_screen_takes_no_session_whose_server_ended() {
+        let alive = |beats: bool, runs: bool| move || beats && runs;
+        // A window with nothing on screen and only a session whose server ended (its guest still beats): its last
+        // picture is not taken, the screen stays empty.
+        assert!(left_behind(true, false, true, alive(true, false)));
+        assert!(left_behind(true, false, true, alive(false, true)));
+        // Alive, it is taken; chosen in the tray (and running: `tick` drops one that is not), too.
+        assert!(!left_behind(true, false, true, alive(true, true)));
+        assert!(!left_behind(true, true, false, alive(false, false)));
+        // Not quiet: another session's old picture is not news, alive or not; a new picture is.
+        assert!(left_behind(true, false, false, alive(true, true)));
+        assert!(!left_behind(false, false, false, alive(false, false)));
+        // Not asked whether it is alive unless the screen is empty.
+        assert!(left_behind(true, false, false, || unreachable!()));
+        // The session on screen whose server ended is not asked this at all: it stays, said to be not heard from.
+        assert!(hearing(None, false, Instant::now()).0.is_some());
     }
 
     #[test]

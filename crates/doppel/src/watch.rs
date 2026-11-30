@@ -314,6 +314,9 @@ struct State {
     /// The session the person chose in the tray's menu (its folder), and when: shown in place of the one that
     /// acted last, as soon as its picture comes (`sessions::tick`; given up after `CHOSEN_WAITS`).
     chosen: Option<(PathBuf, Instant)>,
+    /// The folders of the sessions found that run (`tray::running`, as the tray lists them), looked at with each
+    /// beat: only these are taken as chosen, or by an empty screen, or among the agents told apart.
+    running: Vec<PathBuf>,
     /// What is on its way in the window.
     mv: Motion,
     wic: IWICImagingFactory,
@@ -474,6 +477,7 @@ pub fn run(session: Option<PathBuf>) -> Result<(), String> {
                 sheet: None,
                 want: None,
                 chosen: session.map(|d| (d, now)),
+                running: Vec::new(),
                 wic,
                 canvas: canvas.into(),
             })

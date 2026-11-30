@@ -499,10 +499,12 @@ pub(crate) fn open_watch_at(session: Option<&Path>) {
     thread_local! {
         static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
     }
+    // This choice replaces one still waiting for a viewer's window (that viewer may be gone): it is sent now, given
+    // to a viewer started now, or kept for the one starting.
+    PENDING.set(None);
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
             if let Some(dir) = session {
-                PENDING.set(None); // one chosen before, still waiting for the window, would come after this one
                 crate::watch::show_session(h, dir);
             }
             if IsIconic(h).as_bool() {
