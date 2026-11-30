@@ -13,6 +13,11 @@
 //! The pointer is drawn in the driving agent's colour with its name beside it (from `agent.txt`, the MCP client's
 //! name): corner brackets close in on what it is about to click. What comes, goes and moves in the window does
 //! so over a moment (`Motion`, `watch_move`), unless Windows is set to show no animations.
+//!
+//! Here: the window's State, its making and its messages (`run`, `wndproc`). In watch/: the person's control
+//! (`ctl`), the log and its words (`log`), where the picture and buttons are (`map`), the drawing (`paint`), the
+//! sessions followed (`sessions`), the settings sheet's actions (`sheet`). Beside: the agents' names and colours
+//! (`watch_agent`) and the pictures kept (`watch_frame`).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -33,19 +38,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
+// The parts that work on this window's State: each sees what is here (`use super::*`).
+mod ctl;
+mod log;
+mod map;
+mod paint;
+mod sessions;
+mod sheet;
+
 use crate::text::W;
 use crate::watch_agent::{agent_style, darker, known_agents};
-mod ctl;
 use ctl::{OUTLINE_STAYS, Press, asked, capture_lost, control_tick, hand_back_on_close, input, outline, problem_text, shape_now, show_shape};
-mod log;
 use log::{Event, ago, began_at, describe, failed, logged, row_of};
-mod map;
 use map::{Buttons, Chip, Chips, Mapping, Pictured, Pressed, button_pressed, chip_pressed, chips, control_pressed, desk_size, of_press, on_card, part_shown, picture_rect, seen_now, shown_id, to_agent, unit};
-mod paint;
 use paint::{BACK_FLASH, BACK_SAID, Line, control_bar, desk, paint, pointer_now, status};
-mod sessions;
 use sessions::{CHANGED, WM_FILES_CHANGED, tick, watch_files};
-mod sheet;
 use sheet::{Want, ask_person, caption, choose, front_unit, note_of, pick, set_camera, set_icons};
 use crate::watch_frame::{Decoded, Frame, SLOT_FRAME, SLOT_TILE, SLOT_TINT, SLOT_TINT_WAS, SLOT_UNDER, SLOT_WAITS, SLOT_WALL, SLOT_WALL_WAS, Tiles, WALL_MAX, Wall, decode, tile_of, tiles_of, wall_of};
 use crate::view::{Say, Source, asking, beating, read_hold, read_live, refresh, send_control};
