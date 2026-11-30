@@ -5,7 +5,10 @@
 //! is drawn beside the last place the person pressed; where nothing was pressed either, on the status line.
 
 use super::*;
-use windows::Win32::UI::Input::Ime::{CPS_CANCEL, GCS_COMPSTR, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR};
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
+};
 
 /// What is being composed, and where the person last pressed on the picture.
 #[derive(Default)]
@@ -23,9 +26,20 @@ pub(super) struct Ime {
     began: Option<u64>,
     /// Whether control was confirmed at the last tick (`settle`).
     held: bool,
+    /// Where the composition was drawn at the last paint (window pixels), and where the IME was last told it is
+    /// (`to_tell`).
+    pub(super) drawn: std::cell::Cell<Option<RECT>>,
+    told: std::cell::Cell<Option<RECT>>,
 }
 
 impl Ime {
+    /// Where the IME is to be told the composition is now (`windows_at`): when it was drawn somewhere else than
+    /// it was told last.
+    pub(super) fn to_tell(&self) -> Option<RECT> {
+        let drawn = self.drawn.get();
+        (drawn != self.told.replace(drawn)).then_some(drawn).flatten()
+    }
+
     /// This window took control: a control of a new number.
     pub(super) fn took(&mut self) {
         self.control += 1;
@@ -127,6 +141,22 @@ pub(super) fn composing(hwnd: HWND, lp: LPARAM) -> String {
     }
 }
 
+/// Tell the IME of this window where the composition is drawn (`r`, window pixels), so that what it shows of its own
+/// (the candidate list of a Hanja key) opens under it, not over it nor at the window's corner. Not while the state
+/// is in use: the IME is told with a message.
+pub(super) fn windows_at(hwnd: HWND, r: RECT) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let at = POINT { x: r.left, y: r.bottom };
+        let _ = ImmSetCompositionWindow(himc, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: r.left, y: r.top }, rcArea: RECT::default() });
+        let _ = ImmSetCandidateWindow(himc, &CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: at, rcArea: r });
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
 /// Tell the IME of this window to give up what it is composing (once: whether it does or not, what it commits
 /// of it does not go on, `Ime::commits`). Not while the state is in use: the IME answers with composition
 /// messages at once.
@@ -178,8 +208,8 @@ fn beside_at(p: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT) -> RECT {
 /// Draw `text` at `at` in `colour`: `spot` takes agent desktop pixels to window pixels, `ground` tells the
 /// picture's colour at a point of the agent desktop, `inside` is the picture. At the caret: in its height, on the
 /// colour beside it, underlined in `colour`. Beside a press: in a small box of that colour, in the picture. (On the
-/// status line it is said, not drawn here.)
-pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Place, inside: RECT, spot: &dyn Fn((f64, f64)) -> (f64, f64), ground: &dyn Fn((i32, i32)) -> Option<Rgb>) {
+/// status line it is said, not drawn here.) Where it was drawn, if it was.
+pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Place, inside: RECT, spot: &dyn Fn((f64, f64)) -> (f64, f64), ground: &dyn Fn((i32, i32)) -> Option<Rgb>) -> Option<RECT> {
     let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
     let under = look::line(k, 2.0);
     match at {
@@ -193,6 +223,7 @@ pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Pla
             canvas.fill(r, back, 1.0);
             canvas.text_grey(r, text, font, ink_on(back));
             canvas.fill(RECT { top: r.bottom - under.ceil() as i32, ..r }, colour, 1.0);
+            Some(r)
         }
         Place::Beside(p) => {
             let (x, y) = spot((p.0 as f64, p.1 as f64));
@@ -204,8 +235,9 @@ pub(super) fn draw(canvas: &Canvas, k: f32, (text, colour): (&str, Rgb), at: Pla
             let inside = RECT { left: r.left + px(k, 6.0), right: r.right - px(k, 6.0), top: r.top + px(k, 2.0), bottom: r.bottom - px(k, 4.0) };
             canvas.text_grey(inside, text, font, ink_on(back));
             canvas.fill(RECT { top: inside.bottom - under.ceil() as i32, bottom: inside.bottom, ..inside }, colour, 1.0);
+            Some(r)
         }
-        Place::Status => {}
+        Place::Status => None,
     }
 }
 
@@ -236,6 +268,22 @@ mod tests {
         assert!(!ime.settle(true));
         ime.composed(Some(String::new()), true, true);
         assert!(!ime.settle(false));
+    }
+
+    #[test]
+    fn the_ime_is_told_where_the_composition_is_drawn_when_that_changes() {
+        let ime = Ime::default();
+        let r = RECT { left: 10, top: 20, right: 40, bottom: 50 };
+        assert_eq!(ime.to_tell(), None, "nothing drawn");
+        ime.drawn.set(Some(r));
+        assert_eq!(ime.to_tell(), Some(r));
+        assert_eq!(ime.to_tell(), None, "told already");
+        ime.drawn.set(Some(RECT { left: 30, ..r }));
+        assert_eq!(ime.to_tell(), Some(RECT { left: 30, ..r }));
+        ime.drawn.set(None);
+        assert_eq!(ime.to_tell(), None, "no longer drawn: nothing to tell");
+        ime.drawn.set(Some(r));
+        assert_eq!(ime.to_tell(), Some(r), "drawn again where it was before: told again");
     }
 
     #[test]

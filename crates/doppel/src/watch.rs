@@ -753,8 +753,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                let again = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| paint(s, hwnd)));
+                let (again, tell) = STATE.with_borrow(|s| s.as_ref().map(|s| (paint(s, hwnd), s.ime.to_tell())).unwrap_or_default());
                 let _ = EndPaint(hwnd, &ps);
+                // Where the composition was drawn, for the IME's own windows (it is told with a message).
+                if let Some(r) = tell {
+                    ime::windows_at(hwnd, r);
+                }
                 if again {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
