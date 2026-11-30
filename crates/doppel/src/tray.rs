@@ -512,46 +512,11 @@ pub(crate) fn open_watch() {
 /// and still beats, and its MCP server still runs (a hidden desktop's folder is named by it, a Sandbox's mailbox has
 /// `server.pid`). The tray lists these; the viewer shows only these (`State::running`) and tells them apart as agents.
 pub(crate) fn running(name: &str, dir: &Path) -> bool {
-    let beat = crate::view::beat_modified(dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
-    dir.join(doppel_proto::READY_NAME).exists() && server_runs(name, dir) && beat.is_some_and(|age| age < GUEST_GONE)
-}
-
-/// Whether the MCP server of the session of folder `dir` still runs (`running` without the helper's part).
-fn server_runs(name: &str, dir: &Path) -> bool {
-    server_pid(name, dir).is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid))
-}
-
-fn server_pid(name: &str, dir: &Path) -> Option<u32> {
     let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
     // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.
-    hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok())
-}
-
-/// The MCP server of a session, its process kept open: whether it still runs is then asked of it with each input
-/// (`runs`, a wait of no time) instead of looking it up again (about 30 to 70 µs, measured 2026-11-30). While it is
-/// open, its pid is not given to another process.
-pub(crate) struct Server(windows::Win32::Foundation::HANDLE);
-
-impl Server {
-    /// The server of the session of folder `dir` (`name`: as `view::session_dirs` names it), when it runs.
-    pub(crate) fn open(name: &str, dir: &Path) -> Option<Server> {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-        let pid = server_pid(name, dir)?;
-        let server = Server(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()?);
-        // Looked at once it is open: the pid is that process's from then on.
-        (server.runs() && is_doppel(pid)).then_some(server)
-    }
-
-    pub(crate) fn runs(&self) -> bool {
-        use windows::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
+    let server = hidden.or_else(|| read_small(&dir.parent()?.join(doppel_proto::SERVER_PID_NAME)).trim().parse().ok());
+    let beat = crate::view::beat_modified(dir).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    dir.join(doppel_proto::READY_NAME).exists() && server.is_some_and(|pid| crate::hidden::process_alive(pid) && is_doppel(pid)) && beat.is_some_and(|age| age < GUEST_GONE)
 }
 
 /// The running sessions (`running`).
@@ -872,20 +837,6 @@ mod tests {
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
         Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true, ready: SystemTime::UNIX_EPOCH, hold: None }
-    }
-
-    #[test]
-    fn a_server_kept_open_is_told_ended_when_its_process_ends() {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
-        let server = Server(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child.id()) }.unwrap());
-        assert!(server.runs());
-        // Only a doppel*.exe is opened as a session's server: this test is one; cmd, running, is not.
-        assert!(Server::open(&format!("hidden desktop {}", std::process::id()), Path::new("x")).is_some());
-        assert!(Server::open(&format!("hidden desktop {}", child.id()), Path::new("x")).is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(!server.runs());
     }
 
     #[test]

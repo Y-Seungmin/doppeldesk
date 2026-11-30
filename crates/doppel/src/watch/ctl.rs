@@ -518,47 +518,17 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-/// Whether control ends and the person is back to watching: no session is on screen (`here`), the one controlled
-/// is not the one on screen (another one, or it started again), or its server ended (`ended`): its last picture
-/// stays (`heard`), while a Sandbox's guest goes on beating, and what the person does would land on whatever its
-/// desktop shows by now.
-fn back_to_watching(here: Option<&(PathBuf, u64)>, controlled: Option<&(PathBuf, u64)>, ended: bool) -> bool {
-    here.is_none() || ended || controlled.is_some_and(|p| Some(p) != here)
-}
-
-/// Whether the server of the session `of` (folder and id; `name`: as `view::session_dirs` names it) ended. It is opened
-/// once for that session (`kept`, `Ctl::server`) and only asked after that.
-fn server_ended(kept: &mut Option<((PathBuf, u64), Option<crate::tray::Server>)>, name: &str, of: (PathBuf, u64)) -> bool {
-    if kept.as_ref().is_none_or(|(o, _)| *o != of) {
-        let server = crate::tray::Server::open(name, &of.0);
-        *kept = Some((of, server));
-    }
-    !kept.as_ref().is_some_and(|(_, server)| server.as_ref().is_some_and(crate::tray::Server::runs))
-}
-
-/// Send what the person did; end control when its session went away, restarted or its server ended, or when an
-/// input failed.
+/// Send what the person did; end control when its session went away or restarted, or when an input failed.
 pub(super) fn control_tick(s: &mut State) -> bool {
     let before = (s.ctl.on, s.ctl.say.acked, s.ctl.problem.clone());
     let here = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
-    // Its server is looked at here, just before anything is sent, in control or with the hand-back after it (not
-    // `State::running`, made once a second, nor its guest's beat: a late beat is no ended server, and input that gets
-    // no answer ends control by itself).
-    let ended = (s.ctl.on || s.ctl.say.release)
-        && s.shown.as_ref().is_some_and(|(name, d, l)| server_ended(&mut s.ctl.server, name, (d.clone(), l.session)));
-    if s.ctl.on && back_to_watching(here.as_ref(), s.ctl.pending_for.as_ref(), ended) {
+    if s.ctl.on && (here.is_none() || s.ctl.pending_for.as_ref().is_some_and(|p| Some(p) != here.as_ref())) {
         s.ctl.on = false;
         s.ctl.say.clear();
         s.ctl.problem = Some(W::BackToWatching.s().into());
     }
-    if ended {
-        s.ctl.say.release = false; // nobody to hand it back to: nothing goes to an ended session
-    }
     if s.ctl.pending_for != here {
         s.ctl.say.release = false; // the session to hand back to is not the one on screen any more
-    }
-    if !s.ctl.on && !s.ctl.say.release {
-        s.ctl.server = None;
     }
     if !s.ctl.on {
         s.ctl.pending.clear();
@@ -596,31 +566,6 @@ pub(super) fn control_tick(s: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_ends_when_the_server_of_the_session_on_screen_ended() {
-        let here = (PathBuf::from("a"), 1);
-        assert!(!back_to_watching(Some(&here), Some(&here), false));
-        // Its server ended: its guest may beat on, and the picture is its last one.
-        assert!(back_to_watching(Some(&here), Some(&here), true));
-        assert!(back_to_watching(None, Some(&here), false));
-        assert!(back_to_watching(Some(&(PathBuf::from("a"), 2)), Some(&here), false)); // started again
-    }
-
-    #[test]
-    fn the_server_of_the_session_is_looked_at_by_the_one_kept_open() {
-        // This test is a doppel*.exe: the server of a hidden desktop named by its pid.
-        let (mut kept, me) = (None, format!("hidden desktop {}", std::process::id()));
-        assert!(!server_ended(&mut kept, &me, (PathBuf::from("a"), 1)));
-        assert!(kept.as_ref().is_some_and(|(_, server)| server.is_some()), "kept open");
-        // Another session: looked for again; one whose server is not running is told ended (nothing goes to it, the
-        // hand-back neither: `control_tick`).
-        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
-        let gone = format!("hidden desktop {}", child.id());
-        child.wait().unwrap();
-        assert!(server_ended(&mut kept, &gone, (PathBuf::from("b"), 1)));
-        assert!(kept.as_ref().is_some_and(|((dir, _), server)| dir == &PathBuf::from("b") && server.is_none()));
-    }
 
     #[test]
     fn the_wheel_and_typed_characters_are_put_together() {

@@ -312,7 +312,7 @@ struct State {
     /// A dialog to ask the person with, as soon as this state is not in use.
     want: Option<Want>,
     /// The folders of the sessions found that run (`tray::running`, as the tray lists them), looked at with each
-    /// beat: only these come on screen, are heard from, or are among the agents told apart.
+    /// beat: only these come on screen (`sessions::comes_on`) and are among the agents told apart.
     running: Vec<PathBuf>,
     /// What is on its way in the window.
     mv: Motion,
@@ -328,9 +328,6 @@ struct Ctl {
     /// Input not sent yet, and the folder and session it was given to: it never goes anywhere else.
     pending: Vec<Action>,
     pending_for: Option<(PathBuf, u64)>,
-    /// The MCP server of the session in control (folder and id), kept open while it is (`ctl::control_tick`); none
-    /// when it was not running when looked for.
-    server: Option<((PathBuf, u64), Option<crate::tray::Server>)>,
     outstanding: Option<(u64, Instant)>,
     seq: u64,
     problem: Option<String>,
