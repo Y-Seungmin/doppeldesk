@@ -241,6 +241,14 @@ pub(super) fn ink_on((r, g, b): Rgb) -> Rgb {
 /// as Windows and browsers set a line of it, and as high as their caret.
 const LINE: f32 = 2724.0 / 2048.0;
 
+/// The pixel of the agent desktop at or before `c` (across or down) nearest the edge of a pixel of its picture
+/// made `by` as small, those counted from `from` (the part's corner), as the guest makes it.
+fn grid_start(c: i32, from: i32, by: f64) -> i32 {
+    let by = by.clamp(0.01, 1.0);
+    let edge = ((c as f64 - from as f64) * by).floor() / by + from as f64;
+    (edge.round() as i32).min(c)
+}
+
 /// Where the ground of the caret `c`'s line is read (agent desktop pixels), in a picture made `by` (across, down)
 /// as small as the desktop: two of its pixels right of the caret, one below the caret's top.
 fn ground_beside(c: [i32; 4], by: (f64, f64)) -> (i32, i32) {
@@ -306,13 +314,19 @@ pub(super) fn draw(canvas: &Canvas, wic: &IWICImagingFactory, (text, colour): (&
             let wide = canvas.width_on_desktop(text, font).saturating_add(1);
             let (a, z) = (spot((c[0] as f64, c[1] as f64)), spot((c[0] as f64 + wide as f64, c[3] as f64)));
             let by = (f.w as f64 / part[2].max(1) as f64, f.h as f64 / part[3].max(1) as f64);
+            // Drawn from a pixel of the picture on (the guest's, counted from the part's corner): the letters'
+            // strokes then fall on its pixels as the app's do, not split between two of them.
+            let (x0, y0) = (grid_start(c[0], part[0], by.0), grid_start(c[1], part[1], by.1));
+            let (dx, dy) = (c[0].saturating_sub(x0).clamp(0, 64) as u32, c[1].saturating_sub(y0).clamp(0, 64) as u32);
+            let (from, to) = (spot((c[0].saturating_sub(dx as i32) as f64, c[1].saturating_sub(dy as i32) as f64)), spot((c[0] as f64 + wide as f64, c[3] as f64)));
             // The line's own ground, right of the caret near its top (where letters seldom reach): two pixels of the
             // picture away from it, not one the caret is mixed into where the picture is smaller than the desktop.
             let back = ground(ground_beside(c, by)).unwrap_or(look::WHITE);
             // In the colour of the letters before it on the line, as it will be once committed; in a picture made
             // smaller than the desktop that is lighter than their ink, which then is as strong as it goes.
             let ink = ink_beside(&ground, c, back).map(|p| if by.0 < 1.0 { full(p, back) } else { p }).unwrap_or(ink_on(back));
-            canvas.text_as_pictured(wic, [a.0 as f32, a.1 as f32, z.0 as f32, z.1 as f32], (wide, high as u32), by, (text, font), (ink, back));
+            let size = (dx + wide, dy + high as u32);
+            canvas.text_as_pictured(wic, [from.0 as f32, from.1 as f32, to.0 as f32, to.1 as f32], (size, (dx as f32, dy as f32)), by, (text, font), (ink, back));
             let r = RECT { left: near(a.0), top: near(a.1), right: near(z.0), bottom: near(z.1) };
             canvas.fill(RECT { top: r.bottom - under.ceil() as i32, ..r }, colour, 1.0);
             Some(r)
@@ -596,6 +610,14 @@ mod tests {
         assert_eq!(ground_beside([100, 10, 101, 38], (1.0, 1.0)), (103, 11));
         assert_eq!(ground_beside([100, 10, 101, 38], (0.345, 0.345)), (107, 13));
         assert_eq!(ground_beside([100, 10, 101, 38], (2.0, 0.0)), (103, 110), "never more than the desktop's own, never less than one");
+        // Drawn from the edge of one of the picture's pixels: at a third of the desktop's size those begin every
+        // 2.88 desktop pixels from the part's corner (172 is in the one from 170.03), at its size on every one.
+        assert_eq!(grid_start(172, 0, 0.347), 170);
+        assert_eq!(grid_start(1172, 1000, 0.347), 1170);
+        assert_eq!(grid_start(172, 0, 1.0), 172);
+        assert_eq!(grid_start(172, 0, 0.5), 172);
+        assert_eq!(grid_start(173, 0, 0.5), 172);
+        assert_eq!(grid_start(-5, 0, 0.5), -6, "left of the part: still at or before it");
         // Letters in a picture made smaller: as strong as they go, the same way from the ground.
         let white = (255, 255, 255);
         assert_eq!(full((90, 90, 90), white), (0, 0, 0));

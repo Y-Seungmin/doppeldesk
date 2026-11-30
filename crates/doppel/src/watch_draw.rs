@@ -605,27 +605,28 @@ impl Canvas {
     }
 
     /// `s` in `font` (its size in pixels of the agent desktop), ink `c` on `back`, as the picture of the agent
-    /// desktop would show it there in an app that sets it so: drawn on `w` x `h` pixels of the agent desktop, made
-    /// as small as the guest makes its picture (`by`, across and down: WIC's Fant where that is smaller, as
-    /// capture.rs does), then stretched onto `over` (left, top, right, bottom: window pixels) as the picture is
-    /// (`picture`). Its letters come out as large, as dark and as soft as the app's own beside them, at any size
-    /// the picture is shown in. False when it could not be drawn.
-    pub fn text_as_pictured(&self, wic: &IWICImagingFactory, over: [f32; 4], (w, h): (u32, u32), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> bool {
+    /// desktop would show it there in an app that sets it so: drawn `at` (across, down) on `w` x `h` pixels of the
+    /// agent desktop, made as small as the guest makes its picture (`by`, across and down: WIC's Fant where that is
+    /// smaller, as capture.rs does), then stretched onto `over` (left, top, right, bottom: window pixels) as the
+    /// picture is (`picture`). Its letters come out as large, as dark and as soft as the app's own beside them, at
+    /// any size the picture is shown in (the more so where the `w` x `h` begin on one of the picture's pixels).
+    /// False when it could not be drawn.
+    pub fn text_as_pictured(&self, wic: &IWICImagingFactory, over: [f32; 4], ((w, h), at): ((u32, u32), (f32, f32)), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> bool {
         let Some(t) = &self.target else { return false };
         // (A line of an app is never as large as this: nothing larger is made.)
         if !(1..=4096).contains(&w) || !(1..=512).contains(&h) || !over.iter().chain([&(by.0 as f32), &(by.1 as f32)]).all(|v| v.is_finite()) {
             return false;
         }
-        let Ok((pixels, sw, sh)) = self.pictured(wic, (w, h), by, (s, font), (c, back)) else { return false };
-        // Opaque: it was drawn on the ground.
-        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
+        let Ok((pixels, sw, sh)) = self.pictured(wic, ((w, h), at), by, (s, font), (c, back)) else { return false };
+        // Opaque where it was drawn on the ground, see-through before it.
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
         let Ok(bitmap) = (unsafe { t.CreateBitmap(D2D_SIZE_U { width: sw, height: sh }, Some(pixels.as_ptr().cast()), sw * 4, &props) }) else { return false };
         unsafe { t.DrawBitmap(&bitmap, Some(&D2D_RECT_F { left: over[0], top: over[1], right: over[2], bottom: over[3] }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
         true
     }
 
     /// The pixels of `text_as_pictured` (BGRA, top-down) as the picture has them, and how wide and high that is.
-    fn pictured(&self, wic: &IWICImagingFactory, (w, h): (u32, u32), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> windows::core::Result<(Vec<u8>, u32, u32)> {
+    fn pictured(&self, wic: &IWICImagingFactory, ((w, h), at): ((u32, u32), (f32, f32)), by: (f64, f64), (s, font): (&str, Font), (c, back): (Rgb, Rgb)) -> windows::core::Result<(Vec<u8>, u32, u32)> {
         unsafe {
             let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -640,11 +641,15 @@ impl Canvas {
                 let d = self.dw.CreateRenderingParams()?;
                 app.SetTextRenderingParams(&self.dw.CreateCustomRenderingParams(d.GetGamma(), d.GetEnhancedContrast(), d.GetClearTypeLevel(), d.GetPixelGeometry(), DWRITE_RENDERING_MODE_GDI_CLASSIC)?);
             }
-            let layout = self.layout(s, Font { size: font.size / self.scale, ..font }, w as f32, h as f32, false).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let layout = self.layout(s, Font { size: font.size / self.scale, ..font }, w as f32 - at.0, h as f32 - at.1, false).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             let ink = app.CreateSolidColorBrush(&colour(c, 1.0), None)?;
+            let ground = app.CreateSolidColorBrush(&colour(back, 1.0), None)?;
             app.BeginDraw();
-            app.Clear(Some(&colour(back, 1.0)));
-            app.DrawTextLayout(Vector2 { X: 0.0, Y: 0.0 }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            // On the ground from `at` on; before it (left of the caret, above its line) nothing: what the picture has
+            // there (the end of the letter before, the line above) shows through.
+            app.Clear(Some(&colour(back, 0.0)));
+            app.FillRectangle(&D2D_RECT_F { left: at.0, top: at.1, right: w as f32, bottom: h as f32 }, &ground);
+            app.DrawTextLayout(Vector2 { X: at.0, Y: at.1 }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             app.EndDraw(None, None)?;
             let (sw, sh) = (((w as f64 * by.0).round() as u32).clamp(1, w), ((h as f64 * by.1).round() as u32).clamp(1, h));
             let source: IWICBitmapSource = if (sw, sh) == (w, h) {
@@ -753,17 +758,23 @@ mod tests {
         let (white, black) = ((255, 255, 255), (0, 0, 0));
         let darkest = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| p[0].min(p[1]).min(p[2])).min().unwrap();
         // As large as the desktop has it: as the app draws it, letters as dark as their ink.
-        let (px, sw, sh) = canvas.pictured(&wic, (w, 28), (1.0, 1.0), ("안녕", font), (black, white)).unwrap();
+        let (px, sw, sh) = canvas.pictured(&wic, ((w, 28), (0.0, 0.0)), (1.0, 1.0), ("안녕", font), (black, white)).unwrap();
         assert_eq!((sw, sh, px.len()), (w, 28, w as usize * 28 * 4));
         assert!(darkest(&px) < 40, "{}", darkest(&px));
         assert_eq!(&px[..4], &[255, 255, 255, 255], "the ground at its corner");
         // In a picture of half its size (the guest's, of a large desktop): half as wide and high, and as soft as
         // that picture's letters (strokes thinner than its pixels: none as dark).
-        let (half, hw, hh) = canvas.pictured(&wic, (w, 28), (0.5, 0.5), ("안녕", font), (black, white)).unwrap();
+        let (half, hw, hh) = canvas.pictured(&wic, ((w, 28), (0.0, 0.0)), (0.5, 0.5), ("안녕", font), (black, white)).unwrap();
         assert_eq!((hw, hh), ((w as f64 / 2.0).round() as u32, 14));
         assert!(darkest(&half) > darkest(&px), "{} {}", darkest(&half), darkest(&px));
         // Never smaller than a pixel.
-        assert_eq!(canvas.pictured(&wic, (w, 28), (0.0001, 0.0001), ("안녕", font), (black, white)).unwrap().1, 1);
+        assert_eq!(canvas.pictured(&wic, ((w, 28), (0.0, 0.0)), (0.0001, 0.0001), ("안녕", font), (black, white)).unwrap().1, 1);
+        // Drawn further in: the letters begin there, and the columns before it are see-through (the picture's own
+        // pixels there show: the end of the letter before the caret).
+        let (moved, _, _) = canvas.pictured(&wic, ((w + 3, 28), (3.0, 0.0)), (1.0, 1.0), ("안녕", font), (black, white)).unwrap();
+        let ink_from = |px: &[u8], width: u32| px.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] == 255 && p[0] < 128).map(|(i, _)| i as u32 % width).min().unwrap();
+        assert_eq!(ink_from(&moved, w + 3), ink_from(&px, w) + 3);
+        assert_eq!((&moved[..4], &moved[3 * 4..4 * 4]), (&[0, 0, 0, 0][..], &[255, 255, 255, 255][..]));
     }
 
     #[test]
