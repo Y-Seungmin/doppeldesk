@@ -182,22 +182,36 @@ fn fill(menu: HMENU, items: &[Item], entries: &mut Vec<Box<Entry>>) {
         let mut name: Vec<u16> = item.name().encode_utf16().collect();
         let cch = name.len() as u32;
         name.push(0);
-        let mut entry = Box::new(Entry { msaa: MSAAMENUINFO { dwMSAASignature: MSAA_MENU_SIG as u32, cchWText: cch, pszWText: PWSTR::null() }, name, item: item.clone() });
+        entries.push(Box::new(Entry { msaa: MSAAMENUINFO { dwMSAASignature: MSAA_MENU_SIG as u32, cchWText: cch, pszWText: PWSTR::null() }, name, item: item.clone() }));
+        // The address the menu keeps is taken once the entry is in the list: its box is not moved after that (the
+        // list growing copies its boxes' pointers, not what they point at), so that address stays the entry's.
+        let entry = entries.last_mut().expect("just put in");
         entry.msaa.pszWText = PWSTR(entry.name.as_mut_ptr());
-        let id = match item {
+        let data = &**entry as *const Entry;
+        let sub = match item {
             Item::Cmd { more, .. } if !more.is_empty() => {
-                let Ok(sub) = (unsafe { CreatePopupMenu() }) else { continue };
+                let Ok(sub) = (unsafe { CreatePopupMenu() }) else {
+                    entries.pop();
+                    continue;
+                };
                 fill(sub, more, entries);
-                sub.0 as usize
+                Some(sub)
             }
-            Item::Session { id, .. } | Item::Cmd { id, .. } => *id,
+            _ => None,
+        };
+        let id = match (sub, item) {
+            (Some(sub), _) => sub.0 as usize,
+            (None, Item::Session { id, .. } | Item::Cmd { id, .. }) => *id,
             _ => 0,
         };
         // With MF_OWNERDRAW the last argument is the item's data (dwItemData), not a text.
-        unsafe {
-            let _ = AppendMenuW(menu, item.flags(), id, PCWSTR(&*entry as *const Entry as *const u16));
+        let added = unsafe { AppendMenuW(menu, item.flags(), id, PCWSTR(data as *const u16)) };
+        // A submenu not put into the menu is not destroyed with it.
+        if added.is_err()
+            && let Some(sub) = sub
+        {
+            let _ = unsafe { DestroyMenu(sub) };
         }
-        entries.push(entry);
     }
 }
 
@@ -385,6 +399,7 @@ fn picture_in(items: &[Item], hot: Option<usize>, k: f32, look: &Colours) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemInfoW, MENUITEMINFOW, MIIM_DATA, MIIM_SUBMENU};
 
     fn language() -> Item {
         match Item::cmd(5, None, "Language") {
@@ -413,8 +428,20 @@ mod tests {
         let menu = unsafe { CreatePopupMenu() }.unwrap();
         let mut entries = Vec::new();
         fill(menu, &[Item::Heading("Sessions".into()), Item::cmd(1, None, "Open the viewer"), language()], &mut entries);
-        // The submenu's item is kept too, before the line that opens it.
+        // The submenu's item is kept too.
         assert_eq!(entries.len(), 4);
+        // The data the menu keeps for each item, its submenu's too, is the address of an entry in the list.
+        let data = |m: HMENU, at: u32| {
+            let mut info = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_DATA | MIIM_SUBMENU, ..Default::default() };
+            unsafe { GetMenuItemInfoW(m, at, true, &mut info) }.unwrap();
+            (info.dwItemData, info.hSubMenu)
+        };
+        let (_, sub) = data(menu, 2);
+        let mut kept: Vec<usize> = (0..3).map(|at| data(menu, at).0).chain([data(sub, 0).0]).collect();
+        let mut theirs: Vec<usize> = entries.iter().map(|e| &**e as *const Entry as usize).collect();
+        kept.sort();
+        theirs.sort();
+        assert_eq!(kept, theirs);
         for e in &entries {
             assert_eq!(e.msaa.dwMSAASignature, 0xAA0D_F00D);
             let text = unsafe { std::slice::from_raw_parts(e.msaa.pszWText.0, e.msaa.cchWText as usize + 1) };
