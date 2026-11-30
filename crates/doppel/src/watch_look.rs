@@ -428,18 +428,8 @@ pub fn sheet(c: &mut Canvas, k: f32, at: &SheetAt, s: Sheet, slot: usize) {
 /// right, bottom) and the part the picture shows (`view`: x, y, w, h). Not drawn where the picture has no room
 /// for it.
 pub fn minimap(c: &Canvas, k: f32, at: RECT, desk: (f64, f64), view: [f64; 4], windows: &[[i32; 4]], colour: Rgb) {
-    if !(desk.0 >= 1.0 && desk.1 >= 1.0) {
-        return;
-    }
-    // As large as fits in 168 x 126, the desktop's shape kept.
-    let s = (168.0 * k as f64 / desk.0).min(126.0 * k as f64 / desk.1);
-    let (w, h) = (((desk.0 * s) as i32).max(1), ((desk.1 * s) as i32).max(1));
-    let gap = px(k, 12.0) + line(k, 1.0) as i32;
-    let map = RECT { left: at.right - gap - w, top: at.bottom - gap - h, right: at.right - gap, bottom: at.bottom - gap };
+    let Some((map, s)) = minimap_place(k, at, desk) else { return };
     let chip_h = px(k, 22.0);
-    if map.left < at.left + gap || map.top - px(k, 9.0) - chip_h < at.top + gap {
-        return;
-    }
     let near = |v: f64| v.clamp(-100_000.0, 100_000.0) as i32;
     let place = |r: [f64; 4]| RECT { left: map.left + near(r[0] * s), top: map.top + near(r[1] * s), right: map.left + near(r[2] * s), bottom: map.top + near(r[3] * s) };
     c.fill_round(map, px(k, 6.0) as f32, (0x0d, 0x15, 0x20), 0.8);
@@ -464,6 +454,25 @@ pub fn minimap(c: &Canvas, k: f32, at: RECT, desk: (f64, f64), view: [f64; 4], w
     c.fill_round(chip, px(k, 5.0) as f32, (0x1e, 0x1e, 0x20), 0.9);
     c.frame_round(chip, px(k, 5.0) as f32, line(k, 1.0), EDGE, 1.0);
     c.text(chip, &zoom, font, (0xdd, 0xdd, 0xdd), true);
+}
+
+/// Where `minimap` draws the map over a picture at `at` of a desktop `desk` large, and its scale: as large as fits
+/// in 168 x 126, the desktop's shape kept, in the bottom right corner. None where it and its chip do not fit.
+fn minimap_place(k: f32, at: RECT, desk: (f64, f64)) -> Option<(RECT, f64)> {
+    if !(desk.0 >= 1.0 && desk.1 >= 1.0) {
+        return None;
+    }
+    let s = (168.0 * k as f64 / desk.0).min(126.0 * k as f64 / desk.1);
+    let (w, h) = (((desk.0 * s) as i32).max(1), ((desk.1 * s) as i32).max(1));
+    let gap = px(k, 12.0) + line(k, 1.0) as i32;
+    let map = RECT { left: at.right - gap - w, top: at.bottom - gap - h, right: at.right - gap, bottom: at.bottom - gap };
+    (map.left >= at.left + gap && map.top - px(k, 9.0) - px(k, 22.0) >= at.top + gap).then_some((map, s))
+}
+
+/// What the map and the chip above it take of the picture (as wide as the map), for what is to stay clear of
+/// them; None where no map is drawn.
+pub fn minimap_at(k: f32, at: RECT, desk: (f64, f64)) -> Option<RECT> {
+    minimap_place(k, at, desk).map(|(map, _)| RECT { top: map.top - px(k, 9.0) - px(k, 22.0), ..map })
 }
 
 /// What the status line says: a dot in `dot` and a word for the state in `ink`, what happened last (`act`), a

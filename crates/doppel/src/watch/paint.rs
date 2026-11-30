@@ -89,6 +89,10 @@ pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
         (None, _) => (look::DIM, look::FG, W::Idle.s(), String::new()),
         _ if s.lost.is_some() => (look::AMBER, look::AMBER, W::Lost.s(), W::LostSaid.s().to_string()),
         _ if s.ctl.on && !s.ctl.say.acked => (agent, agent, W::TakingOver.s(), W::TakingOverSaid.s().to_string()),
+        // What the IME composes, where the agent desktop tells no caret and nothing was pressed: said here.
+        (Some((_, _, live)), _) if s.ctl.on && !s.ime.text.is_empty() && ime::place(live.caret, s.ime.pressed) == ime::Place::Status => {
+            (agent, agent, W::InControl.s(), format!("{} · {}", W::InControlSaid.s(), W::Composing.with(&[("text", &s.ime.text)])))
+        }
         _ if s.ctl.on => (agent, agent, W::InControl.s(), W::InControlSaid.s().to_string()),
         _ if asking.is_some() => (agent, agent, W::Asking.s(), W::AskingSaid.with(&[("reason", asking.and_then(|h| h.reason.as_deref()).unwrap_or(W::NoReason.s()))])),
         _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, W::OtherWindowInControl.s(), W::AgentPaused.s().to_string()),
@@ -395,10 +399,16 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
             let size = 0.4 + 1.2 * gone;
             canvas.ring(map((rx, ry)), 19.0 * k * size, 2.0 * k * size, colour, 0.9 * (1.0 - gone));
         }
+        // What the person's IME is composing (only while this window's control is confirmed): at the caret of
+        // the agent desktop, else beside the last press. Under the pointer.
+        if in_control && !s.ime.text.is_empty() {
+            ime::draw(&canvas, k, &s.ime.text, ime::place(live.caret, s.ime.pressed), &spot, &|p| ime::ground_at(f, part, p), colour);
+        }
         if s.to.is_some() {
             let (x, y) = map(pointer_now(s, now));
             draw_pointer(&canvas, k, x, y, colour, darker(colour), 1.0);
-            draw_tag(&canvas, k, x, y, &s.agent.0, (colour, look::mix(look::WHITE, dimmed(look::WHITE), dim)), pr);
+            let map = (filmed && s.mv.map.level(now) > 0.0).then(|| look::minimap_at(k, pr, (desk_px.0 as f64, desk_px.1 as f64))).flatten();
+            draw_tag(&canvas, k, (x, y), &s.agent.0, (colour, look::mix(look::WHITE, dimmed(look::WHITE), dim)), pr, map);
         }
         canvas.unclip();
         // Zoomed in: where on the desktop that is, and how much (it comes up softly, and goes so).
@@ -567,19 +577,24 @@ fn draw_lock(canvas: &Canvas, k: f32, target: RECT, colour: Rgb, at: Instant, cl
     }
 }
 
-/// The agent's name in a small coloured tag below and right of the pointer, kept inside the picture.
-fn draw_tag(canvas: &Canvas, k: f32, x: i32, y: i32, name: &str, (colour, ink): (Rgb, Rgb), inside: RECT) {
-    let (w, h) = (canvas.width(name, TAG) + px(k, 14.0), px(k, 18.5));
-    let (mut left, mut top) = (x + px(k, 16.0), y + px(k, 20.0));
-    if left + w > inside.right {
-        left = x - w - px(k, 4.0);
-    }
-    if top + h > inside.bottom {
-        top = y - h - px(k, 4.0);
-    }
-    let r = RECT { left, top, right: left + w, bottom: top + h };
+/// The agent's name in a small coloured tag below and right of the pointer, kept inside the picture and off the
+/// map of a zoomed-in desktop (`clear`, drawn over it later).
+fn draw_tag(canvas: &Canvas, k: f32, at: (i32, i32), name: &str, (colour, ink): (Rgb, Rgb), inside: RECT, clear: Option<RECT>) {
+    let r = tag_at(at, (canvas.width(name, TAG) + px(k, 14.0), px(k, 18.5)), k, inside, clear);
     canvas.fill_round(r, px(k, 5.0) as f32, colour, 1.0);
     canvas.text(r, name, TAG, ink, true);
+}
+
+/// Where the tag `size` large goes for the pointer at `at`: below and right of it, left of it at the picture's
+/// right edge and above it at its bottom; where that meets `clear`, the first of left, above, or both that does not.
+fn tag_at(at: (i32, i32), (w, h): (i32, i32), k: f32, inside: RECT, clear: Option<RECT>) -> RECT {
+    let (right, left) = (at.0 + px(k, 16.0), at.0 - w - px(k, 4.0));
+    let (below, above) = (at.1 + px(k, 20.0), at.1 - h - px(k, 4.0));
+    let place = |x: i32, y: i32| RECT { left: x, top: y, right: x + w, bottom: y + h };
+    let meets = |r: &RECT| clear.is_some_and(|c| r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom);
+    let x = if right + w > inside.right { left } else { right };
+    let y = if below + h > inside.bottom { above } else { below };
+    [(x, y), (left, y), (x, above), (left, above)].into_iter().map(|(x, y)| place(x, y)).find(|r| !meets(r)).unwrap_or(place(x, y))
 }
 
 /// An arrow whose tip is at (x, y).
@@ -615,6 +630,27 @@ mod tests {
         assert!(!control_bar(&ctl, now + CONTROL_BAR));
         ctl.on = false;
         assert!(!control_bar(&ctl, now));
+    }
+
+    #[test]
+    fn the_name_tag_keeps_off_the_map_of_a_zoomed_in_desktop() {
+        let pic = RECT { left: 0, top: 0, right: 1000, bottom: 700 };
+        let tag = |at, clear| tag_at(at, (90, 18), 1.0, pic, clear);
+        // Below and right; at the right edge left of the pointer; at the bottom above it.
+        assert_eq!(tag((100, 100), None), RECT { left: 116, top: 120, right: 206, bottom: 138 });
+        assert_eq!(tag((950, 100), None).left, 950 - 90 - 4);
+        assert_eq!(tag((100, 690), None).top, 690 - 18 - 4);
+        // The map and its chip in the bottom right corner: the tag goes left of the pointer, else above it.
+        let map = look::minimap_at(1.0, pic, (1920.0, 1200.0)).unwrap();
+        assert!(map.right <= pic.right && map.bottom <= pic.bottom && map.top < map.bottom);
+        let (near, low) = ((map.left - 30, map.top + 20), (map.left - 10, map.bottom - 5));
+        let meets = |r: RECT| r.left < map.right && map.left < r.right && r.top < map.bottom && map.top < r.bottom;
+        assert!(meets(tag(near, None)), "without the map it would lie on it");
+        assert!(!meets(tag(near, Some(map))) && tag(near, Some(map)).right <= near.0);
+        // Low beside it: no room below, and above on the right would meet it too: left and above.
+        assert!(meets(tag(low, None)) && !meets(tag(low, Some(map))) && tag(low, Some(map)).bottom <= low.1);
+        // A picture too small for the map: none.
+        assert_eq!(look::minimap_at(1.0, RECT { left: 0, top: 0, right: 150, bottom: 100 }, (1920.0, 1200.0)), None);
     }
 
     #[test]

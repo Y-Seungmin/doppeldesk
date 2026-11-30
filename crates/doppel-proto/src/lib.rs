@@ -360,6 +360,10 @@ pub struct Live {
     /// none of them is (the hidden desktop draws no wallpaper): there a window viewer may draw its own backdrop.
     #[serde(default, skip_serializing_if = "is_false")]
     pub composed: bool,
+    /// Where the caret of the window in front is (left, top, right, bottom, agent desktop pixels), while a person
+    /// has control: a window viewer draws what the person's IME is composing there. Only the place, never text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<[i32; 4]>,
 }
 
 /// A window in the picture: the part of its frame that is on the screen (left, top, right, bottom), a number

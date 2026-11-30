@@ -55,6 +55,15 @@ fn pace(held: bool, pictured: bool) -> (Duration, Duration) {
     }
 }
 
+/// How often the caret of the window in front is asked for while a person has control (`caret::find`: for a
+/// browser that is a call into its process).
+const CARET_EVERY: Duration = Duration::from_millis(100);
+
+/// Whether the caret is to be asked for again at `now`, last asked at `last`: only while a person has control.
+fn caret_due(held: bool, last: Option<Instant>, now: Instant) -> bool {
+    held && last.is_none_or(|t| now.saturating_duration_since(t) >= CARET_EVERY)
+}
+
 const JPEG_QUALITY: u8 = 82;
 /// Frame pictures kept on disk (`live_file`).
 const KEEP_FRAMES: u64 = 3;
@@ -159,6 +168,8 @@ struct Viewer {
     last_hash: u64,
     frame: u64,
     meta: Live,
+    /// The caret of the window in front, and when it was asked for (window viewers, while a person has control).
+    caret: (Option<Instant>, Option<[i32; 4]>),
 }
 
 /// Whether the minimized windows are told by themselves, in the meta of the frame on show: only when the picture
@@ -211,6 +222,15 @@ impl Viewer {
         // Looked at as often as the screen: a window that was minimized or brought back is told with the frame
         // that shows it (below).
         let minimized = if v.jpeg { crate::windows_list::minimized() } else { Vec::new() };
+        // Where the person's typing goes, for a window viewer to draw their IME's composition there; told with the
+        // frame it belongs to (a caret that moved makes a new one).
+        let held = v.jpeg && HELD.load(Ordering::Relaxed);
+        if caret_due(held, self.caret.0, now) {
+            self.caret = (Some(now), crate::caret::find());
+        } else if !held {
+            self.caret = (None, None);
+        }
+        let caret = self.caret.1;
         let Ok((sw, sh, px, windows)) = capture::grab_screen_for_viewers(hidden) else { return true };
         let windows = if v.jpeg { windows } else { Vec::new() };
         // The part asked for, as far as it is on the screen; none of it is: the whole screen.
@@ -221,7 +241,7 @@ impl Viewer {
         };
         let (w, h) = sixel::fit(pw, ph, v.width.max(64), v.height.max(64));
         let mut hasher = DefaultHasher::new();
-        (w, h, v.jpeg, crop, sw, sh).hash(&mut hasher); // the desktop's size is in the meta, with or without a new picture
+        (w, h, v.jpeg, crop, sw, sh, caret).hash(&mut hasher); // the desktop's size is in the meta, with or without a new picture
         if v.jpeg {
             px.hash(&mut hasher);
         }
@@ -255,7 +275,7 @@ impl Viewer {
             let _ = std::fs::remove_file(dir.join(live_file(old, self.jpeg)));
         }
         let session = crate::SESSION.load(std::sync::atomic::Ordering::Relaxed);
-        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized, windows, crop, composed: hidden && v.jpeg };
+        self.meta = Live { frame: self.frame, width: w, height: h, screen_width: sw, screen_height: sh, jpeg: v.jpeg, action, session, minimized, windows, crop, composed: hidden && v.jpeg, caret };
         // Only an announced frame is done. If announcing failed, the picture on disk is already the new one: forget
         // every hash, so whatever the screen shows next (even the old picture again) is written and announced.
         self.last_hash = if self.write_meta(dir) { hash } else { 0 };
@@ -340,6 +360,15 @@ mod tests {
         assert_eq!(pace(true, false), (ms(33), ms(2)));
         // The round took a picture, however fast: the next round starts at once.
         assert_eq!(pace(true, true), (ms(33), ms(0)));
+    }
+
+    #[test]
+    fn the_caret_is_asked_for_only_while_a_person_has_control_and_not_more_than_ten_times_a_second() {
+        let t = Instant::now();
+        assert!(!caret_due(false, None, t), "nobody has control");
+        assert!(caret_due(true, None, t), "control taken: at once");
+        assert!(!caret_due(true, Some(t), t + Duration::from_millis(99)));
+        assert!(caret_due(true, Some(t), t + CARET_EVERY));
     }
 
     #[test]

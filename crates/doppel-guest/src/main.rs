@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod caret;
 mod changes;
 mod effects;
 mod clipboard;

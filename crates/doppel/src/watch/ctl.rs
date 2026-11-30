@@ -429,6 +429,7 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let second = again && second_press(s.ctl.clicked.take(), button, on);
             s.ctl.clicked = None;
             if let Some(at) = to_agent(s, x, y) {
+                s.ime.pressed = Some(at); // the composition goes beside it where the caret is not told
                 s.ctl.press = Some((button, at, (x, y), second, None));
                 s.ctl.grip = pointer_shape(Some(at), s.ctl.say.over);
                 s.ctl.press_on = on;

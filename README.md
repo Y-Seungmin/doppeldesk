@@ -90,7 +90,10 @@ the agent waits until you hand back, with Ctrl+] after taking control or with th
 was nothing to do. If the window is closed while you are in control, the agent gets its turn back after 5 seconds
 (a request of its stays open). One viewer has control at a time: a second window or terminal that tries is told so
 and stays watching. What you type while in control is not kept: not in the files the viewers read, not in the
-status line. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
+status line. Text you compose with an IME (Korean, Japanese, Chinese) shows on the picture where the agent's text box
+has its caret, as high as the caret and underlined, and is typed on the agent desktop only when the IME commits it.
+A program that does not tell where its caret is (WPF) gets it beside where you last clicked, or on the status line
+while nothing was clicked yet; doppeldesk does not place the IME's own candidate list (Hanja). The agent cannot stop the session (`session_stop`) while you are in control or while it waits
 for you; closing the agent's own program still ends its desktop.
 
 While no session is open, the window says what will appear there and whether Claude Code and Codex have doppeldesk
@@ -206,6 +209,7 @@ scripts/view_frames.py   the viewer's frames, without a terminal
 scripts/view_control.py  control from doppel view, run inside a pseudo console (ConPTY)
 scripts/watch_control.py control from the doppel watch window
 scripts/handoff.py       the agent and the person taking turns (hand_off, hold, hand-back), with a stand-in viewer
+scripts/caret.py         the caret told to a window viewer while a person has control (WinForms, Edge)
 scripts/tray.py          the tray icon: its menu, a click opening the viewer, quitting
 scripts/viewers_both.py  several viewers of both kinds on one session
 scripts/mcp_dialog.py    a Save As dialog driven through MCP

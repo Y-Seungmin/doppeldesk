@@ -40,6 +40,7 @@ use windows::core::{HSTRING, w};
 
 // The parts that work on this window's State: each sees what is here (`use super::*`).
 mod ctl;
+mod ime;
 mod log;
 mod map;
 mod paint;
@@ -65,7 +66,7 @@ use crate::watch_set::{self as set, Backdrop};
 use doppel_proto::{Action, Button, DragPart};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    CS_DBLCLKS, WM_CAPTURECHANGED, WM_CHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -314,6 +315,8 @@ struct State {
     /// The folders of the sessions found that run (`tray::running`, as the tray lists them), looked at with each
     /// beat: the agents told apart are these. (Whether a session comes on screen is looked at then, `sessions::comes_on`.)
     running: Vec<PathBuf>,
+    /// What the person's IME is composing while they have control, and where they last pressed.
+    ime: ime::Ime,
     /// What is on its way in the window.
     mv: Motion,
     wic: IWICImagingFactory,
@@ -468,6 +471,7 @@ pub fn run() -> Result<(), String> {
                     _ => set::PLAIN,
                 },
                 backdrop,
+                ime: Default::default(),
                 mv: Motion::new(now, wall.shows(), camera),
                 wall,
                 sheet: None,
@@ -578,7 +582,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_TIMER | WM_FILES_CHANGED => {
-                let (changed, moving) = STATE.with_borrow_mut(|s| s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()))).unwrap_or((false, false)));
+                let (changed, moving, given_up) = STATE.with_borrow_mut(|s| {
+                    s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()), s.ime.settle(s.ctl.on && s.ctl.say.acked))).unwrap_or((false, false, false))
+                });
+                // A composition of a control that ended: the IME gives it up too (it answers at once, so not
+                // while the state is in use).
+                if given_up {
+                    ime::cancel(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 if moving {
                     SetTimer(Some(hwnd), TIMER_MOVING, 15, None);
                 }
@@ -662,6 +674,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     None => DefWindowProcW(hwnd, msg, wp, lp),
                 }
+            }
+            // The IME shows no box of its own here: what it composes is drawn on the picture (`ime`).
+            WM_IME_SETCONTEXT => DefWindowProcW(hwnd, msg, wp, ime::no_box(lp)),
+            WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+                // (Not while the state is in use: then the next one says what is composed.)
+                STATE.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut()
+                        && let Some(s) = s.as_mut()
+                    {
+                        let now = (msg == WM_IME_COMPOSITION && ime::carries(lp)).then(|| ime::composing(hwnd));
+                        if s.ime.composed(now, s.ctl.on && s.ctl.say.acked) {
+                            settle(s, Instant::now());
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                });
+                // What it commits still comes as WM_IME_CHAR (`ctl::input`).
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_CAPTURECHANGED => {
                 // Not while this window's own handling of a press or a release takes or lets go of the mouse

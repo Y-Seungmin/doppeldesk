@@ -85,7 +85,10 @@ Codex, Gemini, Antigravity, OpenCode, Hermes, Cursor는 제 색이 있고(Antigr
 화면 위 띠에 필요한 것이 나오고, 트레이에 알림이 뜨며, 에이전트는 사용자가 돌려줄 때까지 기다립니다. 조작을 잡은 뒤 Ctrl+]로
 돌려주거나, 할 일이 없었다면 "다 했음" 버튼으로 돌려줍니다. 조작하는 중에 창을 닫으면 5초 뒤 에이전트가 차례를 돌려받습니다
 (에이전트의 요청은 열린 채 남음). 조작은 한 번에 보기 창 하나만 가집니다: 두 번째 창이나 터미널이 잡으려 하면 그렇다고
-듣고 지켜보기로 남습니다. 조작하는 동안 친 것은 남지 않습니다: 보기 창이 읽는 파일에도, 상태 줄에도 없습니다. 사용자가
+듣고 지켜보기로 남습니다. 조작하는 동안 친 것은 남지 않습니다: 보기 창이 읽는 파일에도, 상태 줄에도 없습니다. IME로
+조합하는 글자(한글·일본어·중국어)는 에이전트 입력칸의 캐럿 자리에 캐럿 높이로, 밑줄을 그어 화면 위에 보이고, IME가 확정해야
+에이전트 데스크탑에 입력됩니다. 캐럿 자리를 알려 주지 않는 프로그램(WPF)에서는 마지막으로 누른 곳 옆에, 아직 누른 적이
+없으면 상태 줄에 보입니다. IME 자체의 후보 목록(한자 변환) 자리는 doppeldesk가 정하지 않습니다. 사용자가
 조작하는 동안이나 에이전트가 사용자를 기다리는 동안 에이전트는 세션을 멈출 수 없습니다(`session_stop`). 에이전트 프로그램
 자체를 닫으면 그 데스크탑도 끝납니다.
 
@@ -197,6 +200,7 @@ scripts/view_frames.py   터미널 없이 보는 viewer의 프레임
 scripts/view_control.py  의사 콘솔(ConPTY) 안에서 doppel view로 조작
 scripts/watch_control.py doppel watch 창에서 조작
 scripts/handoff.py       에이전트와 사용자가 차례를 주고받기(hand_off, hold, 돌려주기), 대역 viewer로
+scripts/caret.py         사람이 조작하는 동안 창 보기에 알리는 캐럿 자리(WinForms, Edge)
 scripts/tray.py          트레이 아이콘: 메뉴, 클릭하면 viewer 열기, 끝내기
 scripts/viewers_both.py  한 세션에 두 종류의 viewer 여러 개
 scripts/mcp_dialog.py    MCP로 조작하는 다른 이름으로 저장 대화상자
