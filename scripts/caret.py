@@ -196,11 +196,13 @@ def hung(c, mb, v, n0):
     last = read_json(live).get("frame", 0)
     check("hung: while it does not answer, the frames go on", last - first >= 10, "%d frames in 3 s" % (last - first))
     check("hung: and no caret is told", not any(told), str([t for t in told if t][:3]))
+    # Handed back (a session is not stopped while a person has control), the window still asleep.
+    v.send(hold=False, release=True)
     guest = guest_of(c.p.pid)
     t0 = time.time()
-    c.call("session_stop")
-    gone = guest is not None and ended_within(guest, 10)
-    check("hung: the session ends, its guest with it, while that window still sleeps", gone, "guest %s, %.1f s" % (guest, time.time() - t0))
+    said = c.call("session_stop")[0]["content"][0]["text"]
+    gone = guest is not None and said.startswith("stopped") and ended_within(guest, 10)
+    check("hung: the session ends, its guest with it, while that window still sleeps", gone, "guest %s, %.1f s: %s" % (guest, time.time() - t0, said[:80]))
     return True
 
 

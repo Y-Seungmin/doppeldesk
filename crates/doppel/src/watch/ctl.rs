@@ -271,6 +271,7 @@ fn toggle_control(s: &mut State) {
     } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
         // Only a session on screen that names itself (older helpers do not check where input goes).
         s.ctl.on = true;
+        s.ime.took();
         s.ctl.say.turn(true);
         s.ctl.problem = None;
         s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
@@ -392,6 +393,10 @@ pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // arrow, a space) is handled; left to DefWindowProc it would come back as a WM_CHAR posted behind that key
         // (measured 2026-11-29: "가" then Enter reached the agent desktop as Enter then "가"). Sent as it comes.
         WM_CHAR | WM_IME_CHAR => {
+            // (What the IME commits of a composition begun outside this control stays here.)
+            if msg == WM_IME_CHAR && !s.ime.commits() {
+                return true;
+            }
             if let Some(c) = typed(&mut s.ctl.high, wp.0 as u16) {
                 ctl(s, Action::TypeText { text: c.to_string() });
             }

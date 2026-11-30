@@ -588,17 +588,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.as_mut().map(|s| (tick(s, hwnd), in_motion(s, Instant::now()), s.ime.settle(s.ctl.on && s.ctl.say.acked))).unwrap_or((false, false, false))
                 });
                 // A composition of a control that ended: the IME gives it up too (it answers at once, so not
-                // while the state is in use); told again at the next tick where it did not.
+                // while the state is in use).
                 if given_up {
-                    if ime::cancel(hwnd) {
-                        STATE.with(|s| {
-                            if let Ok(mut s) = s.try_borrow_mut()
-                                && let Some(s) = s.as_mut()
-                            {
-                                s.ime.given_up();
-                            }
-                        });
-                    }
+                    ime::cancel(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 if moving {
@@ -694,7 +686,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         && let Some(s) = s.as_mut()
                     {
                         let now = (msg == WM_IME_COMPOSITION).then(|| ime::composing(hwnd, lp));
-                        if s.ime.composed(now, s.ctl.on && s.ctl.say.acked) {
+                        if s.ime.composed(now, s.ctl.on, s.ctl.on && s.ctl.say.acked) {
                             settle(s, Instant::now());
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }

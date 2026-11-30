@@ -20,7 +20,7 @@ from mcp_tools import FORM, form, wait  # noqa: E402
 u = ctypes.windll.user32
 k32 = ctypes.windll.kernel32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
-WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_IME_CHAR = 0x100, 0x101, 0x102, 0x201, 0x202, 0x286
+WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_IME_CHAR, WM_IME_COMPOSITION = 0x100, 0x101, 0x102, 0x201, 0x202, 0x286, 0x10F
 results = []
 
 
@@ -319,7 +319,9 @@ try:
     for ch in "zqxj ":
         u.PostMessageW(h, WM_CHAR, ord(ch), 1)
     # A syllable the IME composed, and the Enter that committed it (it comes first, the key behind it), then one
-    # more: the agent desktop gets them in that order.
+    # more: the agent desktop gets them in that order. The first after a composition message (its result: a
+    # composition of this control), the second alone.
+    u.PostMessageW(h, WM_IME_COMPOSITION, 0, 0x800)
     u.PostMessageW(h, WM_IME_CHAR, ord("한"), 1); key(h, 0x0D)
     u.PostMessageW(h, WM_IME_CHAR, ord("글"), 1)
     time.sleep(0.5)
@@ -388,8 +390,11 @@ try:
     typer.start()
     typing = wait(lambda: (lambda a: a if a.get("kind") == "type" and a.get("n", 0) > before else None)(told_action()), 5, 0.02)
     check("type_text: the viewers are told that the agent typed", typing, str(told_action()))
-    until = time.time() + 0.8
-    while typer.is_alive() or time.time() < until:
+    while typer.is_alive():
+        told_action()
+        time.sleep(0.02)
+    until = time.time() + 0.8  # and for a while after it returned
+    while time.time() < until:
         told_action()
         time.sleep(0.02)
     typer.join()
