@@ -177,7 +177,7 @@ The hidden desktop also shares your clipboard (it is in your window station): wh
 copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get`,
 `clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
 with `key`) refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
-environment (for Claude Code: `claude mcp add doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows
+environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows
 Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. An app's own copy
 and paste (its menus or buttons) cannot be stopped this way; use the Sandbox when that matters. Input you send
 yourself from `doppel view` is not filtered: it is your clipboard. A fresh profile may go online
@@ -271,7 +271,7 @@ Use with an MCP client: command `doppel.exe`, argument `mcp`. For Claude Code, w
 the look-act-check loop and each backend's limits:
 
 ```
-claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+claude mcp add -s user doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 

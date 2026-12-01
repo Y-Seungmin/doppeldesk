@@ -238,12 +238,8 @@ param(
             throw "checksum mismatch for $(if ($Exe) { Split-Path $Exe -Leaf } else { $main }): the .sha256 file says '$want', the exe is $have. Nothing was installed."
         }
         Write-Host "sha256 ok: $have"
-        # And it is a program for 64-bit Windows, as doppel.exe is: a checksum says only that the file is the one its
-        # .sha256 was made for (a zip has one too). Its headers are read; nothing of it is run.
-        $bytes = [IO.File]::ReadAllBytes($exePath)
-        $pe = if ($bytes.Length -ge 64 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) { [BitConverter]::ToInt32($bytes, 0x3C) } else { -1 }
-        $isExe = $pe -gt 0 -and $pe + 6 -le $bytes.Length -and [BitConverter]::ToUInt32($bytes, $pe) -eq 0x4550 -and [BitConverter]::ToUInt16($bytes, $pe + 4) -eq 0x8664
-        if (-not $isExe) { throw "$(if ($Exe) { Split-Path $Exe -Leaf } else { $main }) is not doppel.exe (not a program for 64-bit Windows); nothing was installed" }
+        # A checksum says only that the file is the one its .sha256 was made for: given with -Exe, the file and its
+        # .sha256 are taken as the person gives them (a file that is not doppel.exe would be installed as it is).
         $from = $work
 
         # The folder and its mark first: from here on the folder is doppeldesk's for a later run, wherever this one

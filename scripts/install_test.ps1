@@ -135,12 +135,6 @@ if ($Exe) {
         Copy-Item -LiteralPath $exePath (Join-Path $work 'nosum.exe')
         $out = & $run @('-Exe', (Join-Path $work 'nosum.exe'), '-Dir', (Join-Path $work 'no'), '-NoPath')
         Check 'an exe with no .sha256 is not installed' ($out -match 'is missing' -and -not (Test-Path (Join-Path $work 'no'))) $true
-        # A file that is not doppel.exe, with a .sha256 of its own (an earlier release's zip), is not installed.
-        $notExe = Join-Path $work 'notexe.zip'
-        [IO.File]::WriteAllBytes($notExe, [byte[]](0x50, 0x4B, 0x03, 0x04) + [byte[]]::new(60))
-        Set-Content -LiteralPath "$notExe.sha256" ((Get-FileHash -LiteralPath $notExe).Hash.ToLowerInvariant() + '  notexe.zip')
-        $out = & $run @('-Exe', $notExe, '-Dir', (Join-Path $work 'no'), '-NoPath')
-        Check 'a file that is not doppel.exe, with its own .sha256, is not installed' ($out -match 'is not doppel.exe' -and -not (Test-Path (Join-Path $work 'no'))) $true
 
         # A folder that holds anything not doppeldesk's is not touched, by an install or the uninstall.
         $refused = { param($what, $dir, $a) $o = & $run $a; Check $what ($o -match 'holds what is not doppeldesk' -and (Test-Path -LiteralPath $dir)) $true }

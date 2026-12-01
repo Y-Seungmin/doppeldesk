@@ -169,7 +169,7 @@ MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
 붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
 붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
 `DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
-`claude mcp add doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows Sandbox에는 자기 클립보드가 있어서
+`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows Sandbox에는 자기 클립보드가 있어서
 (doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
 중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
 프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
@@ -261,7 +261,7 @@ MCP 클라이언트에서 쓰기: 명령 `doppel.exe`, 인자 `mcp`. Claude Code
 가르치는 에이전트 스킬과 함께:
 
 ```
-claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
+claude mcp add -s user doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 

@@ -45,7 +45,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     println!(
         "\nThe first takes away a registration made before (from where the exe was); it says so when there is none.\n\
-         Give the second any settings that registration had again (Claude Code: -e NAME=value, Codex: --env NAME=value)."
+         Give the second any settings that registration had again (Claude Code: -e NAME=value, Codex: --env NAME=value).\n\
+         Registered with Claude Code for one project (without -s user)? That one comes first there: remove it in that\n\
+         project's folder too (claude mcp remove -s local doppeldesk)."
     );
     Ok(())
 }
