@@ -424,6 +424,17 @@ if ($Exe) {
         $lock = [IO.File]::Open((Join-Path $fresh 'THIRD-PARTY-NOTICES.txt'), 'Open', 'Read', 'Read')
         try { $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh) } finally { $lock.Close() }
         Check 'uninstall with another file in use: the mark and PATH stay' ($out -match 'removing the files failed' -and -not (Test-Path (Join-Path $fresh 'doppel.exe')) -and (Test-Path (Join-Path $fresh '.doppeldesk')) -and (& $onKey $fresh)) $true
+        # U5: PATH cannot be changed: only the mark is left, PATH as it was.
+        & $setFaults @{ PATH = '1' }
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        Check 'uninstall where PATH cannot be changed: only the mark is left, and PATH' ($out -match 'changing PATH failed' -and (& $names $fresh) -eq '.doppeldesk' -and (& $onKey $fresh)) $true
+        # U7: the folder cannot be removed: a warning, PATH changed already; an uninstall of the empty folder refuses.
+        & $setFaults @{ DIR = $fresh }
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        $warned = $out -match 'could not be removed' -and (Test-Path -LiteralPath $fresh) -and (& $names $fresh) -eq '' -and -not (& $onKey $fresh)
+        & $setFaults @{}
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh)
+        Check 'the folder cannot be removed: a warning, PATH is changed, and the empty folder is not taken again' ($warned -and $out -match 'not taken for an install') $true
         # A folder where doppel.exe was put by hand (no mark): not taken by an install or the uninstall; with an
         # empty .doppeldesk put in by hand, both take it. One with a .doppeldesk with something in it is the person's.
         $byHand = Join-Path $work 'byhand'
