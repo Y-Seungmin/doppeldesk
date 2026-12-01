@@ -31,10 +31,13 @@ def screensaver():
 def watches():
     """Command lines of doppel watch windows open now (one whose command line cannot be read counts as one: this
     guards your work, so what it cannot tell stops the test). None when the processes could not be listed."""
-    r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                        "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter \"Name='doppel.exe'\" | "
-                        "ForEach-Object { if ($_.CommandLine) { $_.CommandLine } else { '(command line not readable)' } }"],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter \"Name='doppel.exe'\" | "
+                            "ForEach-Object { if ($_.CommandLine) { $_.CommandLine } else { '(command line not readable)' } }"],
+                           capture_output=True, text=True)
+    except OSError:  # PowerShell could not be started
+        return None
     if r.returncode != 0:
         return None
     return [line.strip() for line in r.stdout.splitlines() if runs_watch(line) or "not readable" in line]

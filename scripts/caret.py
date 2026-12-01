@@ -190,16 +190,21 @@ def hung(c, mb, v, n0):
     quiet, ack = control(c, mb, v, n0)
     check("hung: control taken", not ack.get("error") and ack.get("holder") == v.viewer, str(ack))
     live = os.path.join(mb, "live-jpeg.json")
-    first = read_json(live).get("frame", 0)
-    told, n, until = [], n0, time.time() + 3
+    first = read_json(live)
+    metas, n, until = [], n0, time.time() + 3
     while time.time() < until:
         n += 1
         beat(mb, n)
-        told.append(read_json(live).get("caret"))
+        metas.append(read_json(live))
         time.sleep(0.2)
-    last = read_json(live).get("frame", 0)
-    check("hung: while it does not answer, the frames go on", last - first >= 10, "%d frames in 3 s" % (last - first))
-    check("hung: and no caret is told", not any(told), str([t for t in told if t][:3]))
+    last = read_json(live)
+    metas.append(last)
+    # Every read read (one that could not be read is no frame and no caret: it proves nothing).
+    read = all("frame" in m for m in [first] + metas)
+    went = read and last["frame"] - first["frame"] >= 10
+    check("hung: while it does not answer, the frames go on", went, "read %s, frames %s to %s in 3 s" % (read, first.get("frame"), last.get("frame")))
+    told = [m.get("caret") for m in metas if m.get("caret")]
+    check("hung: and no caret is told", read and not told, "read %s, %s" % (read, told[:3]))
     # Handed back (a session is not stopped while a person has control), the window still asleep.
     v.send(hold=False, release=True)
     guest = guest_of(c.p.pid)

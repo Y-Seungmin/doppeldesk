@@ -100,12 +100,13 @@ pub(super) enum Place {
     Status,
 }
 
-/// The caret the agent desktop tells, where the picture shows it (`seen`: the part of the agent desktop it shows,
-/// x, y, w, h); else the last press, where the picture shows that; else the status line. The one place that
+/// The caret the agent desktop tells, where the picture shows it and a letter as high as it right of it (`seen`:
+/// the part of the agent desktop it shows, x, y, w, h; one at the picture's right edge would have its composition
+/// cut there); else the last press, where the picture shows that; else the status line. The one place that
 /// chooses: the drawing and the status line both go by it.
 pub(super) fn place(caret: Option<[i32; 4]>, pressed: Option<(i32, i32)>, seen: [f64; 4]) -> Place {
     let shows = |x: i32, y: i32| (seen[0]..=seen[0] + seen[2]).contains(&(x as f64)) && (seen[1]..=seen[1] + seen[3]).contains(&(y as f64));
-    let caret = caret.filter(|c| c[0] <= c[2] && c[1] < c[3] && shows(c[0], c[1]) && shows(c[2], c[3]));
+    let caret = caret.filter(|c| c[0] <= c[2] && c[1] < c[3] && shows(c[0], c[1]) && shows(c[2].saturating_add(c[3] - c[1]), c[3]));
     match (caret, pressed.filter(|p| shows(p.0, p.1))) {
         (Some(c), _) => Place::Caret(c),
         (None, Some(p)) => Place::Beside(p),
@@ -126,6 +127,11 @@ fn carries(lp: LPARAM, what: IME_COMPOSITION_STRING) -> bool {
 /// What the IME of this window is composing now, asked with every `WM_IME_COMPOSITION` (`lp`): what one does
 /// not carry (one with the cursor's place only) still goes on. None when it could not be read.
 pub(super) fn composing(hwnd: HWND, lp: LPARAM) -> Option<String> {
+    // None of its flags: the composition was given up (Windows' own words for an lParam of 0), whatever reading it
+    // now would give (an IME may answer that there is nothing to read: what is drawn would stay).
+    if lp.0 == 0 {
+        return Some(String::new());
+    }
     // A composition can not be made with messages from outside: a debug build takes one from the environment,
     // for pictures of the window (docs/tools), when it is sent a WM_IME_COMPOSITION that says it carries one.
     #[cfg(debug_assertions)]
@@ -542,12 +548,25 @@ mod tests {
         for off in [[i32::MAX, 10, i32::MAX, 30], [-5, 10, -4, 30], [10, 1070, 11, 1100], [10, 30, 11, 10]] {
             assert_eq!(place(Some(off), None, all), Place::Status, "{off:?}");
         }
-        assert_eq!(place(Some([1919, 1050, 1920, 1080]), None, all), Place::Caret([1919, 1050, 1920, 1080]), "at its very edge");
+        // At the picture's right edge there is no room for what is composed: not there. A letter's room in, there.
+        assert_eq!(place(Some([1919, 1050, 1920, 1080]), None, all), Place::Status, "at its very edge");
+        assert_eq!(place(Some([998, 100, 999, 130]), Some((5, 5)), [0.0, 0.0, 1000.0, 700.0]), Place::Beside((5, 5)), "2 px left");
+        assert_eq!(place(Some([1889, 1050, 1890, 1080]), None, all), Place::Caret([1889, 1050, 1890, 1080]));
         // Zoomed in on the left of the desktop: a caret (and a press) on its right is not on the picture.
         let left = [0.0, 0.0, 800.0, 450.0];
         assert_eq!(place(Some([1500, 300, 1501, 330]), Some((1400, 200)), left), Place::Status);
         assert_eq!(place(Some([1500, 300, 1501, 330]), Some((400, 200)), left), Place::Beside((400, 200)));
         assert_eq!(place(Some([600, 300, 601, 330]), None, left), Place::Caret([600, 300, 601, 330]));
+    }
+
+    #[test]
+    fn a_composition_given_up_is_nothing_composed() {
+        // lParam 0: given up, not read (no window or IME is asked).
+        assert_eq!(composing(HWND::default(), LPARAM(0)), Some(String::new()));
+        let mut ime = Ime::default();
+        ime.started();
+        ime.composed(None, Some("가".into()), true, true);
+        assert!(ime.composed(None, composing(HWND::default(), LPARAM(0)), true, true).1 && ime.text.is_empty());
     }
 
     #[test]
