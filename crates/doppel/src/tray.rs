@@ -394,7 +394,8 @@ fn menu_items(sessions: &[Session], skill: Option<Installed>) -> Vec<Item> {
     items.push(Item::cmd(CMD_WATCH, Some(crate::tray_menu::EYE), W::TrayOpenViewer.s()));
     items.push(checked(CMD_NOTIFY, W::TrayNotify.s(), notify_on()));
     items.push(if autostart_fits() { checked(CMD_AUTOSTART, W::TrayAutostart.s(), autostart_on()) } else { off(W::TrayAutostartTooLong.s()) });
-    // Installed only when chosen here, into Claude Code's folder only, and only where none is there (the user's
+    // Installed only when chosen here, into Claude Code's folder only (~/.claude/skills, wherever a link the person
+    // made on that path leads), and only where none is there (the user's
     // decision, 2026-11-30): another version's line says how to put this one's there. Nothing to do when it is there
     // as this version has it.
     let (value, can) = match skill {

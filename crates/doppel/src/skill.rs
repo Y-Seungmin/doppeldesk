@@ -45,7 +45,8 @@ fn target(dir: &Path) -> PathBuf {
 
 /// Put the skill in DIR/doppeldesk/SKILL.md only when nothing is there by that name (the tray's line, the user's
 /// decision 2026-11-30): a skill that is there, of any version, is left alone, and so is anything else of that name, a
-/// symbolic link (also one that points nowhere) or a folder. Returns the file it made. A write that fails leaves what
+/// symbolic link (also one that points nowhere) or a folder. The folders on the way are taken as the person has them:
+/// a link or junction among them is followed (their own layout). Returns the file it made. A write that fails leaves what
 /// it wrote: not removed by its name (by then that name may be another file's); the tray then says it is not this
 /// version's, and `doppel skill install` writes over it.
 pub fn install_new(dir: &Path) -> Result<PathBuf, String> {
