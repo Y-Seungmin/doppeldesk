@@ -47,6 +47,12 @@ pub(super) fn control_bar(ctl: &Ctl, now: Instant) -> bool {
     ctl.on && ctl.say.acked && ctl.since.is_some_and(|t| now.saturating_duration_since(t) < CONTROL_BAR)
 }
 
+/// Whether that bar is drawn now: not while the person composes (`composing`), whose composition it would cover
+/// where the caret is under it. When it goes away stays as it was (`control_bar`).
+fn bar_drawn(ctl: &Ctl, composing: &str, now: Instant) -> bool {
+    control_bar(ctl, now) && composing.is_empty()
+}
+
 /// What the status line says: the colour of its dot, the colour of its word, the word for the state, what is
 /// said after it, since when that is so (said as how long ago), and a problem to say with it. `held`: the
 /// person has control or is taking it; `composing`: what their IME composes is said.
@@ -471,7 +477,7 @@ pub(super) fn paint(s: &State, hwnd: HWND) -> bool {
             comes(level, &|| look::ask_bar(&canvas, &l, s.agent.1, hold.reason.as_deref().unwrap_or(W::NoReason.s())));
             // Its button is pressed where it is drawn: once the bar has come.
             buttons.done = (level >= 1.0 && done.right > done.left).then(|| (done, hold.clone()));
-        } else if control_bar(&s.ctl, now) {
+        } else if bar_drawn(&s.ctl, &s.ime.text, now) {
             let (ground, edge) = Bar::PLAIN;
             let bar = Bar { lead: Lead::Icon('\u{E946}'), bold: "", text: W::ControlBar.s(), link: W::BackLink.s(), ground, edge };
             buttons.back = look::info_bar(&canvas, &l, &bar).1;
@@ -653,6 +659,17 @@ mod tests {
         assert!(!control_bar(&ctl, now + CONTROL_BAR));
         ctl.on = false;
         assert!(!control_bar(&ctl, now));
+    }
+
+    #[test]
+    fn the_bar_of_a_control_is_not_drawn_over_what_is_composed() {
+        let now = Instant::now();
+        let mut ctl = Ctl { on: true, since: Some(now), ..Default::default() };
+        ctl.say.acked = true;
+        assert!(bar_drawn(&ctl, "", now));
+        assert!(!bar_drawn(&ctl, "가", now), "composing: not drawn");
+        assert!(control_bar(&ctl, now), "it still goes away when it would have");
+        assert!(!bar_drawn(&ctl, "", now + CONTROL_BAR), "composed and gone by then: it does not come back");
     }
 
     #[test]
