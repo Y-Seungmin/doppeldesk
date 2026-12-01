@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    GetClassNameW, GetMessageW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    GetClassNameW, GetMessageW, HICON, ICONINFO, IsIconic, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SW_RESTORE, SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DRAWITEM, WM_MEASUREITEM, WM_TIMER, WNDCLASSW,
 };
@@ -509,15 +509,11 @@ pub(crate) fn start() {
     }
 }
 
-thread_local! {
-    /// The viewer this tray started last, and when (`open_watch`); `close_viewers` ends it while it has no window yet.
-    static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
-}
-
 /// Quit closes what doppeldesk shows on this desktop: every viewer window (`class`), the tray's and any started apart
 /// (`doppel watch` in a terminal), each as by its own button (a control is handed back). Posted, not waited for: a
 /// viewer that does not answer does not keep the tray from ending. Agents' sessions are not touched; a viewer of
-/// another person's session or desktop is not found here.
+/// another person's session or desktop is not found here. Not closed (known): a viewer still starting, with no window
+/// yet (it shows one after the tray ended), and one Windows does not let this tray post to (started elevated).
 fn close_viewers(class: PCWSTR) {
     // All of them listed first (EnumWindows), then each told: one that closed while the list was made does not end
     // the list there.
@@ -535,24 +531,13 @@ fn close_viewers(class: PCWSTR) {
     for &h in &look.1 {
         let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
-    // The viewer this tray started and that has no window yet would show one after the tray ended: ended now (with no
-    // window, nothing was in control to hand back).
-    STARTED.with_borrow_mut(|s| {
-        if let Some((_, child)) = s.as_mut() {
-            let has_window = look.1.iter().any(|&h| {
-                let mut pid = 0;
-                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-                pid == child.id()
-            });
-            if !has_window && matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-        }
-    });
 }
 
 /// Bring the window viewer forward, or start one; not a second while the one just started has no window yet.
 pub(crate) fn open_watch() {
+    thread_local! {
+        static STARTED: std::cell::RefCell<Option<(Instant, std::process::Child)>> = const { std::cell::RefCell::new(None) };
+    }
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
             if IsIconic(h).as_bool() {
@@ -936,13 +921,6 @@ mod tests {
             assert!(IsWindow(Some(c)).as_bool(), "a window of another class left");
             let _ = DestroyWindow(c);
         }
-        // A viewer the tray started that has no window yet is ended (it would show one after the tray).
-        let child = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
-        STARTED.set(Some((Instant::now(), child)));
-        close_viewers(PCWSTR(viewers.as_ptr()));
-        let ended = STARTED.with_borrow_mut(|s| s.as_mut().map(|(_, c)| c.wait().map(|e| !e.success())));
-        assert!(matches!(ended, Some(Ok(true))), "{ended:?}");
-        STARTED.set(None);
     }
 
     #[test]

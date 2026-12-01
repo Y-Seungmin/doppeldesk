@@ -108,6 +108,20 @@ def windows_of(cls, pid=None):
     return out
 
 
+def program_of(pid):
+    """The program a process runs (its path, as os.path.normcase gives it); '' when it cannot be read."""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = w.HANDLE
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+        return os.path.normcase(buf.value) if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        k.CloseHandle(h)
+
+
 def menu_items(tray, again=True, choose=""):
     """Open the tray's menu, read its items as a screen reader gets them (name, enabled, checked), choose the
     item whose name starts with `choose` if given, else close the menu. Only the tray's own menu window counts. When
@@ -177,7 +191,9 @@ try:
 
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
     check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
-    ours = windows_of("DoppeldeskWatch")  # this test's viewer: Quit must close it, and only it is cleaned up after
+    # This test's viewer, told by its program (the build under test; a viewer the person opens is another program's):
+    # Quit must close it, and only it is cleaned up after.
+    ours = [h for h in windows_of("DoppeldeskWatch") if program_of(pid_of(h)) == os.path.normcase(os.path.abspath(DOPPEL))]
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)
     time.sleep(1.5)
     check("another click brings it forward instead of opening a second", len(windows_of("DoppeldeskWatch")) == 1)
