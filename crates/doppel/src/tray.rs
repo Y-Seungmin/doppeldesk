@@ -466,15 +466,36 @@ fn skill_chosen(state: Installed, dir: &Path) -> (String, String, bool) {
     let file = crate::skill::target(dir);
     if state != Installed::No && file.is_dir() {
         // A folder of that name: `doppel skill install` cannot write there either.
-        return (W::TraySkillBlocked.s().to_string(), W::TraySkillFolder.with(&[("path", &file.display().to_string())]), false);
+        return (W::TraySkillBlocked.s().to_string(), with_path(&file.display().to_string(), |p| W::TraySkillFolder.with(&[("path", p)])), false);
     }
     if state != Installed::No {
         return (W::TraySkillThere.s().to_string(), W::TraySkillHow.s().to_string(), false);
     }
     match crate::skill::install_new(dir) {
-        Ok(file) => (W::TraySkillDone.s().to_string(), W::TraySkillWhere.with(&[("path", &file.parent().unwrap_or(dir).display().to_string())]), false),
+        Ok(file) => (W::TraySkillDone.s().to_string(), with_path(&file.parent().unwrap_or(dir).display().to_string(), |p| W::TraySkillWhere.with(&[("path", p)])), false),
         Err(e) => (W::TraySkillFailed.s().to_string(), e, true),
     }
+}
+
+/// A notice's text (`words` with a path put in) with `path` in it, all of its words kept in the 255 UTF-16 units of the
+/// notice's text field (`fill` cuts at the end): a path too long is cut at its start, with an ellipsis, so its end
+/// (the file's name) stays.
+fn with_path(path: &str, words: impl Fn(&str) -> String) -> String {
+    let whole = words(path);
+    let over = whole.encode_utf16().count().saturating_sub(255);
+    if over == 0 {
+        return whole;
+    }
+    // Whole characters left out from the start, enough for the rest and the ellipsis.
+    let (mut units, mut bytes) = (0, 0);
+    for c in path.chars() {
+        if units > over {
+            break;
+        }
+        units += c.len_utf16();
+        bytes += c.len_utf8();
+    }
+    words(&format!("…{}", &path[bytes..]))
 }
 
 /// Start the tray as a process of its own, with no console (one that finds a tray running quits at once).
@@ -926,6 +947,14 @@ mod tests {
         assert!(title == W::TraySkillBlocked.s() && body.contains(&*file.display().to_string()) && !body.contains("doppel skill install 을") && !error, "{body}");
         assert!(file.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+        // A long path is cut at its start: the notice keeps all of its words and the file's name, in 255 units.
+        for long in [format!("C:\\{}\\doppeldesk\\SKILL.md", "a".repeat(300)), format!("C:\\{}\\doppeldesk\\SKILL.md", "😀".repeat(150))] {
+            let text = with_path(&long, |p| W::TraySkillFolder.with(&[("path", p)]));
+            let end = W::TraySkillFolder.with(&[("path", "")]);
+            assert!(text.encode_utf16().count() <= 255, "{}", text.encode_utf16().count());
+            assert!(text.contains("…") && text.contains("\\doppeldesk\\SKILL.md") && text.ends_with(end.trim_start()), "{text}");
+        }
+        assert_eq!(with_path("C:\\x", |p| W::TraySkillFolder.with(&[("path", p)])), W::TraySkillFolder.with(&[("path", "C:\\x")]), "a short one as it is");
         let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
