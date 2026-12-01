@@ -161,7 +161,8 @@ Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아
 
 Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
 MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`). `sandbox`와 `auto`(기본값)도 됩니다.
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`; `install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저
+`claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
 `session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
 사용자의 실제 파일에 일어납니다.
 
@@ -169,7 +170,8 @@ MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
 붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
 붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
 `DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows Sandbox에는 자기 클립보드가 있어서
+`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
+doppeldesk`; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
 (doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
 중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
 프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
@@ -227,8 +229,8 @@ irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | i
 
 `-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스 페이지에서 받아 풀기), `-Exe <file>`은 이미 받은
 `doppel.exe`를 설치하고(그 `.sha256`이 옆에 있어야 함),
-`-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove doppeldesk`나
-`codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
+`-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove -s user doppeldesk`, 프로젝트 하나에 등록했으면
+그 프로젝트 폴더에서 `-s local`로도, 또는 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
 에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
 있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 도우미가 옆에 따로
 있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
@@ -242,9 +244,10 @@ THIRD-PARTY-NOTICES.txt도 따로 있음).
 폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
 심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
 것이라는 표지입니다(릴리스에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
-멈춘 제거도 다시 실행하면 마저 끝납니다. `doppel.exe`를 손으로 넣은 폴더(또는 예전 릴리스 zip을 손으로 푼 폴더)에는
-표지가 없습니다: 스크립트를 그 폴더에 돌리기
-전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 이 규칙들은 잘못 준 `-Dir` 같은
+멈춘 제거도 다시 실행하면 마저 끝납니다. 예전 릴리스 zip을 손으로 푼 폴더에는 표지가 없습니다: 스크립트를 그 폴더에
+돌리기 전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 받은 `doppel.exe`(와 그
+`.sha256`)를 두는 폴더는 설치할 곳이 아닙니다: 다른 폴더(기본 폴더)에 설치하거나, 위처럼 그 `doppel.exe`를 그 자리에서
+쓰세요. 이 규칙들은 잘못 준 `-Dir` 같은
 실수를 막습니다. 스크립트가 도는 동안 사용자 권한으로 도는 다른 프로그램이 폴더를 바꾸는 것까지는 막지 않습니다.
 
 ## 빌드

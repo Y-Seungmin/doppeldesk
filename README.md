@@ -169,7 +169,8 @@ Explorer and Office cannot be separated this way; use the Sandbox backend for th
 
 To make the hidden desktop the default where Windows Sandbox is available too (so the agent can use your installed
 programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`). `sandbox` and `auto` (the default) also work;
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`; registered already, as `install.ps1
+-Claude` does, run `claude mcp remove -s user doppeldesk` first). `sandbox` and `auto` (the default) also work;
 an explicit `backend` in `session_start` wins. The hidden desktop is not a security boundary: what the agent does there
 happens to your real files.
 
@@ -177,7 +178,8 @@ The hidden desktop also shares your clipboard (it is in your window station): wh
 copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get`,
 `clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
 with `key`) refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
-environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`). Windows
+environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`, after
+`claude mcp remove -s user doppeldesk` when it is registered already; to set both, give each `-e`). Windows
 Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. An app's own copy
 and paste (its menus or buttons) cannot be stopped this way; use the Sandbox when that matters. Input you send
 yourself from `doppel view` is not filtered: it is your clipboard. A fresh profile may go online
@@ -236,8 +238,9 @@ Codex and install the agent skill, run it with switches:
 
 `-Version <version>` picks a release (one up to 0.2.1 is a zip: download it from its release page and unpack it),
 `-Exe <file>` installs a `doppel.exe` already downloaded (its `.sha256` beside it), and
-`-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove
-doppeldesk` or `codex mcp remove doppeldesk`). `-Skill` puts the skill where Claude Code reads it
+`-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove -s user
+doppeldesk`, and `-s local` in a project's folder where it was registered for that project, or `codex mcp remove
+doppeldesk`). `-Skill` puts the skill where Claude Code reads it
 (`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
 that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
 once restarted. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
@@ -252,9 +255,10 @@ The folder is used only when it is new, empty, or an install of doppeldesk holdi
 files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
 in the folder, its mark that the folder is doppeldesk's (the release does not have it); `-Uninstall` removes it
 last, so an uninstall that stops part way, a doppel still running, is finished by running it again. A folder where
-`doppel.exe` was put by hand (or an earlier release's zip unpacked) has no mark: put an empty `.doppeldesk` in it
-(`New-Item <folder>\.doppeldesk`), or
-empty it, before running the script for it. These rules guard against mistakes such as a wrong
+an earlier release's zip was unpacked by hand has no mark: put an empty `.doppeldesk` in it (`New-Item
+<folder>\.doppeldesk`), or empty it, before running the script for it. A folder you keep a downloaded `doppel.exe` in
+(with its `.sha256`) is not one to install into: install to another folder (the default one), or run that
+`doppel.exe` from where it is, as above. These rules guard against mistakes such as a wrong
 `-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
 
 ## Build

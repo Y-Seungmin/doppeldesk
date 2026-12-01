@@ -199,7 +199,7 @@ param(
         try { Remove-InstallFile $markPath } catch { & $stop "removing $markPath" $_ 'Run -Uninstall again.' }
         try { Remove-InstallDir $Dir } catch { Write-Warning "the empty folder $Dir could not be removed ($_); delete it when nothing uses it" }
         Write-Host "doppeldesk removed from $Dir$(if ($fromPath) { ' and from your PATH' })."
-        Write-Host "If you registered it with an agent, remove it there too: claude mcp remove doppeldesk / codex mcp remove doppeldesk"
+        Write-Host "If you registered it with an agent, remove it there too: claude mcp remove -s user doppeldesk (and -s local in a project's folder where it was registered for that project) / codex mcp remove doppeldesk"
         Write-Host "The agent skill, if installed: delete the doppeldesk folder in your agent's skills folder."
         return
     }
