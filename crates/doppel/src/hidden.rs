@@ -1,5 +1,5 @@
 //! Hidden-desktop backend (Windows Home, or any edition without Windows Sandbox). Creates a second desktop on the
-//! user's window station with CreateDesktop and starts `doppel-guest.exe --hidden` on it. Nothing shows on the
+//! user's window station with CreateDesktop and starts `doppel guest --hidden` on it (this same exe). Nothing shows on the
 //! user's screen and the guest never touches the real mouse or keyboard, but this is not a security boundary:
 //! programs there run as the user, with the user's files and network.
 //!
@@ -18,7 +18,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, GetProcessTimes, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, GetProcessTimes, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, GetWindowThreadProcessId};
@@ -179,10 +179,8 @@ impl Drop for Hidden {
 
 impl Hidden {
     pub async fn start() -> Result<Self, String> {
-        let guest = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("doppel-guest.exe");
-        if !guest.exists() {
-            return Err(format!("{} not found next to doppel.exe", guest.display()));
-        }
+        // The guest is this same exe (`doppel guest`).
+        let guest = std::env::current_exe().map_err(|e| e.to_string())?;
         let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
         // One folder per server process (several clients may each run one), named by its pid.
         let all = std::path::PathBuf::from(local).join("doppeldesk").join("hidden");
@@ -222,7 +220,7 @@ impl Hidden {
 
     /// Start the guest suspended, put it in the job before it runs a single instruction, then let it go.
     unsafe fn spawn_guest(&self, guest: &std::path::Path, desktop: &str) -> Result<(), String> {
-        let mut cmdline: Vec<u16> = format!("\"{}\" \"{}\" --hidden", guest.display(), self.mailbox.dir().display())
+        let mut cmdline: Vec<u16> = format!("\"{}\" guest \"{}\" --hidden", guest.display(), self.mailbox.dir().display())
             .encode_utf16()
             .chain([0])
             .collect();
@@ -230,7 +228,8 @@ impl Hidden {
         let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desk.as_mut_ptr()), ..Default::default() };
         let mut pi = PROCESS_INFORMATION::default();
         unsafe {
-            CreateProcessW(None, Some(PWSTR(cmdline.as_mut_ptr())), None, None, false, CREATE_SUSPENDED, None, None, &si, &mut pi)
+            // With no console (doppel.exe is a console program): no window of one on the agent's desktop.
+            CreateProcessW(None, Some(PWSTR(cmdline.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | DETACHED_PROCESS, None, None, &si, &mut pi)
                 .map_err(|e| format!("could not start the helper: {e}"))?;
             let assigned = AssignProcessToJobObject(self.job, pi.hProcess);
             if assigned.is_err() {

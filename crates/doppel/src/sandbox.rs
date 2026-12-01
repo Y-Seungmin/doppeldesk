@@ -1,5 +1,6 @@
 //! Windows Sandbox backend (Pro / Enterprise / Education). Writes a .wsb that maps two folders and starts
-//! `doppel-guest.exe` at logon, then talks to it through the mailbox described in `doppel-proto`.
+//! the guest at logon (this exe, copied as `doppel-guest.exe`), then talks to it through the mailbox described in
+//! `doppel-proto`.
 //! Only one Windows Sandbox can run on a PC at a time.
 
 use std::path::{Path, PathBuf};
@@ -98,12 +99,9 @@ impl Sandbox {
             return Err("an earlier Windows Sandbox is still shutting down or stuck (vmmemWindowsSandbox is running with no                         window); a new one cannot start until it exits. Wait a minute and try again; if it stays, restarting                         Windows clears it. backend \"hidden\" works meanwhile."
                 .into());
         }
-        let guest = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name("doppel-guest.exe");
-        if !guest.exists() {
-            return Err(format!("{} not found next to doppel.exe", guest.display()));
-        }
+        // The guest is this same exe: copied under the name doppel-guest.exe, it runs as the guest (`main`), since
+        // the logon command is given no arguments.
+        let guest = std::env::current_exe().map_err(|e| e.to_string())?;
         // Outside OneDrive and similar sync folders, which would fight over the mailbox.
         let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
         let work = PathBuf::from(local).join("doppeldesk").join("sandbox");

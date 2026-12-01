@@ -1,12 +1,10 @@
 //! Runs inside Windows Sandbox (started by the .wsb logon command), or on the hidden desktop the host creates on
 //! Windows Home (`--hidden`). Reads `inbox.json` in place, writes `res-<seq>.json` through a temp file + rename.
-//! See `doppel-proto` for why.
+//! See `doppel-proto` for why. Built into doppel.exe (`run`), not a program of its own.
 //!
-//! Usage: doppel-guest [mailbox dir] [--hidden]   (default C:\agent\mailbox)
-//! `--hidden` never uses SendInput or SetCursorPos, which would act on the user's own desktop.
-
-// No console window: it would sit on the agent's desktop and cover the apps it works with.
-#![windows_subsystem = "windows"]
+//! Usage: doppel guest [mailbox dir] [--hidden], or doppel.exe copied as doppel-guest.exe [mailbox dir] [--hidden]
+//! (default C:\agent\mailbox). `--hidden` never uses SendInput or SetCursorPos, which would act on the user's own
+//! desktop.
 
 mod capture;
 mod caret;
@@ -143,17 +141,22 @@ pub static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// This run's session id (`Live::session`); viewer input is run only when it names this one.
 pub static SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn main() {
+/// The guest, with its own arguments (`args`: those after `doppel guest`, or after doppel-guest.exe).
+pub fn run(args: &[String]) {
+    // No console window: it would sit on the agent's desktop and cover the apps it works with, and the apps it starts
+    // would share it. doppel.exe is a console program: the one the Sandbox's logon command gives it is let go of at
+    // once (the hidden desktop starts it with none).
+    let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
     // Physical pixels for capture and clicks, and COM for WIC.
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    let hidden = std::env::args().skip(1).any(|a| a == "--hidden");
+    let hidden = args.iter().any(|a| a == "--hidden");
     HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
     let session = doppel_proto::fresh_id();
     SESSION.store(session, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let dir = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
     let dir = dir.unwrap_or_else(|| PathBuf::from(r"C:\agent\mailbox"));
     let ready = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "user": std::env::var("USERNAME").ok(), "hidden": hidden });
     put(&dir, READY_NAME, &ready);

@@ -6,6 +6,7 @@
 mod hidden;
 mod mailbox;
 mod sandbox;
+mod register;
 mod skill;
 mod text;
 mod tools;
@@ -60,8 +61,27 @@ fn alone(count: u32) -> bool {
     count == 1
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// The guest's own arguments when this run is the guest: this exe under the name doppel-guest.exe (`exe`, the copy
+/// the Sandbox's logon command starts, with no arguments given), or `doppel guest ...`. None otherwise.
+fn guest_args<'a>(exe: Option<&std::path::Path>, args: &'a [String]) -> Option<&'a [String]> {
+    if exe.and_then(|e| e.file_stem()).is_some_and(|s| s.eq_ignore_ascii_case("doppel-guest")) {
+        return Some(args.get(1..).unwrap_or_default());
+    }
+    (args.get(1).map(String::as_str) == Some("guest")).then(|| &args[2..])
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The helper on the agent desktop is this same exe: it runs first, without tokio's runtime and the crash log of
+    // the commands, as the doppel-guest.exe it was before.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(rest) = guest_args(std::env::current_exe().ok().as_deref(), &args) {
+        doppel_guest::run(rest);
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(commands())
+}
+
+async fn commands() -> Result<(), Box<dyn std::error::Error>> {
     record_panics();
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => {
@@ -96,6 +116,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Some("register") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            if let Err(e) = register::run(&rest) {
+                eprintln!("doppel register: {e}");
+                std::process::exit(1);
+            }
+        }
+        // The licences of what is built in: as the release ships them beside it, also in the exe itself.
+        Some("licenses") => print!("{}\n{}", include_str!("../../../LICENSE"), include_str!("../../../THIRD-PARTY-NOTICES.txt")),
         Some("--version") | Some("-V") => println!("doppel {}", env!("CARGO_PKG_VERSION")),
         // Opened by itself (a double click in Explorer: the console is this process's alone): the tray and the
         // viewer, with no console. Typed in a terminal (the console is the shell's too): the usage, as before.
@@ -107,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
         }
         _ => {
-            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel --version");
+            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel register [--claude] [--codex]   register this exe, where it is now, with the agent (again after moving it)\n       doppel licenses the licences of doppeldesk and of what is built into it\n       doppel --version");
             std::process::exit(2);
         }
     }
@@ -116,6 +145,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_guest_runs_under_its_name_or_its_command() {
+        use std::path::Path;
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (guest, doppel) = (Some(Path::new(r"C:\agent\tools\doppel-guest.exe")), Some(Path::new(r"C:\x\doppel.exe")));
+        // The Sandbox's copy, with no arguments, and with some.
+        assert_eq!(super::guest_args(guest, &args(&[r"C:\agent\tools\doppel-guest.exe"])), Some(&[][..]));
+        assert_eq!(super::guest_args(Some(Path::new(r"C:\t\DOPPEL-GUEST.EXE")), &args(&["x", r"C:\m", "--hidden"])), Some(&args(&[r"C:\m", "--hidden"])[..]));
+        // `doppel guest`, as the hidden desktop starts it.
+        assert_eq!(super::guest_args(doppel, &args(&["doppel", "guest", r"C:\m", "--hidden"])), Some(&args(&[r"C:\m", "--hidden"])[..]));
+        assert_eq!(super::guest_args(doppel, &args(&["doppel", "guest"])), Some(&[][..]));
+        // Anything else is not the guest.
+        for other in [&["doppel"][..], &["doppel", "mcp"], &["doppel", "watch", "guest"]] {
+            assert_eq!(super::guest_args(doppel, &args(other)), None, "{other:?}");
+        }
+        assert_eq!(super::guest_args(None, &args(&["doppel", "mcp"])), None);
+    }
+
     #[test]
     fn opened_by_itself_only_when_alone_on_its_console() {
         assert!(super::alone(1), "a double click: Windows made the console for this process");
