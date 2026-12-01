@@ -234,7 +234,7 @@ Codex and install the agent skill, run it with switches:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
 ```
 
-`-Version <version>` picks a release (one up to 0.2.1 is a zip: install it with that release's `install.ps1`),
+`-Version <version>` picks a release (one up to 0.2.1 is a zip: download it from its release page and unpack it),
 `-Exe <file>` installs a `doppel.exe` already downloaded (its `.sha256` beside it), and
 `-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove
 doppeldesk` or `codex mcp remove doppeldesk`). `-Skill` puts the skill where Claude Code reads it
@@ -244,8 +244,8 @@ once restarted. Over 0.2.1, whose helper was a file of its own beside it (`doppe
 removed, with its other files), an agent still running 0.2.1 starts no new session until it is restarted.
 
 Or run the release's `doppel.exe` from wherever you keep it, with no install: double-click it for the tray and the
-viewer, and register it with your agent where it is with `doppel register --claude` (or `--codex`; with neither it
-prints the commands). An agent names the exe by its path: after moving it, run `doppel register` again. `doppel
+viewer; `doppel register` prints the commands that register it with your agent where it is (run them in
+PowerShell). An agent names the exe by its path: after moving it, run those again. `doppel
 licenses` prints the licences of what is built into it (the release has THIRD-PARTY-NOTICES.txt beside it too).
 
 The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
@@ -275,7 +275,7 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
-(`doppel register --claude` does the first, for the exe it is run from.)
+(`doppel register` prints the first for the exe it is run from.)
 
 `doppel skill install` writes over a skill that is there, with any changes you made to it. `doppel skill install --dir
 <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.

@@ -225,7 +225,7 @@ irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | i
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
 ```
 
-`-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스의 `install.ps1`로 설치), `-Exe <file>`은 이미 받은
+`-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스 페이지에서 받아 풀기), `-Exe <file>`은 이미 받은
 `doppel.exe`를 설치하고(그 `.sha256`이 옆에 있어야 함),
 `-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove doppeldesk`나
 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
@@ -234,9 +234,9 @@ irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | i
 있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
 에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
 
-설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜨고, `doppel register
---claude`(또는 `--codex`, 둘 다 없으면 명령만 출력)로 그 자리 그대로 에이전트에 등록합니다. 에이전트는 exe를 경로로
-기억하니 옮긴 뒤에는 `doppel register`를 다시 실행하세요. `doppel licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는
+설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜨고, `doppel register`가
+그 자리 그대로 에이전트에 등록하는 명령을 출력합니다(PowerShell에서 실행). 에이전트는 exe를 경로로 기억하니 옮긴
+뒤에는 그 명령을 다시 실행하세요. `doppel licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는
 THIRD-PARTY-NOTICES.txt도 따로 있음).
 
 폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
@@ -265,7 +265,7 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
-(`doppel register --claude`가 첫 줄을, 실행한 그 exe로 해 줍니다.)
+(`doppel register`가 첫 줄을, 실행한 그 exe로 출력합니다.)
 
 `doppel skill install`은 이미 있는 스킬을 덮어씁니다(손으로 고친 내용도 사라짐). `doppel skill install --dir <folder>`는
 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.

@@ -226,7 +226,7 @@ param(
             $release = Invoke-RestMethod -Uri $api -UseBasicParsing -Headers @{ 'User-Agent' = 'doppeldesk-install' }
             $asset = @($release.assets | Where-Object { $_.name -eq $main })[0]
             $sum = if ($asset) { @($release.assets | Where-Object { $_.name -eq "$main.sha256" })[0] }
-            if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no doppel.exe with its .sha256 (releases up to 0.2.1 are zips: install those with the install.ps1 of that release)" }
+            if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no doppel.exe with its .sha256 (releases up to 0.2.1 are zips: download one from its release page and unpack it)" }
             Write-Host "Downloading $main ($($release.tag_name))"
             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exePath -UseBasicParsing
             Invoke-WebRequest -Uri $sum.browser_download_url -OutFile "$exePath.sha256" -UseBasicParsing
@@ -238,6 +238,10 @@ param(
             throw "checksum mismatch for $(if ($Exe) { Split-Path $Exe -Leaf } else { $main }): the .sha256 file says '$want', the exe is $have. Nothing was installed."
         }
         Write-Host "sha256 ok: $have"
+        # And it is doppel: a checksum says only that the file is the one its .sha256 was made for (a zip has one
+        # too). Asked its version, it says its name; a file that is no program does not run at all.
+        $said = try { & $exePath --version 2>$null } catch { $null }
+        if ("$said" -notmatch '^doppel \d') { throw "$(if ($Exe) { Split-Path $Exe -Leaf } else { $main }) is not doppel.exe (asked its version, it does not say 'doppel <version>'); nothing was installed" }
         $from = $work
 
         # The folder and its mark first: from here on the folder is doppeldesk's for a later run, wherever this one
