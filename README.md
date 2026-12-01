@@ -140,7 +140,8 @@ starting the tray when Windows starts (a `doppeldesk` entry under the user's Run
 skill (optional)" with whether it is installed and whether it is this version's (it installs only when chosen, and
 only where no skill is there, into `~/.claude/skills`; one that is there, of another version too, it leaves as it is
 and says to run `doppel skill install`). Sessions belong to the agents' MCP servers, so the tray only
-watches; it never stops one. When an agent asks for you, the icon takes its colour and a notice says what it needs,
+watches; it never stops one. Its Quit closes the viewer windows too (one started with `doppel watch` as well, and
+a control is handed back as with the window's own button); the agents' sessions go on. When an agent asks for you, the icon takes its colour and a notice says what it needs,
 also with the new-session notice switched off. Windows 11 puts a new icon behind the "Show hidden icons" arrow at first: drag it onto
 the taskbar, or turn it on under Settings > Personalization > Taskbar > Other system tray icons.
 

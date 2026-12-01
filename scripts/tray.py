@@ -179,8 +179,7 @@ try:
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)
     time.sleep(1.5)
     check("another click brings it forward instead of opening a second", len(windows_of("DoppeldeskWatch")) == 1)
-    for h in windows_of("DoppeldeskWatch"):
-        u.PostMessageW(h, WM_CLOSE, 0, 0)
+    # That viewer stays open: Quit closes it below.
 
     c.call("session_stop")
     time.sleep(1.5)
@@ -188,13 +187,17 @@ try:
     check("a stopped session leaves the menu", not any(n.startswith("tray-test, ") for n, _, _ in after) and any(n in ("돌고 있는 세션 없음", "No sessions running") for n, _, _ in after), str(after))
     c.p.stdin.close(); c.p.wait(10); c = None
 
-    u.PostMessageW(tray, WM_CLOSE, 0, 0)
+    # Quit, chosen in the menu as a person chooses it (Korean or English).
+    _, quit_ = menu_items(tray, choose="끝내기" if any(n == "끝내기" for n, _, _ in after) else "Quit")
     tray_p.wait(10)
-    check("quitting takes the icon away", tray_p.returncode == 0 and not icon_shown(tray))
+    check("quitting takes the icon away", quit_ and tray_p.returncode == 0 and not icon_shown(tray))
+    check("quitting closes the viewer too", wait(lambda: not windows_of("DoppeldeskWatch") or None, 10))
 finally:
     if c:
         c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
     if tray_p.poll() is None:
         tray_p.kill()
+    for h in windows_of("DoppeldeskWatch"):  # this test's own (none was open before it: gui_ok.py)
+        u.PostMessageW(h, WM_CLOSE, 0, 0)
 print("tray", "ok" if results and all(results) else "FAILED")
 sys.exit(0 if results and all(results) else 1)

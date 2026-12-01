@@ -23,10 +23,10 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    HICON, ICONINFO, IsIconic, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
-    SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DRAWITEM, WM_MEASUREITEM, WM_TIMER,
-    WNDCLASSW,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GetMessageW, HICON, ICONINFO, IsIconic, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SW_RESTORE, SetForegroundWindow, SetTimer, ShowWindowAsync, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DRAWITEM, WM_MEASUREITEM, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -436,6 +436,7 @@ fn menu(hwnd: HWND, pt: POINT) {
                 tick(hwnd);
             }
             CMD_QUIT => {
+                close_viewers(w!("DoppeldeskWatch"));
                 let _ = DestroyWindow(hwnd);
             }
             _ => {}
@@ -505,6 +506,18 @@ pub(crate) fn start() {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("tray").creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+}
+
+/// Quit closes what doppeldesk shows on this desktop: every viewer window (`class`), the tray's and any started apart
+/// (`doppel watch` in a terminal), each as by its own button (a control is handed back). Posted, not waited for: a
+/// viewer that does not answer does not keep the tray from ending. Agents' sessions are not touched; a viewer of
+/// another person's session or desktop is not found here.
+fn close_viewers(class: PCWSTR) {
+    let mut after = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, after, class, PCWSTR::null()) } {
+        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        after = Some(h);
     }
 }
 
@@ -867,6 +880,35 @@ mod tests {
     fn session(agent: &str, idle: Option<u64>) -> Session {
         let (agent, colour) = agent_style(agent);
         Session { dir: PathBuf::from(&agent), backend: "숨은 데스크탑", agent, colour, idle: idle.map(|s| s * 1000), named: true, ready: SystemTime::UNIX_EPOCH, hold: None }
+    }
+
+    #[test]
+    fn quit_closes_every_window_of_the_viewers_class_and_no_other() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PM_REMOVE, PeekMessageW};
+        unsafe extern "system" fn plain(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // Classes of this test's own: the real viewer's class (DoppeldeskWatch) is never asked for here, so a viewer
+        // open on this PC is not closed by the test.
+        let class = |name: &str| format!("{name}{}\0", std::process::id()).encode_utf16().collect::<Vec<u16>>();
+        let (viewers, other) = (class("DoppeldeskWatchTest"), class("DoppeldeskOtherTest"));
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            for c in [&viewers, &other] {
+                RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: instance.into(), lpszClassName: PCWSTR(c.as_ptr()), ..Default::default() });
+            }
+            let make = |c: &Vec<u16>| CreateWindowExW(Default::default(), PCWSTR(c.as_ptr()), PCWSTR::null(), Default::default(), 0, 0, 0, 0, None, None, Some(instance.into()), None).unwrap();
+            let (a, b, c) = (make(&viewers), make(&viewers), make(&other));
+            close_viewers(PCWSTR(viewers.as_ptr()));
+            // Posted: each closes when its message comes (here, this thread's own queue).
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            assert!(!IsWindow(Some(a)).as_bool() && !IsWindow(Some(b)).as_bool(), "every window of that class closed");
+            assert!(IsWindow(Some(c)).as_bool(), "a window of another class left");
+            let _ = DestroyWindow(c);
+        }
     }
 
     #[test]
