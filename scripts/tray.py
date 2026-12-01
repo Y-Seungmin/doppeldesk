@@ -171,7 +171,8 @@ try:
     check("chosen again with the viewer open: still one viewer", again and len(windows_of("DoppeldeskWatch")) == 1)
     for h in windows_of("DoppeldeskWatch"):
         u.PostMessageW(h, WM_CLOSE, 0, 0)
-    wait(lambda: not windows_of("DoppeldeskWatch") or None, 10)
+    # Gone before the click: a window still there would be counted as the one the click opened.
+    check("the first viewer closes", wait(lambda: not windows_of("DoppeldeskWatch") or None, 10))
 
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
     check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
