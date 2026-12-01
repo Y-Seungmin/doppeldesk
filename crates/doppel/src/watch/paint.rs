@@ -102,7 +102,8 @@ pub(super) fn status(s: &State, asking: Option<&doppel_proto::Hold>) -> Line {
         (None, _) => (look::DIM, look::FG, W::Idle.s(), String::new()),
         _ if s.lost.is_some() => (look::AMBER, look::AMBER, W::Lost.s(), W::LostSaid.s().to_string()),
         _ if s.ctl.on && !s.ctl.say.acked => (agent, agent, W::TakingOver.s(), W::TakingOverSaid.s().to_string()),
-        _ if composing => (agent, agent, W::InControl.s(), format!("{} · {}", W::InControlSaid.s(), W::Composing.with(&[("text", &s.ime.text)]))),
+        // What is composed alone: the words of control before it left no room for it at the least width.
+        _ if composing => (agent, agent, W::InControl.s(), W::Composing.with(&[("text", &s.ime.text)])),
         _ if s.ctl.on => (agent, agent, W::InControl.s(), W::InControlSaid.s().to_string()),
         _ if asking.is_some() => (agent, agent, W::Asking.s(), W::AskingSaid.with(&[("reason", asking.and_then(|h| h.reason.as_deref()).unwrap_or(W::NoReason.s()))])),
         _ if s.ctl.hold.as_ref().is_some_and(|h| h.person) => (look::MUT, look::FG, W::OtherWindowInControl.s(), W::AgentPaused.s().to_string()),

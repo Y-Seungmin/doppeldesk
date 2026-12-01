@@ -749,8 +749,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         (used, s.want.take(), std::mem::take(&mut s.ime.give_up))
                     })
                 });
-                // Control taken with a composition going on: the IME gives it up now (it answers at once, so not
-                // while the state is in use), before anything it commits of it could come into this control.
+                // Control taken or handed back with a composition going on: the IME gives it up now (it answers at
+                // once, so not while the state is in use), before anything it commits of it could come into the
+                // control that begins.
                 if give_up {
                     ime::cancel(hwnd);
                 }

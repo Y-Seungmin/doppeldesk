@@ -23,7 +23,7 @@ pub(super) struct Ime {
     open: bool,
     /// Whether control was confirmed at the last tick (`settle`).
     held: bool,
-    /// The IME is to give up what it composes, as soon as the state is free (`took`).
+    /// The IME is to give up what it composes, as soon as the state is free (`turned`).
     pub(super) give_up: bool,
     /// Where the composition was drawn at the last paint (window pixels), and where the IME was last told it is
     /// (`to_tell`).
@@ -39,9 +39,11 @@ impl Ime {
         (drawn != self.told.replace(drawn)).then_some(drawn).flatten()
     }
 
-    /// This window took control: a composition going on now (begun while watching, or one the IME did not give up
-    /// when a control ended) is not to come into this one: the IME is to give it up (`give_up`), at once.
-    pub(super) fn took(&mut self) {
+    /// This window took control, or handed it back: a composition going on now (begun while watching, or one the
+    /// IME did not give up when a control ended; or of the control that ends) is not to come into the one that
+    /// begins: the IME is to give it up (`give_up`), at once, not only when a tick sees control end (`settle`: one
+    /// handed back before any tick saw it confirmed would be missed).
+    pub(super) fn turned(&mut self) {
         self.give_up = self.open;
     }
 
@@ -54,7 +56,7 @@ impl Ime {
     /// it (None: that could not be read, what is drawn stays). The one place that decides what goes on to the
     /// agent desktop: what was committed, at once (the key that made the IME commit comes after this message),
     /// while in control (`on`), whenever it comes (before or after its composition's end, or alone: some IMEs
-    /// commit without composing). A composition going on when control is taken is given up then (`took`); known:
+    /// commit without composing). A composition going on when control is taken is given up then (`turned`); known:
     /// where the IME does not give it up, what it commits of it goes on (what the person typed while watching).
     /// Control characters are not typed text (keys bring them). What is composed is kept only while this window's
     /// control is confirmed (`live`). What goes on, and whether what is drawn changes.
@@ -340,7 +342,7 @@ mod tests {
     fn what_is_composed_is_kept_while_in_control_and_dropped_when_it_ends() {
         let mut ime = Ime::default();
         let now = |ime: &mut Ime, s: &str, live: bool| ime.composed(None, Some(s.into()), true, live).1;
-        ime.took();
+        ime.turned();
         // Begun, changed, committed (or given up: the same message without what is composed).
         ime.started();
         assert!(now(&mut ime, "ㅅ", true) && ime.text == "ㅅ");
@@ -423,8 +425,8 @@ mod tests {
         End,
         /// A key or a press, as `ctl::input` passes it on in control.
         Key(&'static str),
-        /// Control taken (ctrl+], the header's button: a composition going on is given up at once, `took`) and
-        /// confirmed at the next tick, and handed back (the timer then sees it, `settle`).
+        /// Control taken (ctrl+], the header's button) and confirmed at the next tick, and handed back: a
+        /// composition going on is given up at once (`turned`); the timer then sees it (`Tick`, `settle`).
         Take,
         Leave,
         /// The timer.
@@ -442,10 +444,13 @@ mod tests {
                 Got::End => _ = ime.ended(),
                 Got::Key(k) => sent.extend(on.then(|| format!("<{k}>"))),
                 Got::Take => {
-                    (*on, _) = (true, ime.took());
+                    (*on, _) = (true, ime.turned());
                     cancel += std::mem::take(&mut ime.give_up) as usize + ime.settle(true) as usize;
                 }
-                Got::Leave => (*on, cancel) = (false, cancel + ime.settle(false) as usize),
+                Got::Leave => {
+                    (*on, _) = (false, ime.turned());
+                    cancel += std::mem::take(&mut ime.give_up) as usize;
+                }
                 Got::Tick => cancel += ime.settle(*on) as usize,
             }
         }
@@ -483,8 +488,8 @@ mod tests {
     #[test]
     fn what_the_ime_commits_goes_on_in_control_and_a_composition_going_on_when_it_is_taken_is_given_up() {
         use Got::*;
-        // Handed back with one going on: the IME is told to give it up (at the next tick). Taken again before it
-        // did: told again, at once. It gave it up: the next composition goes on.
+        // Handed back with one going on: the IME is told to give it up, at once. Taken again before it did: told
+        // again. It gave it up: the next composition goes on.
         let (mut ime, mut on) = (Ime::default(), false);
         assert_eq!(run(&mut ime, &mut on, &[Take, Start, Comp(None, Some("가")), Leave]), (vec![], 1));
         assert_eq!(run(&mut ime, &mut on, &[Take, End, Start, Comp(Some("한"), Some("")), End]), (vec!["한".into()], 1));
@@ -504,6 +509,14 @@ mod tests {
         assert_eq!(sent(&[Take, Start, Comp(Some("한"), Some("")), End, Leave, Take, Comp(Some("글"), None), Key("enter")]), ["한", "글", "<enter>"]);
         // Not in control: nothing goes on, a composition's or one alone.
         assert_eq!(sent(&[Start, Comp(Some("가"), Some("")), End, Comp(Some("나"), None)]), Vec::<String>::new());
+        // Handed back before any tick saw control confirmed (taken, input passed on, composing, ctrl+] at once): given
+        // up all the same, once; the tick after has nothing more to give up.
+        let mut ime = Ime::default();
+        ime.turned();
+        ime.started();
+        ime.turned();
+        assert!(std::mem::take(&mut ime.give_up), "given up as control is handed back");
+        assert!(!ime.settle(false), "the tick: not again");
     }
 
     #[test]

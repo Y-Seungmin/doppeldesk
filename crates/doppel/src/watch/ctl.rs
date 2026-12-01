@@ -147,12 +147,25 @@ fn drag_part(passed: Option<(i32, i32)>, far: bool, to: (i32, i32)) -> Option<Dr
     }
 }
 
-/// Add an input to those not sent yet. Typed characters in a row become one type_text. Of a drag that is passed
-/// on while it is made only the latest place waits: the guest takes one batch at a time, and a window taken
+/// The most characters one type_text carries: the guest's inbox holds 4096 bytes, and 500 stay under it however
+/// they are written (tools.rs types an agent's text in such pieces too). One too big for it would be dropped whole.
+const TEXT_PIECE: usize = 500;
+
+/// Add an input to those not sent yet. Typed characters in a row become one type_text, of `TEXT_PIECE` characters
+/// at most (what the IME commits at once too: a sentence spoken into it), the next ones the next. Of a drag that is
+/// passed on while it is made only the latest place waits: the guest takes one batch at a time, and a window taken
 /// through every place the pointer has been would fall behind it.
 fn queue(pending: &mut Vec<Action>, a: Action) {
+    if let Action::TypeText { text } = &a {
+        for c in text.chars() {
+            match pending.last_mut() {
+                Some(Action::TypeText { text: last }) if last.chars().count() < TEXT_PIECE => last.push(c),
+                _ => pending.push(Action::TypeText { text: c.into() }),
+            }
+        }
+        return;
+    }
     match (&a, pending.last_mut()) {
-        (Action::TypeText { text }, Some(Action::TypeText { text: last })) => last.push_str(text),
         (Action::DragLive { part: DragPart::Move | DragPart::End, .. }, Some(last @ Action::DragLive { part: DragPart::Move, .. })) => *last = a,
         // Of the questions about what is under the pointer, only the one about where it is now, wherever the
         // older ones wait among the input.
@@ -273,10 +286,11 @@ fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
 fn toggle_control(s: &mut State) {
     if s.ctl.on {
         leave(&mut s.ctl);
+        s.ime.turned();
     } else if s.shown.as_ref().is_some_and(|(_, _, l)| l.session != 0) && s.frame.is_some() {
         // Only a session on screen that names itself (older helpers do not check where input goes).
         s.ctl.on = true;
-        s.ime.took();
+        s.ime.turned();
         s.ctl.say.turn(true);
         s.ctl.problem = None;
         s.ctl.pending_for = s.shown.as_ref().map(|(_, d, l)| (d.clone(), l.session));
@@ -692,6 +706,27 @@ mod tests {
             queue(&mut pending, a);
         }
         assert_eq!(pending, [t("zq日本語です😀"), Action::Key { keys: "enter".into() }, t("글")]);
+    }
+
+    #[test]
+    fn long_typed_text_goes_in_pieces_each_of_which_the_guest_takes() {
+        let t = |text: &str| Action::TypeText { text: text.into() };
+        // 1,400 Hangul committed at once (4,200 bytes, more than the inbox holds): 500, 500 and 400, in order.
+        let mut pending = vec![];
+        queue(&mut pending, t(&"가".repeat(700)));
+        queue(&mut pending, t(&"나".repeat(700)));
+        assert_eq!(pending, [t(&"가".repeat(500)), t(&("가".repeat(200) + &"나".repeat(300))), t(&"나".repeat(400))]);
+        // An emoji (two UTF-16 units, one character) where a piece ends is not cut: it is the last of that piece.
+        let mut pending = vec![];
+        queue(&mut pending, t(&("a".repeat(499) + "😀" + "b")));
+        assert_eq!(pending, [t(&("a".repeat(499) + "😀")), t("b")]);
+        // A piece of the most that can be written goes to the guest: 500 of the widest characters, and of the ones
+        // written longest (escaped).
+        for c in ["😀", "\u{1}", "\""] {
+            let actions = vec![t(&c.repeat(TEXT_PIECE))];
+            let batch = doppel_proto::Control { seq: 1, session: 1, expires_ms: u64::MAX, actions, viewer: u64::MAX, hold: true, release: true, token: u64::MAX };
+            assert!(doppel_proto::encode_control(&batch).is_ok(), "{c:?}");
+        }
     }
 
     #[test]

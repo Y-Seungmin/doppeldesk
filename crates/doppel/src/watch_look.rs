@@ -897,6 +897,17 @@ mod tests {
                         }
                     }
                 }
+                // What the IME composes, where the picture shows no caret (paint.rs, `status`): its first letter
+                // shows, with a problem too.
+                for problem in [String::new(), format!(" · ({})", W::ProblemTooBig.in_lang(lang))] {
+                    let composing = W::Composing.in_lang(lang).replace("{text}", "가나다라마바사");
+                    let (_, start, end) = status_places(&c, l.k, x, room, W::InControl.in_lang(lang), &composing, &problem);
+                    // All before its first letter, and that letter.
+                    let first = &composing[..composing.find('가').unwrap() + '가'.len_utf8()];
+                    if end - start < c.width(first, SMALL) {
+                        wrong.push(format!("{lang:?} composing {problem:?}: {} px of {}", end - start, c.width(first, SMALL)));
+                    }
+                }
                 // Where all of it fits, nothing is cut.
                 let (word_end, start, end) = status_places(&c, l.k, x, room, "a", "x", " · (y)");
                 assert_eq!((word_end - x, end - start), (c.width("a", SMALL), c.width("x", SMALL)));
