@@ -1062,8 +1062,8 @@ fn menu_live() {
 }
 
 /// `DOPPEL_MENU_PICTURES=<folder> cargo test menu_preview -- --ignored` draws the menu with two sessions, the
-/// first lit, and its language menu, at 100 % and 150 %, as BMP files for a person to look at (no window, nothing
-/// on a screen; DOPPEL_TEST_LANG=en for English).
+/// first lit, the same with its language line lit, and its language menu, at 100 % and 150 %, as BMP files for a
+/// person to look at (no window, nothing on a screen; DOPPEL_TEST_LANG=en for English).
 #[cfg(test)]
 #[test]
 #[ignore]
@@ -1072,8 +1072,9 @@ fn menu_preview() {
     let items = menu_items(&sample_sessions(), Some(Installed::Differs));
     let lang = if crate::text::lang() == Lang::Ko { "ko" } else { "en" };
     let more = items.iter().find_map(|i| match i { Item::Cmd { more, .. } if !more.is_empty() => Some(more.clone()), _ => None }).unwrap();
+    let language = items.iter().position(|i| matches!(i, Item::Cmd { more, .. } if !more.is_empty()));
     for (k, size) in [(1.0, "100"), (1.5, "150")] {
-        for (name, what, hot) in [("menu", &items, Some(1)), ("language", &more, Some(0))] {
+        for (name, what, hot) in [("menu", &items, Some(1)), ("menu-language-lit", &items, language), ("language", &more, Some(0))] {
             let (w, h, px) = crate::tray_menu::picture(what, hot, k).unwrap();
             // A BMP: its header, then the rows bottom first.
             let mut out = Vec::new();
