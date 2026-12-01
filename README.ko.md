@@ -161,8 +161,8 @@ Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아
 
 Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
 MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- doppel mcp`; `install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저
-`claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- C:\path\to\doppel.exe mcp`, 쓰는 doppel.exe의 전체 경로로;
+`install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저 `claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
 `session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
 사용자의 실제 파일에 일어납니다.
 
@@ -170,7 +170,7 @@ MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
 붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
 붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
 `DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- doppel mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
+`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- C:\path\to\doppel.exe mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
 doppeldesk`; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
 (doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
 중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
@@ -236,10 +236,11 @@ irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | i
 있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
 에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
 
-설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜨고, `doppel register`가
-그 자리 그대로 에이전트에 등록하는 명령을 출력합니다(PowerShell에서 실행). 에이전트는 exe를 경로로 기억하니 옮긴
-뒤에는 그 명령을 다시 실행하세요. `doppel licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는
-THIRD-PARTY-NOTICES.txt도 따로 있음).
+설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜹니다. 그 폴더의
+PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 그 자리 그대로 Claude Code에 등록하는 명령을
+출력합니다. 그 명령을 실행하세요. Codex는 `codex mcp add doppeldesk -- <doppel.exe 전체 경로> mcp`(npm으로 깐 codex는 .cmd라
+경로를 다시 읽으니 경로에 `&`, `%`, `^`가 없는 폴더에 두세요). 에이전트는 exe를 경로로 기억하니 옮긴 뒤에는 다시
+등록하세요. `.\doppel.exe licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는 THIRD-PARTY-NOTICES.txt도 따로 있음).
 
 폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
 심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
@@ -268,7 +269,7 @@ claude mcp add -s user doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
-(`doppel register`가 첫 줄을, 실행한 그 exe로 출력합니다.)
+(`doppel.exe register`가 첫 줄을, 실행한 그 exe로 출력합니다.)
 
 `doppel skill install`은 이미 있는 스킬을 덮어씁니다(손으로 고친 내용도 사라짐). `doppel skill install --dir <folder>`는
 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.

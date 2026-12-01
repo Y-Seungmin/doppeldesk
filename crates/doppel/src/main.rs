@@ -136,7 +136,7 @@ async fn commands() -> Result<(), Box<dyn std::error::Error>> {
             let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
         }
         _ => {
-            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel register the commands that register this exe, where it is now, with an agent (again after moving it)\n       doppel licenses the licences of doppeldesk and of what is built into it\n       doppel --version");
+            eprintln!("usage: doppel          (opened from Explorer, with no arguments) the tray and the viewer\n       doppel mcp      run the MCP server on stdio\n       doppel watch    watch the agent desktop in a window, with its pointer\n       doppel view     watch the agent desktop in this terminal (Sixel)\n       doppel tray     an icon in the notification area: sessions, the viewer, a notice when one starts\n       doppel skill    print the agent skill; `doppel skill install [--dir DIR]` installs it (default ~/.claude/skills)\n       doppel register the commands that register this exe, where it is now, with Claude Code (again after moving it)\n       doppel licenses the licences of doppeldesk and of what is built into it\n       doppel --version");
             std::process::exit(2);
         }
     }
