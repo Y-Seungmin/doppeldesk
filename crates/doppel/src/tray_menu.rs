@@ -487,11 +487,12 @@ mod tests {
         }
         // The submenu's arrow: brighter than the dim colour it was (its brightest pixel), not brighter than the muted one.
         let language = Item::Cmd { id: 5, icon: None, text: "Language".into(), check: false, value: String::new(), more: vec![Item::cmd(6, None, "English")], on: true };
-        for hot in [None, Some(0)] {
-            let (w, h, px) = picture_in(std::slice::from_ref(&language), hot, 1.0, &dark).unwrap();
-            let right = w as i32 - RIGHT as i32;
-            let brightest = (right - 12..right).flat_map(|x| (0..h as i32).map(move |y| (x, y))).map(|(x, y)| at(&px, w, x, y).0).max().unwrap();
-            assert!(brightest > DIM.0 + 10 && brightest <= MUT.0 + 2, "{hot:?}: {brightest}");
+        for (k, hot) in [(1.0, None), (1.0, Some(0)), (1.5, None), (1.5, Some(0))] {
+            let (w, h, px) = picture_in(std::slice::from_ref(&language), hot, k, &dark).unwrap();
+            let right = w as i32 - (RIGHT * k).round() as i32;
+            let arrow = right - (12.0 * k).round() as i32..right;
+            let brightest = arrow.flat_map(|x| (0..h as i32).map(move |y| (x, y))).map(|(x, y)| at(&px, w, x, y).0).max().unwrap();
+            assert!(brightest > DIM.0 + 10 && brightest <= MUT.0 + 2, "{k} {hot:?}: {brightest}");
         }
     }
 
