@@ -50,9 +50,12 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
 pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     // The place in OTHERS another agent's name falls on (a client with no name: the first).
     let own = |s: &str| if s.is_empty() { 0 } else { s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % OTHERS.len() };
-    // Who an agent is: a named one by its place in FIXED, for the whole name its client gives as it gives it (not as it
-    // is shown: "open\0code" is not OpenCode); another one by that name as it is shown.
-    let who = |raw: &str| FIXED.iter().position(|(is, _, _)| *is == raw.to_lowercase()).ok_or_else(|| shown_name(raw).trim().to_lowercase());
+    // Who an agent is, by the whole name its client gives as it gives it, in lower case (not as it is shown:
+    // "open\0code" is not OpenCode, nor "acme\0-client" "acme-client"): a named one by its place in FIXED.
+    let who = |raw: &str| {
+        let c = raw.to_lowercase();
+        FIXED.iter().position(|(is, _, _)| *is == c).ok_or(c)
+    };
     let me = who(client);
     let client = shown_name(client);
     let mut running: Vec<Result<usize, String>> = clients.iter().map(|x| who(x)).collect();
@@ -82,7 +85,7 @@ pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     }
     let name = match &me {
         Ok(i) => FIXED[*i].1.to_string(),
-        Err(name) if name.is_empty() => W::Agent.s().into(),
+        Err(_) if client.trim().is_empty() => W::Agent.s().into(),
         Err(_) => trimmed(client.trim()),
     };
     (name, mine)
@@ -192,6 +195,10 @@ mod tests {
         for (client, name) in [("antigravity-client", "Antigravity"), ("opencode", "OpenCode"), ("hermes-agent", "Hermes"), ("Cursor", "Cursor"), ("codex-mcp-client", "Codex")] {
             assert_eq!(agent_style(client).0, name, "{client}");
         }
+        // Two names shown alike (a control character left out) are two agents, told apart.
+        let alike = ["acme-client".to_string(), "acme\u{0}-client".to_string()];
+        assert_eq!((style_among(&alike[0], &alike).0, style_among(&alike[1], &alike).0), ("acme".to_string(), "acme".to_string()));
+        assert_ne!(style_among(&alike[0], &alike).1, style_among(&alike[1], &alike).1);
         // A name that is shown as OpenCode's (a control character left out) is not OpenCode.
         assert_eq!(agent_style("open\u{0}code").0, "opencode");
         assert_ne!(agent_style("open\u{0}code").1, agent_style("opencode").1);
