@@ -473,7 +473,8 @@ fn skill_chosen(state: Installed, dir: &Path) -> (String, String, bool) {
     }
     match crate::skill::install_new(dir) {
         Ok(file) => (W::TraySkillDone.s().to_string(), with_path(&file.parent().unwrap_or(dir).display().to_string(), |p| W::TraySkillWhere.with(&[("path", p)])), false),
-        Err(e) => (W::TraySkillFailed.s().to_string(), e, true),
+        // The cause is at the end, after the path: kept, the path cut at its start when it does not all fit.
+        Err(e) => (W::TraySkillFailed.s().to_string(), with_path(&e, |t| t.to_string()), true),
     }
 }
 
@@ -944,7 +945,8 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         let (title, body, error) = skill_chosen(crate::skill::installed(&dir), &dir);
-        assert!(title == W::TraySkillBlocked.s() && body.contains(&*file.display().to_string()) && !body.contains("doppel skill install 을") && !error, "{body}");
+        // (The path's end: a long temp folder's path is cut at its start.)
+        assert!(title == W::TraySkillBlocked.s() && body.contains("doppeldesk\\SKILL.md") && !body.contains("doppel skill install 을") && !error, "{body}");
         assert!(file.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
         // A long path is cut at its start: the notice keeps all of its words and the file's name, in 255 units.
@@ -955,6 +957,9 @@ mod tests {
             assert!(text.contains("…") && text.contains("\\doppeldesk\\SKILL.md") && text.ends_with(end.trim_start()), "{text}");
         }
         assert_eq!(with_path("C:\\x", |p| W::TraySkillFolder.with(&[("path", p)])), W::TraySkillFolder.with(&[("path", "C:\\x")]), "a short one as it is");
+        // A failure's cause stays at the end of a long path.
+        let failed = with_path(&format!("C:\\{}\\SKILL.md: Access is denied. (os error 5)", "a".repeat(300)), |t| t.to_string());
+        assert!(failed.encode_utf16().count() <= 255 && failed.starts_with('…') && failed.ends_with("Access is denied. (os error 5)"), "{failed}");
         let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
         assert_eq!(tip(&[]), "doppeldesk · 돌고 있는 세션 없음");
