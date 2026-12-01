@@ -39,7 +39,7 @@ pub fn default_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?).join(".claude").join("skills"))
 }
 
-fn target(dir: &Path) -> PathBuf {
+pub(crate) fn target(dir: &Path) -> PathBuf {
     dir.join("doppeldesk").join("SKILL.md")
 }
 

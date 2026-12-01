@@ -463,6 +463,11 @@ fn install_skill(hwnd: HWND) {
 /// (`skill::install_new`); one that is there, of another version too, is left as it is, and the notice says how to
 /// put this version's there (`doppel skill install`, which writes over it). The notice: title, text, an error.
 fn skill_chosen(state: Installed, dir: &Path) -> (String, String, bool) {
+    let file = crate::skill::target(dir);
+    if state != Installed::No && file.is_dir() {
+        // A folder of that name: `doppel skill install` cannot write there either.
+        return (W::TraySkillBlocked.s().to_string(), W::TraySkillFolder.with(&[("path", &file.display().to_string())]), false);
+    }
     if state != Installed::No {
         return (W::TraySkillThere.s().to_string(), W::TraySkillHow.s().to_string(), false);
     }
@@ -913,6 +918,13 @@ mod tests {
         let (title, body, error) = skill_chosen(crate::skill::installed(&dir), &dir);
         assert!(title == W::TraySkillThere.s() && body.contains("doppel skill install") && !error);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "older");
+        // A folder of that name: the notice does not send the person to `doppel skill install`, which cannot write
+        // there either; the folder is left as it is.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let (title, body, error) = skill_chosen(crate::skill::installed(&dir), &dir);
+        assert!(title == W::TraySkillBlocked.s() && body.contains(&*file.display().to_string()) && !body.contains("doppel skill install 을") && !error, "{body}");
+        assert!(file.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
         let empty = menu_items(&[], None);
         assert!(matches!(&empty[1], Item::Cmd { on: false, text, .. } if text == "돌고 있는 세션 없음"));
