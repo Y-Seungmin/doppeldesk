@@ -46,7 +46,9 @@ pub fn agent_style(client: &str) -> (String, (u8, u8, u8)) {
 /// it; then a named agent takes the first free colour of `OTHERS`, another agent the next free one after its own.
 /// So Gemini and Antigravity, of one colour, differ when both run; an agent keeps its colour from day to day unless
 /// it meets one of the same; the tray and the viewer give the same list the same colours. A client that gives no
-/// name is one more agent ("Agent"), of the first colour of `OTHERS`.
+/// name is one more agent ("Agent"), of the first colour of `OTHERS`. The tray and the viewer read the first 256
+/// bytes of that name (`tray::read_small`: the file is in the mailbox, which a Sandbox's guest can write): two names
+/// alike in those are one agent.
 pub fn style_among(client: &str, clients: &[String]) -> (String, (u8, u8, u8)) {
     // The place in OTHERS another agent's name falls on (a client with no name: the first).
     let own = |s: &str| if s.is_empty() { 0 } else { s.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % OTHERS.len() };
