@@ -41,13 +41,16 @@ def watches():
 
 
 def runs_watch(line):
-    """Whether a doppel.exe command line runs `watch`: the first word after the program (doppel takes its command
-    there), not a word of the program's path (C:\\QA watch builds\\doppel.exe). One that cannot be split counts."""
+    """Whether a doppel.exe command line runs `watch`: the word after the program (doppel takes its command there),
+    not a word of the program's path, quoted or not (C:\\QA watch builds\\doppel.exe mcp: no; C:\\QA builds\\doppel.exe
+    watch: yes; the program is the first word that ends in doppel.exe, or is doppel). One that cannot be split, or
+    with no such word, counts."""
     try:
-        words = shlex.split(line, posix=False)
+        words = [w.strip('"').lower() for w in shlex.split(line, posix=False)]
     except ValueError:
         return True
-    return len(words) > 1 and words[1].strip('"').lower() == "watch"
+    at = next((i for i, w in enumerate(words) if w.endswith("doppel.exe") or w in ("doppel", "doppel.exe")), None)
+    return at is None or words[at + 1:at + 2] == ["watch"]
 
 
 def main(argv):

@@ -147,7 +147,9 @@ $f.Add_Shown({ $b.Focus(); $s.Start() })
 """
 TICKER = r"""
 Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object Windows.Forms.Form; $f.Text = 'caret ticker'; $f.StartPosition = 'Manual'; $f.Location = '1300,200'; $f.Size = '420,160'
+$f = New-Object Windows.Forms.Form; $f.Text = 'caret ticker'; $f.StartPosition = 'Manual'; $f.Size = '420,160'
+# In the corner of the screen it is on, whatever its size (beside the window that sleeps, at 300,200 to 800,500).
+$a = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; $f.Location = New-Object Drawing.Point([Math]::Max(0, $a.Right - 440), [Math]::Max(0, $a.Bottom - 180))
 $l = New-Object Windows.Forms.Label; $l.Dock = 'Fill'; $l.Font = New-Object Drawing.Font('Consolas', 28); $f.Controls.Add($l)
 $k = New-Object Windows.Forms.Timer; $k.Interval = 100; $k.Add_Tick({ $l.Text = [DateTime]::Now.ToString('HH:mm:ss.f') }); $k.Start()
 [void]$f.ShowDialog()
@@ -165,10 +167,12 @@ def guest_of(pid):
 
 
 def ended_within(pid, secs):
-    k = ctypes.windll.kernel32
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
     h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not h:
-        return True  # gone already
+        # Gone already (no such process: ERROR_INVALID_PARAMETER); any other refusal (access denied) is of one
+        # that may still run.
+        return ctypes.get_last_error() == 87
     try:
         return k.WaitForSingleObject(h, int(secs * 1000)) == 0
     finally:
