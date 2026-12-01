@@ -17,13 +17,20 @@ fn commands(agent: &str, exe: &Path) -> [String; 2] {
 }
 
 /// A word as PowerShell reads it back as it is: one with anything but letters, digits and `_ . : \ / -` in it
-/// (a space, `&`, `;`, `$`, a quote...) in single quotes, a quote in it doubled.
+/// (a space, `&`, `;`, `$`, a quote...) in single quotes, each single quote in it doubled: PowerShell takes the
+/// curly ones (U+2018 to U+201B) for one too (about_Quoting_Rules).
 fn word(w: &str) -> String {
     if !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "_.:\\/-".contains(c)) {
-        w.to_string()
-    } else {
-        format!("'{}'", w.replace('\'', "''"))
+        return w.to_string();
     }
+    let mut quoted = String::from("'");
+    for c in w.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted + "'"
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -38,7 +45,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     println!(
         "\nThe first takes away a registration made before (from where the exe was); it says so when there is none.\n\
-         Give the second any settings that registration had (such as -e DOPPEL_BACKEND=hidden) again."
+         Give the second any settings that registration had again (Claude Code: -e NAME=value, Codex: --env NAME=value)."
     );
     Ok(())
 }
@@ -57,6 +64,7 @@ mod tests {
         assert_eq!(word(r"C:\R&D\doppel.exe"), r"'C:\R&D\doppel.exe'");
         assert_eq!(word(r"C:\O'Brien\$x;`(y)\doppel.exe"), r"'C:\O''Brien\$x;`(y)\doppel.exe'");
         assert_eq!(word(""), "''");
+        assert_eq!(word("C:\\O\u{2019}Brien\\doppel.exe"), "'C:\\O\u{2019}\u{2019}Brien\\doppel.exe'", "a curly quote is one too");
     }
 
     #[test]
