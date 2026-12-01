@@ -16,6 +16,7 @@ u.FindWindowW.restype = w.HWND
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
 u.GetForegroundWindow.restype = w.HWND
+u.IsWindow.argtypes = [w.HWND]
 WM_APP, WM_CONTEXTMENU, WM_CANCELMODE, WM_CLOSE, NIN_SELECT = 0x8000, 0x007B, 0x001F, 0x0010, 0x400
 results = []
 
@@ -141,7 +142,7 @@ def menu_items(tray, again=True, choose=""):
 if u.FindWindowW("DoppeldeskTray", None) or windows_of("DoppeldeskWatch"):
     sys.exit("a doppel tray or doppel watch is already running; close it first (this test counts and closes viewers)")
 tray_p = subprocess.Popen([DOPPEL, "tray"])
-c = None
+c, ours = None, []
 try:
     tray = wait(lambda: u.FindWindowW("DoppeldeskTray", None) or None, 10)
     check("the icon is in the notification area", wait(lambda: icon_shown(tray) or None, 5))
@@ -176,6 +177,7 @@ try:
 
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
     check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
+    ours = windows_of("DoppeldeskWatch")  # this test's viewer: Quit must close it, and only it is cleaned up after
     u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)
     time.sleep(1.5)
     check("another click brings it forward instead of opening a second", len(windows_of("DoppeldeskWatch")) == 1)
@@ -191,13 +193,14 @@ try:
     _, quit_ = menu_items(tray, choose="끝내기" if any(n == "끝내기" for n, _, _ in after) else "Quit")
     tray_p.wait(10)
     check("quitting takes the icon away", quit_ and tray_p.returncode == 0 and not icon_shown(tray))
-    check("quitting closes the viewer too", wait(lambda: not windows_of("DoppeldeskWatch") or None, 10))
+    check("quitting closes the viewer too", wait(lambda: not any(u.IsWindow(h) for h in ours) or None, 10))
 finally:
     if c:
         c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
     if tray_p.poll() is None:
         tray_p.kill()
-    for h in windows_of("DoppeldeskWatch"):  # this test's own (none was open before it: gui_ok.py)
-        u.PostMessageW(h, WM_CLOSE, 0, 0)
+    for h in ours:  # this test's own viewer only, if it is still there
+        if u.IsWindow(h):
+            u.PostMessageW(h, WM_CLOSE, 0, 0)
 print("tray", "ok" if results and all(results) else "FAILED")
 sys.exit(0 if results and all(results) else 1)
