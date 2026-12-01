@@ -312,7 +312,7 @@ struct State {
     /// A dialog to ask the person with, as soon as this state is not in use.
     want: Option<Want>,
     /// The folders of the sessions found that run (`tray::running`, as the tray lists them), looked at with each
-    /// beat: only these come on screen (`sessions::comes_on`) and are among the agents told apart.
+    /// beat: the agents told apart are these. (Whether a session comes on screen is looked at then, `sessions::comes_on`.)
     running: Vec<PathBuf>,
     /// What is on its way in the window.
     mv: Motion,

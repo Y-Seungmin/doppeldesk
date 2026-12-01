@@ -511,7 +511,8 @@ pub(crate) fn open_watch() {
 
 /// Whether the session of folder `dir` (`name`: as `view::session_dirs` names it) runs: its helper reported ready
 /// and still beats, and its MCP server still runs (a hidden desktop's folder is named by it, a Sandbox's mailbox has
-/// `server.pid`). The tray lists these; the viewer shows only these (`State::running`) and tells them apart as agents.
+/// `server.pid`). The tray lists these; the viewer takes only these on screen (`sessions::comes_on`) and tells them
+/// apart as agents (`State::running`).
 pub(crate) fn running(name: &str, dir: &Path) -> bool {
     let hidden = name.strip_prefix("hidden desktop ").and_then(|p| p.parse::<u32>().ok());
     // A Sandbox's server.pid sits beside its mailbox, where the Sandbox cannot write.

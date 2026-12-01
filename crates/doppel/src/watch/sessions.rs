@@ -77,7 +77,8 @@ fn stays(control: bool, quiet_for: Option<Duration>) -> bool {
 }
 
 /// The folders of the sessions found that run (`tray::running`: what the tray lists, a hidden desktop's and a
-/// Sandbox's alike). Made with each beat, the only place this window looks at processes (`State::running`).
+/// Sandbox's alike). Made with each beat (`State::running`); the other place this window looks at processes is
+/// `comes_on`'s `runs`.
 fn running_of(sources: &[Source]) -> Vec<PathBuf> {
     sources.iter().filter(|x| crate::tray::running(&x.name, &x.dir)).map(|x| x.dir.clone()).collect()
 }
