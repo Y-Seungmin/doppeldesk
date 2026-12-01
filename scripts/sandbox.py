@@ -1,4 +1,4 @@
-"""Click + screenshot test of doppel-guest inside Windows Sandbox (Pro/Enterprise/Education only).
+"""Click + screenshot test of the guest inside Windows Sandbox (Pro/Enterprise/Education only).
 Opens a Sandbox window for about a minute. The guest starts at logon next to a test form (sandbox/form.ps1)
 that counts clicks on its button; the test clicks it with the window normal and then minimized.
 Run after `cargo build --release`: python scripts/sandbox.py"""
@@ -60,7 +60,8 @@ def wait(cond, secs):
 
 def main():
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(TOOLS); os.makedirs(BOX)
-    shutil.copy(os.path.join(ROOT, "target", "release", "doppel-guest.exe"), TOOLS)
+    # The guest is doppel.exe under the name doppel-guest.exe, as sandbox.rs copies it.
+    shutil.copy(os.path.join(ROOT, "target", "release", "doppel.exe"), os.path.join(TOOLS, "doppel-guest.exe"))
     shutil.copy(os.path.join(ROOT, "scripts", "sandbox", "form.ps1"), TOOLS)
     open(os.path.join(BOX, "inbox.json"), "wb").write(b'{"seq":0}'.ljust(4096, b" "))  # must exist before boot
     logon = (r'cmd /c start "" C:\agent\tools\doppel-guest.exe &amp; '  # XML: & must be escaped

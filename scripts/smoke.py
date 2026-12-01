@@ -1,6 +1,6 @@
 """Smoke test of the built binaries (no sandbox needed).
 1. doppel mcp: initialize, tools/list has the v1 tools, tools/call returns an error result, not a crash.
-2. doppel-guest on a temp mailbox: ready.json appears, ping and an unknown action get replies.
+2. the guest (doppel.exe guest) on a temp mailbox: ready.json appears, ping and an unknown action get replies.
 Run after `cargo build`: python scripts/smoke.py [debug|release]"""
 import json, os, subprocess, sys, tempfile, time
 
@@ -32,7 +32,7 @@ def guest():
     box = tempfile.mkdtemp(prefix="doppel-smoke-")
     inbox = os.path.join(box, "inbox.json")
     open(inbox, "wb").write(b'{"seq":0}'.ljust(4096, b" "))
-    g = subprocess.Popen([os.path.join(BIN, "doppel-guest.exe"), box])
+    g = subprocess.Popen([os.path.join(BIN, "doppel.exe"), "guest", box])
     try:
         t0 = time.time()
         while not os.path.exists(os.path.join(box, "ready.json")):

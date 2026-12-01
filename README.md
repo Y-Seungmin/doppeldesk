@@ -24,7 +24,7 @@ Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`sc
 
 | Windows edition | Backend | What it is |
 |---|---|---|
-| Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (`doppel-guest`) runs inside it and talks to the host through a mapped folder. |
+| Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (the guest, built into `doppel.exe`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
 ## What it does and does not do
@@ -46,11 +46,11 @@ Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`sc
   network. Windows Sandbox is a separate machine that is thrown away.
 - **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More
   info, Run anyway). To check what you downloaded, compare its hash with the first field of the release's
-  `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind). With the zip's path in `$z`,
+  `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind). With the exe's path in `$z`,
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]` says `True` for
   the right file (`install.ps1` checks this itself). Releases made while this repository is public also carry a
-  GitHub build provenance attestation, which says the zip was built by this repository's workflow:
-  `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
+  GitHub build provenance attestation, which says doppel.exe was built by this repository's workflow:
+  `gh attestation verify <doppel.exe> -R Y-Seungmin/doppeldesk`.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys, and a game that draws with OpenGL may come out
   black in screenshots (seen with one); dragging something from one window into another (OLE drag and drop);
@@ -202,7 +202,7 @@ they are (in replies, in `doppel watch`'s log and in the list of minimized windo
 
 ```
 crates/doppel         MCP server (stdio) + CLI       -> doppel.exe
-crates/doppel-guest   helper inside Windows Sandbox  -> doppel-guest.exe
+crates/doppel-guest   helper on the agent desktop    -> built into doppel.exe (`doppel guest`)
 crates/doppel-proto   mailbox protocol shared by both
 scripts/smoke.py      end-to-end check of the built binaries (no sandbox needed)
 scripts/mcp_*.py      end-to-end checks through MCP (mcp_tools.py [hidden], mcp_apps.py; Pillow needed)
@@ -215,7 +215,7 @@ scripts/tray.py          the tray icon: its menu, a click opening the viewer, qu
 scripts/viewers_both.py  several viewers of both kinds on one session
 scripts/mcp_dialog.py    a Save As dialog driven through MCP
 scripts/soak.py          N mixed actions, watching for leaks
-scripts/install_test.ps1 install.ps1: its PATH editing, and an install from a release zip (nothing of yours touched)
+scripts/install_test.ps1 install.ps1: its PATH editing, and an install from a release's doppel.exe (nothing of yours touched)
 ```
 
 ## Install
@@ -226,27 +226,34 @@ In PowerShell, as yourself (no administrator rights):
 irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
 ```
 
-It downloads the latest release zip and its `.sha256` from GitHub, stops if the two do not agree, copies the files
-to `%LOCALAPPDATA%\Programs\doppeldesk` and adds that folder to your PATH. To also register it with Claude Code or
+It downloads the latest release's `doppel.exe` and its `.sha256` from GitHub, stops if the two do not agree, copies
+it to `%LOCALAPPDATA%\Programs\doppeldesk` and adds that folder to your PATH. To also register it with Claude Code or
 Codex and install the agent skill, run it with switches:
 
 ```
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
 ```
 
-`-Version 0.2.1` picks a release, `-Zip <file>` installs a zip already downloaded (its `.sha256` beside it), and
+`-Version <version>` picks a release (one up to 0.2.1 is a zip: install it with that release's `install.ps1`),
+`-Exe <file>` installs a `doppel.exe` already downloaded (its `.sha256` beside it), and
 `-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove
 doppeldesk` or `codex mcp remove doppeldesk`). `-Skill` puts the skill where Claude Code reads it
 (`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
 that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
-once restarted. Until then an agent that runs the old doppel starts its next session with the new `doppel-guest.exe`,
-of another release: restart the agents that are running after an install.
+once restarted. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
+removed, with its other files), an agent still running 0.2.1 starts no new session until it is restarted.
+
+Or run the release's `doppel.exe` from wherever you keep it, with no install: double-click it for the tray and the
+viewer, and register it with your agent where it is with `doppel register --claude` (or `--codex`; with neither it
+prints the commands). An agent names the exe by its path: after moving it, run `doppel register` again. `doppel
+licenses` prints the licences of what is built into it (the release has THIRD-PARTY-NOTICES.txt beside it too).
 
 The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
 files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
-in the folder, its mark that the folder is doppeldesk's (the release zip does not have it); `-Uninstall` removes it
+in the folder, its mark that the folder is doppeldesk's (the release does not have it); `-Uninstall` removes it
 last, so an uninstall that stops part way, a doppel still running, is finished by running it again. A folder where
-a release zip was unpacked by hand has no mark: put an empty `.doppeldesk` in it (`New-Item <folder>\.doppeldesk`), or
+`doppel.exe` was put by hand (or an earlier release's zip unpacked) has no mark: put an empty `.doppeldesk` in it
+(`New-Item <folder>\.doppeldesk`), or
 empty it, before running the script for it. These rules guard against mistakes such as a wrong
 `-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
 
@@ -268,9 +275,11 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
+(`doppel register --claude` does the first, for the exe it is run from.)
+
 `doppel skill install` writes over a skill that is there, with any changes you made to it. `doppel skill install --dir
 <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
-The same file is `skills/doppeldesk/SKILL.md` here and in the release zip.
+The same file is `skills/doppeldesk/SKILL.md` here, built into doppel.exe.
 
 ### Other clients
 
@@ -336,15 +345,15 @@ controls alone and said "Cannot read image (this model does not support image in
 `opencode mcp list` said "No MCP servers configured" while the run used the server from its `opencode.jsonc`. One short task each: it says
 the tools are reached and their pictures read, not how well each agent does longer work.
 
-Release zip (both programs, README, LICENSE, THIRD-PARTY-NOTICES.txt, plus a .sha256 file) in `dist/`:
+The release (doppel.exe with a .sha256 file, and THIRD-PARTY-NOTICES.txt) in `dist/`:
 
 ```
 python scripts/package.py
 ```
 
 GitHub Actions (`.github/workflows/build.yml`) runs clippy, the unit tests and the same packaging on every push and
-pull request and keeps the zip as an artifact. Pushing a tag `v<version>` that matches `Cargo.toml` publishes a GitHub
-release with the zip and its `.sha256`.
+pull request and keeps them as an artifact. Pushing a tag `v<version>` that matches `Cargo.toml` publishes a GitHub
+release with doppel.exe, its `.sha256` and THIRD-PARTY-NOTICES.txt.
 
 ## License
 

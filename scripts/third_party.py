@@ -1,4 +1,4 @@
-"""Write THIRD-PARTY-NOTICES.txt: every crate built into doppel.exe and doppel-guest.exe for Windows x64 (normal
+"""Write THIRD-PARTY-NOTICES.txt: every crate built into doppel.exe for Windows x64 (normal
 dependencies of the workspace, followed through the dependency graph), with its licence and the licence and notice
 files it ships. Uses only `cargo metadata` and the crate sources cargo has already downloaded.
 Run: python scripts/third_party.py   (fails if a crate has no licence text to copy)"""
@@ -44,7 +44,7 @@ def main():
             missing.append("%s %s" % (p["name"], p["version"]))
         parts.append(head + "\n" + "\n".join(texts))
 
-    intro = ("doppeldesk is MIT licensed (see LICENSE). Its programs, doppel.exe and doppel-guest.exe, include the "
+    intro = ("doppeldesk is MIT licensed (see LICENSE). Its program, doppel.exe, includes the "
              "following %d open-source crates. Each is listed with its licence and the licence and notice files it "
              "ships with.\n" % len(crates))
     sep = "\n" + "=" * 78 + "\n\n"

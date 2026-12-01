@@ -34,17 +34,15 @@ jobs:
       - name: Unit tests
         run: cargo test --release --locked
 
-      - name: Package (build, third-party notices, smoke test, zip)
+      - name: Package (third-party notices, build, smoke test, doppel.exe and its .sha256)
         run: python scripts/package.py
 
       - name: Third-party notices are up to date in the repository
         run: git diff --exit-code -- THIRD-PARTY-NOTICES.txt
 
-      - name: install.ps1 (PATH editing, and an install from the zip into a temporary folder)
+      - name: install.ps1 (PATH editing, and an install from doppel.exe into a temporary folder)
         shell: powershell
-        run: |
-          $zip = (Get-ChildItem dist\*.zip | Select-Object -First 1).FullName
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_test.ps1 -Zip $zip
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_test.ps1 -Exe dist\doppel.exe
 
       - uses: actions/upload-artifact@v7
         with:
@@ -73,14 +71,14 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
-          ls dist/doppeldesk-$version-windows-x64.zip
+          ls dist/doppel.exe dist/doppel.exe.sha256 dist/THIRD-PARTY-NOTICES.txt
 
       # actions/attest is what actions/attest-build-provenance (v4) wraps; its default is SLSA build provenance.
-      - name: Build provenance of the zip (public repository only)
+      - name: Build provenance of doppel.exe (public repository only)
         if: ${{ github.event.repository.private == false }}
         uses: actions/attest@v4
         with:
-          subject-path: dist/*.zip
+          subject-path: dist/doppel.exe
 
       - name: GitHub release
         env:

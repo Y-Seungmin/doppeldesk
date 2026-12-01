@@ -24,7 +24,7 @@ AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트
 
 | Windows 에디션 | 백엔드 | 무엇인지 |
 |---|---|---|
-| Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel-guest`)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
+| Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel.exe`에 들어 있는 게스트)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
 | Home (또는 `backend: "hidden"`) | 숨은 데스크탑 | 사용자 세션 안의 두 번째 데스크탑 객체(`CreateDesktop`)로, 약 0.1초면 준비됩니다. 스크린샷은 `PrintWindow`로 합성하고, 입력은 창 메시지로 들어가며 실제 마우스나 키보드는 쓰지 않습니다. 클릭은 웹/Electron과 표준 Win32 컨트롤에서 동작하고, 실제 커서를 읽는 앱(Tk, 게임)에서는 동작하지 않습니다. 층(layered) 오버레이 창의 비치는 부분도 거기서는 클릭을 받습니다. 주 모니터만 됩니다. 보안 경계가 아닙니다: 프로그램은 사용자 권한으로 돕니다. 사용자 데스크탑에 이미 열려 있는 프로그램(같은 프로필의 브라우저)은 창을 거기에 열 수 있습니다. 그 위에서 시작한 것은 모두 job object에 들어가서 세션과 함께 끝납니다. |
 
 ## 하는 일과 하지 않는 일
@@ -46,11 +46,11 @@ AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트
   Windows Sandbox는 별도의 기계이고 쓰고 나면 버려집니다.
 - **서명 안 됨.** `doppel.exe`를 처음 실행할 때 Windows SmartScreen이 경고할 수 있습니다("Windows의 PC 보호": 추가
   정보, 실행). 받은 파일을 확인하려면 그 해시를 릴리스의 `.sha256` 파일 첫 칸과 비교하세요(소문자로 되어 있고,
-  PowerShell의 `-eq`는 대소문자를 가리지 않음). zip 경로가 `$z`에 있으면
+  PowerShell의 `-eq`는 대소문자를 가리지 않음). exe 경로가 `$z`에 있으면
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]`이 맞는 파일에서
   `True`를 냅니다(`install.ps1`은 이것을 스스로 확인합니다). 이 저장소가 공개된 동안 만든 릴리스에는 GitHub 빌드 출처
-  증명(attestation)도 붙어서, zip이 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
-  `gh attestation verify <zip> -R Y-Seungmin/doppeldesk`.
+  증명(attestation)도 붙어서, doppel.exe가 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
+  `gh attestation verify <doppel.exe> -R Y-Seungmin/doppeldesk`.
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
   에이전트의 클릭과 키를 무시할 수 있고, OpenGL로 그리는 게임은 스크린샷에 검게 나올 수 있습니다(하나에서 봄). 한
   창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
@@ -193,7 +193,7 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
 
 ```
 crates/doppel         MCP 서버(stdio) + CLI          -> doppel.exe
-crates/doppel-guest   Windows Sandbox 안의 도우미     -> doppel-guest.exe
+crates/doppel-guest   에이전트 데스크탑의 도우미      -> doppel.exe에 들어감(`doppel guest`)
 crates/doppel-proto   둘이 같이 쓰는 mailbox 프로토콜
 scripts/smoke.py      빌드된 바이너리의 처음부터 끝까지 확인(샌드박스 필요 없음)
 scripts/mcp_*.py      MCP를 거친 처음부터 끝까지 확인(mcp_tools.py [hidden], mcp_apps.py; Pillow 필요)
@@ -206,7 +206,7 @@ scripts/tray.py          트레이 아이콘: 메뉴, 클릭하면 viewer 열기
 scripts/viewers_both.py  한 세션에 두 종류의 viewer 여러 개
 scripts/mcp_dialog.py    MCP로 조작하는 다른 이름으로 저장 대화상자
 scripts/soak.py          섞인 동작 N개, 누수 지켜보기
-scripts/install_test.ps1 install.ps1: PATH 편집, 그리고 릴리스 zip에서 설치(사용자의 것은 건드리지 않음)
+scripts/install_test.ps1 install.ps1: PATH 편집, 그리고 릴리스의 doppel.exe로 설치(사용자의 것은 건드리지 않음)
 ```
 
 ## 설치
@@ -217,26 +217,33 @@ PowerShell에서, 사용자 권한으로(관리자 권한 없이):
 irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
 ```
 
-최신 릴리스 zip과 그 `.sha256`을 GitHub에서 받고, 둘이 맞지 않으면 멈추고, 파일을 `%LOCALAPPDATA%\Programs\doppeldesk`에
-복사한 뒤 그 폴더를 PATH에 넣습니다. Claude Code나 Codex에 등록하고 에이전트 스킬도 설치하려면 스위치를 붙여
+최신 릴리스의 `doppel.exe`와 그 `.sha256`을 GitHub에서 받고, 둘이 맞지 않으면 멈추고, 그것을
+`%LOCALAPPDATA%\Programs\doppeldesk`에 복사한 뒤 그 폴더를 PATH에 넣습니다. Claude Code나 Codex에 등록하고 에이전트 스킬도 설치하려면 스위치를 붙여
 실행하세요:
 
 ```
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
 ```
 
-`-Version 0.2.1`은 릴리스를 고르고, `-Zip <file>`은 이미 받은 zip을 설치하고(그 `.sha256`이 옆에 있어야 함),
+`-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스의 `install.ps1`로 설치), `-Exe <file>`은 이미 받은
+`doppel.exe`를 설치하고(그 `.sha256`이 옆에 있어야 함),
 `-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove doppeldesk`나
 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
 에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
-있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 그때까지 옛 doppel을
-돌리는 에이전트는 다음 세션을 새 `doppel-guest.exe`(다른 릴리스)로 시작합니다: 설치한 뒤에는 돌고 있는 에이전트를 다시
-시작하세요.
+있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 도우미가 옆에 따로
+있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
+에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
+
+설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜨고, `doppel register
+--claude`(또는 `--codex`, 둘 다 없으면 명령만 출력)로 그 자리 그대로 에이전트에 등록합니다. 에이전트는 exe를 경로로
+기억하니 옮긴 뒤에는 `doppel register`를 다시 실행하세요. `doppel licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는
+THIRD-PARTY-NOTICES.txt도 따로 있음).
 
 폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
 심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
-것이라는 표지입니다(릴리스 zip에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
-멈춘 제거도 다시 실행하면 마저 끝납니다. 릴리스 zip을 손으로 푼 폴더에는 표지가 없습니다: 스크립트를 그 폴더에 돌리기
+것이라는 표지입니다(릴리스에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
+멈춘 제거도 다시 실행하면 마저 끝납니다. `doppel.exe`를 손으로 넣은 폴더(또는 예전 릴리스 zip을 손으로 푼 폴더)에는
+표지가 없습니다: 스크립트를 그 폴더에 돌리기
 전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 이 규칙들은 잘못 준 `-Dir` 같은
 실수를 막습니다. 스크립트가 도는 동안 사용자 권한으로 도는 다른 프로그램이 폴더를 바꾸는 것까지는 막지 않습니다.
 
@@ -258,9 +265,11 @@ claude mcp add doppeldesk -- C:\path\to\doppel.exe mcp
 doppel skill install
 ```
 
+(`doppel register --claude`가 첫 줄을, 실행한 그 exe로 해 줍니다.)
+
 `doppel skill install`은 이미 있는 스킬을 덮어씁니다(손으로 고친 내용도 사라짐). `doppel skill install --dir <folder>`는
 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.
-같은 파일이 여기와 릴리스 zip의 `skills/doppeldesk/SKILL.md`입니다.
+같은 파일이 여기의 `skills/doppeldesk/SKILL.md`이고, doppel.exe에 들어 있습니다.
 
 ### 다른 클라이언트
 
@@ -326,14 +335,15 @@ support image input)"라고 했습니다. 그 폴더에서 `opencode mcp list`�
 `opencode.jsonc`의 서버를 썼습니다. 각자 짧은 작업 하나라서, 도구에 닿고 그림을 읽는다는 것만 말하고 각 에이전트가 더 긴
 일을 얼마나 잘하는지는 말하지 않습니다.
 
-릴리스 zip(두 프로그램, README, LICENSE, THIRD-PARTY-NOTICES.txt, 그리고 .sha256 파일)을 `dist/`에:
+릴리스(doppel.exe와 그 .sha256 파일, THIRD-PARTY-NOTICES.txt)를 `dist/`에:
 
 ```
 python scripts/package.py
 ```
 
-GitHub Actions(`.github/workflows/build.yml`)가 push와 pull request마다 clippy, 단위 시험, 같은 패키징을 돌리고 zip을
-artifact로 남깁니다. `Cargo.toml`과 맞는 태그 `v<version>`을 push하면 zip과 `.sha256`이 든 GitHub 릴리스가 나갑니다.
+GitHub Actions(`.github/workflows/build.yml`)가 push와 pull request마다 clippy, 단위 시험, 같은 패키징을 돌리고 그
+결과를 artifact로 남깁니다. `Cargo.toml`과 맞는 태그 `v<version>`을 push하면 doppel.exe, 그 `.sha256`,
+THIRD-PARTY-NOTICES.txt가 든 GitHub 릴리스가 나갑니다.
 
 ## 라이선스
 

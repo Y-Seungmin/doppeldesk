@@ -55,7 +55,7 @@ try:
     c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", FORM])
     fw = wait(lambda: form(c), 30)[0]
     mb = os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid), "mailbox")
-    guest = child_pid(c.p.pid, "doppel-guest.exe")
+    guest = child_pid(c.p.pid, "doppel.exe")  # the guest is the server's exe, run as `doppel guest`
     cx, cy = fw["x"] + fw["w"] // 2, fw["y"] + fw["h"] // 2
     t_start = time.time()
     for i in range(N + 1):

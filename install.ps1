@@ -2,14 +2,14 @@
 #
 #   irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Skill
-#   .\install.ps1 -Zip .\doppeldesk-0.2.1-windows-x64.zip      (a zip already downloaded; its .sha256 beside it)
+#   .\install.ps1 -Exe .\doppel.exe      (a release's doppel.exe already downloaded; its .sha256 beside it)
 #   .\install.ps1 -Uninstall
 #
-# It downloads the release zip and its .sha256 from GitHub, stops unless the two agree, copies the files to
+# It downloads the release's doppel.exe and its .sha256 from GitHub, stops unless the two agree, copies it to
 # %LOCALAPPDATA%\Programs\doppeldesk and adds that folder to the user's PATH. It registers doppeldesk with an
 # agent only when asked (-Claude, -Codex), and installs the agent skill only when asked (-Skill).
 #
-# What it guards against: mistakes (a wrong -Dir, files of yours in it, a zip that is not the release's). Out of
+# What it guards against: mistakes (a wrong -Dir, files of yours in it, an exe that is not the release's). Out of
 # its scope: another program running as you that arranges or swaps the folder while this runs (links put in
 # place, files changed between the look and the copy); a program with your rights could change the files anyway.
 [CmdletBinding()]
@@ -18,8 +18,8 @@
 param(
     # A release, as "0.2.1" or "v0.2.1". Default: the latest.
     [Alias('Version')][string]$DoppelVersion,
-    # A release zip on this computer instead of a download. Its .sha256 file must be beside it.
-    [Alias('Zip')][string]$DoppelZip,
+    # A release's doppel.exe on this computer instead of a download. Its .sha256 file must be beside it.
+    [Alias('Exe')][string]$DoppelExe,
     [Alias('Dir')][string]$DoppelDir = (Join-Path $env:LOCALAPPDATA 'Programs\doppeldesk'),
     [Alias('Claude')][switch]$DoppelClaude,
     [Alias('Codex')][switch]$DoppelCodex,
@@ -32,7 +32,7 @@ param(
 # person's PowerShell session.
 & {
     $ErrorActionPreference = 'Stop'
-    $Version, $Zip, $Dir, $Claude, $Codex, $Skill, $NoPath, $Uninstall = $DoppelVersion, $DoppelZip, $DoppelDir, $DoppelClaude, $DoppelCodex, $DoppelSkill, $DoppelNoPath, $DoppelUninstall
+    $Version, $Exe, $Dir, $Claude, $Codex, $Skill, $NoPath, $Uninstall = $DoppelVersion, $DoppelExe, $DoppelDir, $DoppelClaude, $DoppelCodex, $DoppelSkill, $DoppelNoPath, $DoppelUninstall
     $repo = 'Y-Seungmin/doppeldesk'
 
     # The user's PATH as a list of folders with `folder` in it (`present`) or not: every other entry is kept as it
@@ -86,20 +86,23 @@ param(
         return $true
     }
 
-    # The folder holds doppeldesk's files and nothing else: the release's files, the copies an install makes of
-    # its two programs while it replaces them (<name>.old<.ext> moved aside, <name>.new<.ext> written before going
-    # in), the two folders of the skill, and the mark (.doppeldesk, an empty file the zip does not have) that says
-    # the folder is doppeldesk's. What else is there, a folder in place of a file, or a link (junction, symbolic
-    # link) anywhere, and the folder is not touched at all: no file of anyone else's can be written over or
-    # removed, and nothing outside it can be reached through it. A name counts as the release spells it, case and
-    # all: a folder may tell case apart (SKILLS beside skills).
-    $files = @('doppel.exe', 'doppel-guest.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
+    # The folder holds doppeldesk's files and nothing else: the release's program, doppel.exe, the files releases up
+    # to 0.2.1 put beside it (the guest was a program of its own then: doppel-guest.exe, and the documents and the
+    # skill's two folders), the copies an install makes of a program while it replaces it (<name>.old<.ext> moved
+    # aside, <name>.new<.ext> written before going in), and the mark (.doppeldesk, an empty file the release does not
+    # have) that says the folder is doppeldesk's. What else is there, a folder in place of a file, or a link
+    # (junction, symbolic link) anywhere, and the folder is not touched at all: no file of anyone else's can be
+    # written over or removed, and nothing outside it can be reached through it. A name counts as the release spells
+    # it, case and all: a folder may tell case apart (SKILLS beside skills).
+    $main, $oldHelper = 'doppel.exe', 'doppel-guest.exe'
+    $programs = @($main)
+    # What an earlier release put there: taken away by an install (the old guest moved aside, as it may still run a
+    # session of a doppel started before) and by the uninstall.
+    $oldDocs = @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'skills\doppeldesk\SKILL.md')
     $folders = @('skills', 'skills\doppeldesk')
-    $main, $helper = 'doppel.exe', 'doppel-guest.exe'
-    $programs = @($main, $helper)
-    $docs = @($files | Where-Object { $programs -notcontains $_ })
+    $files = @($main, $oldHelper) + $oldDocs
     function Get-AsideName([string]$rel, [string]$as = 'old') { [IO.Path]::ChangeExtension($rel, ".$as" + [IO.Path]::GetExtension($rel)) }
-    $copies = @($programs | ForEach-Object { Get-AsideName $_; Get-AsideName $_ 'new' })
+    $copies = @(@($main, $oldHelper) | ForEach-Object { Get-AsideName $_; Get-AsideName $_ 'new' })
     $mark = '.doppeldesk'
     $mayBe = @($files) + $copies + $mark
     $isLink = { param($item) [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
@@ -162,8 +165,8 @@ param(
     }
     # The folder is doppeldesk's when its mark is in it (an empty file: one with something in it, or a link, was
     # refused above). Anything else that is there and not empty is the person's, even with files by the release's
-    # names in it. install.ps1 was never released without the mark; a folder where the zip was unpacked by hand
-    # gets an empty .doppeldesk by hand, or is emptied first (README).
+    # names in it. install.ps1 was never released without the mark; a folder where doppel.exe (or an earlier
+    # release's zip) was put by hand gets an empty .doppeldesk by hand, or is emptied first (README).
     $markPath = Join-Path $Dir $mark
     $there = Test-Path -LiteralPath $Dir
     $owned = $there -and (Test-Path -LiteralPath $markPath -PathType Leaf)
@@ -183,7 +186,7 @@ param(
         # the mark: until then the folder stays doppeldesk's, so an uninstall that stops at any step is finished by
         # running it again. Last the folder, empty.
         try {
-            foreach ($rel in $copies + $programs + $docs) {
+            foreach ($rel in $copies + $programs + @($oldHelper) + $oldDocs) {
                 $p = Join-Path $Dir $rel
                 if (Test-Path -LiteralPath $p) { Remove-InstallFile $p }
             }
@@ -202,71 +205,40 @@ param(
     }
 
     if (-not $empty -and -not $owned) {
-        throw "$Dir is not empty and has no doppeldesk mark (an empty $mark); nothing was changed. Choose another folder with -Dir, or see the README for a folder where the zip was unpacked by hand."
+        throw "$Dir is not empty and has no doppeldesk mark (an empty $mark); nothing was changed. Choose another folder with -Dir, or see the README for a folder where doppel.exe was put by hand."
     }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) ('doppeldesk-install-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
     $tls = [Net.ServicePointManager]::SecurityProtocol
     try {
-        if ($Zip) {
-            $given = (Resolve-Path -LiteralPath $Zip).Path
-            if (-not (Test-Path -LiteralPath "$given.sha256")) { throw "$given.sha256 is missing: the zip is not installed without its checksum" }
-            # A copy of its own: what is checked is what is unpacked, whatever happens to the file given meanwhile.
-            $zipPath = Join-Path $work (Split-Path $given -Leaf)
-            Copy-Item -LiteralPath $given -Destination $zipPath
-            Copy-Item -LiteralPath "$given.sha256" -Destination "$zipPath.sha256"
+        # What is installed is a copy of its own, named as it goes in: what is checked is what is copied, whatever
+        # happens to the file given meanwhile.
+        $exePath = Join-Path $work $main
+        if ($Exe) {
+            $given = (Resolve-Path -LiteralPath $Exe).Path
+            if (-not (Test-Path -LiteralPath "$given.sha256")) { throw "$given.sha256 is missing: the exe is not installed without its checksum" }
+            Copy-Item -LiteralPath $given -Destination $exePath
+            Copy-Item -LiteralPath "$given.sha256" -Destination "$exePath.sha256"
         } else {
             [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12
             $api = "https://api.github.com/repos/$repo/releases/" + $(if ($Version) { 'tags/v' + $Version.TrimStart('v', 'V') } else { 'latest' })
             $release = Invoke-RestMethod -Uri $api -UseBasicParsing -Headers @{ 'User-Agent' = 'doppeldesk-install' }
-            $asset = @($release.assets | Where-Object { $_.name -like 'doppeldesk-*-windows-x64.zip' })[0]
-            # The checksum of that zip, by its name.
-            $sum = if ($asset) { @($release.assets | Where-Object { $_.name -eq "$($asset.name).sha256" })[0] }
-            if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no windows-x64 zip with its .sha256" }
-            $zipPath = Join-Path $work $asset.name
-            Write-Host "Downloading $($asset.name) ($($release.tag_name))"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
-            Invoke-WebRequest -Uri $sum.browser_download_url -OutFile "$zipPath.sha256" -UseBasicParsing
+            $asset = @($release.assets | Where-Object { $_.name -eq $main })[0]
+            $sum = if ($asset) { @($release.assets | Where-Object { $_.name -eq "$main.sha256" })[0] }
+            if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no doppel.exe with its .sha256 (releases up to 0.2.1 are zips: install those with the install.ps1 of that release)" }
+            Write-Host "Downloading $main ($($release.tag_name))"
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exePath -UseBasicParsing
+            Invoke-WebRequest -Uri $sum.browser_download_url -OutFile "$exePath.sha256" -UseBasicParsing
         }
 
-        $want = ("$(Get-Content -LiteralPath "$zipPath.sha256" -TotalCount 1)".Trim() -split '\s+')[0].ToLowerInvariant()
-        $have = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $want = ("$(Get-Content -LiteralPath "$exePath.sha256" -TotalCount 1)".Trim() -split '\s+')[0].ToLowerInvariant()
+        $have = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($want -notmatch '^[0-9a-f]{64}$' -or $want -ne $have) {
-            throw "checksum mismatch for $(Split-Path $zipPath -Leaf): the .sha256 file says '$want', the zip is $have. Nothing was installed."
+            throw "checksum mismatch for $(if ($Exe) { Split-Path $Exe -Leaf } else { $main }): the .sha256 file says '$want', the exe is $have. Nothing was installed."
         }
         Write-Host "sha256 ok: $have"
-
-        # The zip holds exactly the files and folders this script knows, under one folder: read from its entries as
-        # they are written (unpacking would tidy a name such as top/./README.md), each part of a name a plain name.
-        # A release with other files needs the install.ps1 that came with it.
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
-        try { $entries = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
-        $tops = New-Object 'Collections.Generic.HashSet[string]'
-        $seen = New-Object 'Collections.Generic.HashSet[string]'
-        $found = New-Object Collections.ArrayList
-        $extra = New-Object Collections.ArrayList
-        foreach ($entry in $entries) {
-            $parts = @($entry.Replace('\', '/').Split('/'))
-            $isDir = $parts[-1] -eq ''
-            if ($isDir) { $parts = @($parts[0..($parts.Count - 2)]) }
-            if (@($parts | Where-Object { $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' }).Count) { [void]$extra.Add($entry); continue }
-            # A name twice: unpacking would keep one of them.
-            if (-not $seen.Add($parts -join '/')) { [void]$extra.Add("$($parts -join '/') (twice)"); continue }
-            [void]$tops.Add($parts[0])
-            $rel = @($parts | Select-Object -Skip 1) -join '\'
-            if (-not $rel) { if (-not $isDir) { [void]$extra.Add($entry) }; continue }
-            if (& $holds $(if ($isDir) { $folders } else { $files }) $rel) { if (-not $isDir) { [void]$found.Add($rel) } } else { [void]$extra.Add($rel) }
-        }
-        if ($tops.Count -ne 1) { throw "the zip does not hold one folder at its top ($(@($tops) -join ', ')); nothing was installed" }
-        $missing = @($files | Where-Object { -not (& $holds $found $_) })
-        if ($missing -or $extra.Count) {
-            throw "the zip does not hold what this installer knows (missing: $($missing -join ', '); not known: $($extra -join ', ')); nothing was installed. Use the install.ps1 of that release."
-        }
-        $out = Join-Path $work 'x'
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $out
-        $from = Join-Path $out ([string]@($tops)[0])
+        $from = $work
 
         # The folder and its mark first: from here on the folder is doppeldesk's for a later run, wherever this one
         # stops. Until a program is moved, a step that fails takes away what this run made.
@@ -297,8 +269,8 @@ param(
                 try { if (Test-Path -LiteralPath $p) { Remove-InstallFile $p } }
                 catch { throw "$p could not be removed ($($_.Exception.Message)); a doppel started before the last install may still run from it: close it and run this again" }
             }
-            # Both new programs beside the old ones: when one cannot be written, the install there is untouched.
-            # What is at those names now is this run's (the copies there were removed above), part-written too.
+            # The new program beside the old one: when it cannot be written, the install there is untouched. What is
+            # at that name now is this run's (the copies there were removed above), part-written too.
             foreach ($rel in $programs) {
                 $p = Join-Path $Dir (Get-AsideName $rel 'new')
                 [void]$wrote.Add($p)
@@ -307,48 +279,44 @@ param(
         } catch {
             $err = $_
             & $undo
-            & $stop 'writing the new programs' $err ''
+            & $stop 'writing the new program' $err ''
         }
-        # Then only renames, four: the old doppel.exe aside, the old doppel-guest.exe aside, the new doppel-guest.exe
-        # in, the new doppel.exe in. Whenever doppel.exe is there, the doppel-guest.exe beside it is of its release
-        # (a doppel that runs can be renamed, not written over). When a rename fails, the ones done are undone in
-        # the opposite order, and an undo that fails stops the rest: doppel.exe is then not there at all rather
-        # than beside a doppel-guest.exe of another release, and running this again (or -Uninstall) finishes.
+        # Then only renames, two: the old doppel.exe aside (a doppel that runs can be renamed, not written over), the
+        # new one in. When the second fails the first is undone, and an undo that fails stops the rest: doppel.exe is
+        # then not there at all, and running this again (or -Uninstall) finishes.
         $at = { param($name) Join-Path $Dir $name }
-        $had = (Test-Path -LiteralPath (& $at $main)) -or (Test-Path -LiteralPath (& $at $helper))
-        $movedMain = $movedHelper = $placedHelper = $false
+        $had = (Test-Path -LiteralPath (& $at $main)) -or (Test-Path -LiteralPath (& $at $oldHelper))
+        $movedMain = $false
         try {
             if (Test-Path -LiteralPath (& $at $main)) { Move-InstallFile (& $at $main) (Get-AsideName $main); $movedMain = $true }
-            if (Test-Path -LiteralPath (& $at $helper)) { Move-InstallFile (& $at $helper) (Get-AsideName $helper); $movedHelper = $true }
-            Move-InstallFile (& $at (Get-AsideName $helper 'new')) $helper; $placedHelper = $true
             Move-InstallFile (& $at (Get-AsideName $main 'new')) $main
         } catch {
             $err = $_
             try {
-                if ($placedHelper) { Move-InstallFile (& $at $helper) (Get-AsideName $helper 'new') }
-                if ($movedHelper) { Move-InstallFile (& $at (Get-AsideName $helper)) $helper }
                 if ($movedMain) { Move-InstallFile (& $at (Get-AsideName $main)) $main }
             } catch {
-                & $stop 'putting the programs in place' "$err; then putting the old ones back: $_" "doppel.exe is $(if (-not (Test-Path -LiteralPath (& $at $main))) { 'not ' })in the folder now. Run this again to install, or with -Uninstall to remove it."
+                & $stop 'putting the program in place' "$err; then putting the old one back: $_" "doppel.exe is $(if (-not (Test-Path -LiteralPath (& $at $main))) { 'not ' })in the folder now. Run this again to install, or with -Uninstall to remove it."
             }
             & $undo
-            & $stop 'putting the programs in place' $err ''
+            & $stop 'putting the program in place' $err ''
         }
-        # The other files, written over in place: when one cannot be, the programs are the new pair already and
-        # running this again writes the rest.
+        # What an earlier release put beside it goes: its guest moved aside (it may still run), its other files
+        # removed, then the skill's folders, empty by then. When one cannot be, the new program is in already and
+        # running this again finishes.
         try {
-            foreach ($f in $folders) {
-                $fp = Join-Path $Dir $f
-                if (-not (Test-Path -LiteralPath $fp)) { New-Item -ItemType Directory -Path $fp | Out-Null; [void]$did.Add("made the folder $fp") }
+            if (Test-Path -LiteralPath (& $at $oldHelper)) { Move-InstallFile (& $at $oldHelper) (Get-AsideName $oldHelper) }
+            foreach ($rel in $oldDocs) {
+                $p = Join-Path $Dir $rel
+                if (Test-Path -LiteralPath $p) { Remove-InstallFile $p }
             }
-            foreach ($rel in $docs) {
-                $to = Join-Path $Dir $rel
-                Copy-InstallFile (Join-Path $from $rel) $to
+            foreach ($rel in $folders[($folders.Count - 1)..0]) {
+                $p = Join-Path $Dir $rel
+                if (Test-Path -LiteralPath $p) { Remove-InstallDir $p }
             }
-        } catch { & $stop 'writing the other files' $_ 'Run this again to finish.' }
-        # The copies the last install moved aside, now that nothing of theirs runs any more (one that still runs
-        # stays until the next install).
-        foreach ($rel in $programs) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -Force -ErrorAction SilentlyContinue }
+        } catch { & $stop 'removing the files of an earlier release' $_ 'Run this again to finish.' }
+        # The copies moved aside, now that nothing of theirs runs any more (one that still runs stays until the next
+        # install).
+        foreach ($rel in @($main, $oldHelper)) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -Force -ErrorAction SilentlyContinue }
         try { $onPath = if ($NoPath) { $false } else { Set-UserPath $Dir $true } }
         catch { & $stop 'changing PATH' $_ 'Run this again, or add the folder to PATH yourself.' }
 

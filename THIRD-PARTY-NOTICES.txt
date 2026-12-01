@@ -1,4 +1,4 @@
-doppeldesk is MIT licensed (see LICENSE). Its programs, doppel.exe and doppel-guest.exe, include the following 78 open-source crates. Each is listed with its licence and the licence and notice files it ships with.
+doppeldesk is MIT licensed (see LICENSE). Its program, doppel.exe, includes the following 78 open-source crates. Each is listed with its licence and the licence and notice files it ships with.
 
 ==============================================================================
 

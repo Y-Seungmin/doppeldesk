@@ -161,7 +161,8 @@ def titles(c):
 
 
 def guest_of(pid):
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='doppel-guest.exe' AND ParentProcessId=%d\").ProcessId" % pid],
+    # The guest is the server's exe, run as `doppel guest` by it.
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='doppel.exe' AND ParentProcessId=%d\").ProcessId" % pid],
                          capture_output=True, text=True).stdout.split()
     return int(out[0]) if out else None
 
