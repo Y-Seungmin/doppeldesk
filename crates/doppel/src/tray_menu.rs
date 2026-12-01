@@ -118,7 +118,7 @@ struct Colours {
     text: Rgb,
     /// What is said beside the text: a session's work and when, a value, an icon.
     muted: Rgb,
-    /// A heading and a submenu's arrow.
+    /// A heading.
     faint: Rgb,
     /// A greyed command's text.
     off: Rgb,
@@ -324,6 +324,14 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
     })
 }
 
+/// The bar at the left of a lit item in `r` (the dark look): 3 px wide, 2 px in from the lit fill, three fifths high.
+fn bar(r: RECT, k: f32) -> RECT {
+    let px = |v: f32| (v * k).round() as i32;
+    let h = (r.bottom - r.top) * 3 / 5;
+    let top = r.top + (r.bottom - r.top - h) / 2;
+    RECT { left: r.left + px(INSET + 2.0), top, right: r.left + px(INSET + 5.0), bottom: top + h }
+}
+
 /// One item in `r` (its own place, from its top-left corner), lit when `hot`, at scale `k`, in `look`'s colours.
 fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32, look: &Colours) {
     let px = |v: f32| (v * k).round() as i32;
@@ -332,7 +340,10 @@ fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32, look: &Colours
     if lit && look.system {
         c.fill(r, look.hot, 1.0);
     } else if lit {
+        // The fill alone is 1.24:1 against the menu: a bar at its left in the text's colour (13.26:1) says which item is
+        // lit (WCAG 2.2, non-text contrast at least 3:1; the user's choice, 2026-12-01).
         c.fill_round(RECT { left: r.left + px(INSET), right: r.right - px(INSET), ..r }, 4.0 * k, look.hot, 1.0);
+        c.fill_round(bar(r, k), 1.5 * k, look.text, 1.0);
     }
     // On a contrast theme's lit item, what is drawn on it is in its text colour.
     let on_hot = |c: Rgb| if lit && look.system { look.hot_text } else { c };
@@ -361,7 +372,8 @@ fn draw_item(c: &Canvas, item: &Item, r: RECT, hot: bool, k: f32, look: &Colours
             }
             let mut right = r.right - px(RIGHT);
             if !more.is_empty() {
-                c.text(RECT { left: right - px(12.0), right, ..r }, &CHEVRON.to_string(), Font::icon(10.0), faint, true);
+                // In the muted colour: 4.52:1 on the lit fill, 5.62:1 on the menu (a dim one was 2.39:1 lit).
+                c.text(RECT { left: right - px(12.0), right, ..r }, &CHEVRON.to_string(), Font::icon(10.0), muted, true);
                 right -= px(18.0);
             }
             if !value.is_empty() {
@@ -456,6 +468,34 @@ mod tests {
     }
 
     #[test]
+    fn the_lit_item_has_a_bar_that_stands_out_and_the_arrow_is_not_dim() {
+        let dark = Colours::of(None);
+        let at = |px: &[u8], w: u32, x: i32, y: i32| {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            (px[i + 2], px[i + 1], px[i]) // BGRA
+        };
+        let near = |a: Rgb, b: Rgb| a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2 && a.2.abs_diff(b.2) <= 2;
+        for k in [1.0, 1.5] {
+            let b = bar(RECT { left: 0, top: 0, right: 300, bottom: (28.0 * k) as i32 }, k);
+            let mid = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            // Lit: the bar in the text's colour; its left the lit fill.
+            let (w, _, px) = picture_in(&[Item::cmd(1, None, "Quit")], Some(0), k, &dark).unwrap();
+            assert!(near(at(&px, w, mid.0, mid.1), FG), "{k}: {:?}", at(&px, w, mid.0, mid.1));
+            // Not lit: no bar.
+            let (w, _, px) = picture_in(&[Item::cmd(1, None, "Quit")], None, k, &dark).unwrap();
+            assert_eq!(at(&px, w, mid.0, mid.1), BG, "{k}");
+        }
+        // The submenu's arrow: brighter than the dim colour it was (its brightest pixel), not brighter than the muted one.
+        let language = Item::Cmd { id: 5, icon: None, text: "Language".into(), check: false, value: String::new(), more: vec![Item::cmd(6, None, "English")], on: true };
+        for hot in [None, Some(0)] {
+            let (w, h, px) = picture_in(std::slice::from_ref(&language), hot, 1.0, &dark).unwrap();
+            let right = w as i32 - RIGHT as i32;
+            let brightest = (right - 12..right).flat_map(|x| (0..h as i32).map(move |y| (x, y))).map(|(x, y)| at(&px, w, x, y).0).max().unwrap();
+            assert!(brightest > DIM.0 + 10 && brightest <= MUT.0 + 2, "{hot:?}: {brightest}");
+        }
+    }
+
+    #[test]
     fn with_a_contrast_theme_the_menu_takes_windows_colours() {
         // GetSysColor's COLORREFs (0x00BBGGRR): a menu of black, white text, a cyan highlight with black text, green grey.
         let look = Colours::of(Some([0x0000_0000, 0x00FF_FFFF, 0x00FF_FF00, 0x0000_0000, 0x0000_FF00]));
@@ -470,6 +510,9 @@ mod tests {
         };
         assert_eq!(at(0, 0), (0, 255, 255));
         assert_eq!(at(w - 1, h - 1), (0, 255, 255));
+        // No bar on a contrast theme: the lit item is Windows' own highlight, nothing more.
+        let b = bar(RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, 1.0);
+        assert_eq!(at(((b.left + b.right) / 2) as u32, ((b.top + b.bottom) / 2) as u32), (0, 255, 255));
         // Not lit: the menu's colour.
         let (w, _, px) = picture_in(&[Item::cmd(1, None, "Quit")], None, 1.0, &look).unwrap();
         assert_eq!((px[2], px[1], px[0]), (0, 0, 0));
