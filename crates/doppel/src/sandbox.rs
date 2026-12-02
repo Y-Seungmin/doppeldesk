@@ -1,13 +1,18 @@
 //! Windows Sandbox backend (Pro / Enterprise / Education). Writes a .wsb that maps two folders and starts
 //! the guest at logon (this exe, copied as `doppel-guest.exe`), then talks to it through the mailbox described in
 //! `doppel-proto`.
-//! Only one Windows Sandbox can run on a PC at a time.
+//! Only one Windows Sandbox can run on a PC at a time. doppeldesk ends only the one it started: its processes as they
+//! were when it was ready, each by its pid and the time it was made (`Owned`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use doppel_proto::READY_NAME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 
 use crate::mailbox::Mailbox;
 
@@ -24,9 +29,21 @@ pub struct Options {
 pub struct Sandbox {
     pub mailbox: Mailbox,
     pub boot: Duration,
-    /// taskkill already sent: a retried session_stop only checks again, so it cannot close a Sandbox the user opened
-    /// in the meantime.
+    /// Its processes already told to end: a retried session_stop only checks again.
     pub killed: bool,
+    /// Its processes as they were when it was ready: only these are ended, and only while each is still the same
+    /// process.
+    pub owned: Vec<Owned>,
+}
+
+/// A process of the Windows Sandbox this session started: its pid, the time it was made (a pid is given again to
+/// another process once this one ended; the time tells them apart), and whether it is ended at the stop (the virtual
+/// machine is only waited for, as before).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owned {
+    pub pid: u32,
+    pub created: u64,
+    pub end: bool,
 }
 
 fn exe() -> PathBuf {
@@ -61,6 +78,54 @@ fn any_running(names: &[&str]) -> Result<bool, String> {
 fn listed(csv: &str, names: &[&str]) -> bool {
     let list = csv.to_ascii_lowercase();
     names.iter().any(|p| list.contains(&format!("\"{}\"", p.to_ascii_lowercase())))
+}
+
+/// The rows of tasklist CSV output whose image name is one of `names`: (image name as in `names`, pid).
+fn rows_of(csv: &str, names: &[&'static str]) -> Vec<(&'static str, u32)> {
+    csv.lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().trim_matches('"').split("\",\"");
+            let (image, pid) = (fields.next()?, fields.next()?.parse().ok()?);
+            names.iter().find(|n| n.eq_ignore_ascii_case(image)).map(|n| (*n, pid))
+        })
+        .collect()
+}
+
+/// When the process of `h` was made (its FILETIME as one number); None when that cannot be asked.
+fn created_of(h: HANDLE) -> Option<u64> {
+    let (mut created, mut x, mut y, mut z) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(h, &mut created, &mut x, &mut y, &mut z) }.ok()?;
+    Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+}
+
+/// When process `pid` was made, while it runs; None when it ended (also while a handle still holds it), is gone, or
+/// cannot be asked.
+fn created(pid: u32) -> Option<u64> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }.ok()?;
+    let running = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
+    let t = created_of(h).filter(|_| running);
+    let _ = unsafe { CloseHandle(h) };
+    t
+}
+
+/// The Windows Sandbox processes running now, each with the time it was made; one that cannot be asked is left out
+/// (what is not confirmed is never ended). Only one Sandbox runs on a PC, and `start` begins only when none runs:
+/// taken while the one it started runs, these are that one's.
+fn owned_now() -> Result<Vec<Owned>, String> {
+    let out = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().map_err(|e| format!("tasklist: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("tasklist failed ({})", out.status));
+    }
+    let names: Vec<&'static str> = SANDBOX_PROCESSES.iter().copied().chain([SANDBOX_VM]).collect();
+    Ok(rows_of(&String::from_utf8_lossy(&out.stdout), &names)
+        .into_iter()
+        .filter_map(|(name, pid)| created(pid).map(|created| Owned { pid, created, end: name != SANDBOX_VM }))
+        .collect())
+}
+
+/// Whether `o` is still the same process (its pid, made at the same time).
+fn still_there(o: &Owned) -> bool {
+    created(o.pid) == Some(o.created)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -120,38 +185,39 @@ impl Sandbox {
         let ready = mailbox.dir().join(READY_NAME);
         while !ready.exists() {
             if t0.elapsed() > BOOT_TIMEOUT {
-                let _ = stop();
+                // None ran before this start, and only one can: what runs now is the one it started.
+                if let Ok(owned) = owned_now() {
+                    end(&owned);
+                    let _ = wait_gone(&owned);
+                }
                 return Err(format!("the helper did not report ready within {} s", BOOT_TIMEOUT.as_secs()));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Ok(Sandbox { mailbox, boot: t0.elapsed(), killed: false })
+        let owned = owned_now().map_err(|e| {
+            format!("Windows Sandbox started, but its processes could not be listed ({e}), so doppeldesk could not end it later: close its window")
+        })?;
+        Ok(Sandbox { mailbox, boot: t0.elapsed(), killed: false, owned })
     }
 }
 
-/// Close every Windows Sandbox process. There is no API for one instance, and only one can run anyway.
-pub fn stop() -> Result<(), String> {
-    kill();
-    wait_gone()
-}
-
-pub fn kill() {
-    for p in SANDBOX_PROCESSES {
-        let _ = Command::new("taskkill").args(["/F", "/IM", p]).output(); // fails for the ones not running
-    }
-}
-
-/// Err when the Sandbox's processes, or its virtual machine (which a new start would trip over), are still there.
-pub fn wait_gone() -> Result<(), String> {
-    let t0 = std::time::Instant::now();
-    while running()? || vm_left_over()? {
-        if t0.elapsed() > Duration::from_secs(30) {
-            return Err("Windows Sandbox (or its virtual machine) is still running; close its window or wait a minute, \
-                        then call session_stop again"
-                .into());
+/// End this session's Windows Sandbox processes (`owned`, the virtual machine not), each only while it is still the
+/// same process: a pid given since to another process is left alone, and so is one that cannot be opened to end it.
+/// A Sandbox the user started after this one closed is never touched.
+pub fn end(owned: &[Owned]) {
+    for o in owned.iter().filter(|o| o.end) {
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, o.pid) }) else { continue };
+        if created_of(h) == Some(o.created) {
+            let _ = unsafe { TerminateProcess(h, 1) };
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let _ = unsafe { CloseHandle(h) };
     }
+}
+
+/// Err when this session's Sandbox processes, or its virtual machine (which a new start would trip over), are still
+/// there after 30 s.
+pub fn wait_gone(owned: &[Owned]) -> Result<(), String> {
+    wait_for(owned, Duration::from_secs(30))?;
     // The server pid beside the mailbox, once the Sandbox is gone (a failed stop keeps the session listed): a guest
     // started by hand afterwards must not count as this server's session.
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -160,8 +226,65 @@ pub fn wait_gone() -> Result<(), String> {
     Ok(())
 }
 
+/// Wait until none of `owned` is still the same process; Err after `limit`.
+fn wait_for(owned: &[Owned], limit: Duration) -> Result<(), String> {
+    let t0 = Instant::now();
+    while owned.iter().any(still_there) {
+        if t0.elapsed() > limit {
+            return Err("this session's Windows Sandbox (or its virtual machine) is still running; close its window or wait a \
+                        minute, then call session_stop again"
+                .into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_sandbox_rows_of_tasklist_csv_with_their_pids() {
+        let csv = concat!(
+            "\"WindowsSandboxClient.exe\",\"4120\",\"Console\",\"1\",\"40,000 K\"\r\n",
+            "\"vmmemWindowsSandbox\",\"6336\",\"Services\",\"0\",\"1,000 K\"\r\n",
+            "\"doppel.exe\",\"24600\",\"Console\",\"1\",\"9,000 K\"\r\n",
+            "\"windowssandbox.exe\",\"77\",\"Console\",\"1\",\"9 K\"\r\n",
+            "\"WindowsSandboxServer.exe\",\"not a pid\",\"Console\",\"1\",\"9 K\"\r\n",
+        );
+        let names = [super::SANDBOX_PROCESSES[0], super::SANDBOX_PROCESSES[2], super::SANDBOX_PROCESSES[3], super::SANDBOX_VM];
+        assert_eq!(
+            super::rows_of(csv, &names),
+            [("WindowsSandboxClient.exe", 4120), ("vmmemWindowsSandbox", 6336), ("WindowsSandbox.exe", 77)]
+        );
+    }
+
+    #[test]
+    fn ends_only_a_process_confirmed_as_its_own() {
+        use super::{Owned, created, end, still_there, wait_for};
+        use std::time::Duration;
+        let spawn = || std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
+        // Its own: the same pid, made at the same time; ended, and waited for.
+        let mut mine = spawn();
+        let own = Owned { pid: mine.id(), created: created(mine.id()).unwrap(), end: true };
+        end(&[own]);
+        assert!(wait_for(&[own], Duration::from_secs(10)).is_ok() && !mine.wait().unwrap().success());
+        // A process with that pid made at another time (the pid given again): not ended, and not waited for.
+        let mut other = spawn();
+        let reused = Owned { pid: other.id(), created: created(other.id()).unwrap() - 1, end: true };
+        end(&[reused]);
+        assert!(!still_there(&reused) && wait_for(&[reused], Duration::ZERO).is_ok());
+        assert!(other.try_wait().unwrap().is_none(), "another process with that pid is left running");
+        // The virtual machine is waited for, not ended.
+        let vm = Owned { pid: other.id(), created: created(other.id()).unwrap(), end: false };
+        end(&[vm]);
+        assert!(other.try_wait().unwrap().is_none() && wait_for(&[vm], Duration::from_millis(300)).is_err());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(wait_for(&[vm], Duration::from_secs(5)).is_ok(), "gone: nothing more to wait for");
+        // One that cannot be opened to end it (the System process): left, with no error.
+        end(&[Owned { pid: 4, created: 0, end: true }]);
+    }
+
     #[test]
     fn finds_image_names_in_tasklist_csv() {
         let csv = concat!("\"vmmemWindowsSandbox\",\"6336\",\"Services\"\r\n", "\"doppel.exe\",\"24600\"\r\n");

@@ -94,7 +94,9 @@ status line. Text you compose with an IME (Korean, Japanese, Chinese) shows on t
 has its caret, as high as the caret and underlined, and is typed on the agent desktop only when the IME commits it.
 A program that does not tell where its caret is (WPF) gets it beside where you last clicked, or on the status line
 while nothing was clicked yet. The IME's own candidate list (Hanja) opens under the composition drawn on the picture. The agent cannot stop the session (`session_stop`) while you are in control or while it waits
-for you; closing the agent's own program still ends its desktop.
+for you; closing the agent's own program still ends a hidden desktop, while a Windows Sandbox you are in control of
+(or were asked to come to) is left open for you to close when you are done. doppeldesk only ever closes the Windows
+Sandbox it started itself, never one you opened.
 
 While no session is open, the window says what will appear there and whether Claude Code and Codex have doppeldesk
 registered (it looks for a doppeldesk entry in `~/.claude.json` and `~/.codex/config.toml`, and keeps nothing else

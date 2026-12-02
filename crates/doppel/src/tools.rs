@@ -30,16 +30,17 @@ impl Session {
         }
     }
 
-    /// Dropping a Hidden session kills its job; a Sandbox has to be closed by hand. Ok: the processes of a hidden
-    /// session outside its job (packaged apps) that could not be ended.
+    /// Dropping a Hidden session kills its job; a Sandbox has its own processes ended (`sandbox::end`: only the ones
+    /// of the Sandbox it started). Ok: the processes of a hidden session outside its job (packaged apps) that could
+    /// not be ended.
     fn stop(&mut self) -> Result<Vec<u32>, String> {
         match self {
             Session::Sandbox(s) => {
                 if !s.killed {
-                    sandbox::kill();
+                    sandbox::end(&s.owned);
                     s.killed = true;
                 }
-                sandbox::wait_gone().map(|()| Vec::new())
+                sandbox::wait_gone(&s.owned).map(|()| Vec::new())
             }
             Session::Hidden(h) => Ok(h.end_strays()),
         }
@@ -77,9 +78,19 @@ tokio::task_local! {
 }
 
 impl Doppel {
-    /// Called when the MCP client goes away, so no agent desktop is left running.
+    /// Called when the MCP client goes away, so no agent desktop is left running. A Windows Sandbox the person is
+    /// using (in control, or asked to come) is left open for them, as session_stop would refuse to stop it: closing it
+    /// would throw away what they are doing; they close its window when done. A hidden desktop ends with this server
+    /// either way, as before.
     pub async fn shutdown(&self) {
-        if let Some(mut s) = self.session.lock().await.take() {
+        let mut guard = self.session.lock().await;
+        if let Some(s @ Session::Sandbox(_)) = guard.as_mut()
+            && let Err(why) = may_stop(s).await
+        {
+            eprintln!("doppel mcp: the client went away; its Windows Sandbox is left open: {why}");
+            return;
+        }
+        if let Some(mut s) = guard.take() {
             let _ = s.stop();
         }
     }
@@ -479,6 +490,23 @@ fn stopped_text(left: &[u32]) -> String {
     )
 }
 
+/// Said after "stopped" when a Windows Sandbox still runs once this session's own is gone.
+const SANDBOX_LEFT: &str = "; a Windows Sandbox that this session did not start (or could not confirm as its own) is still running and was \
+                            left as it is";
+
+/// Whether the session may be stopped now (session_stop, and a Sandbox when the client goes away). Not while it is
+/// the person's turn. One request asks the guest whose it is and, when it is the agent's, has it give no viewer
+/// control from then on: nobody can take control between the answer and the stop. Nothing but that answer stops a
+/// living session (`stop_verdict`); the guest is this server's own helper, of the same version, so it knows the
+/// request.
+async fn may_stop(s: &mut Session) -> Result<(), String> {
+    let mb = s.mailbox();
+    let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
+    let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
+    let beat_age = beat_age(crate::view::beat_modified(mb.dir()));
+    stop_verdict(answer, beat_age)
+}
+
 /// Whether session_stop may stop now. `answer`: what the guest said to the one request that asks whose turn it is
 /// and has it give no more control (the turn, and whether it took that lock); None when no good answer came (no
 /// reply, an error sending, a reply that cannot be read). `beat_age`: how old the guest's last beat is (None: no
@@ -779,17 +807,10 @@ impl Doppel {
     async fn session_stop(&self) -> CallToolResult {
         let mut guard = self.session.lock().await;
         let Some(s) = guard.as_mut() else { return done("no session was running") };
-        // Not while it is the person's turn. One request asks the guest whose it is and, when it is the agent's, has
-        // it give no viewer control from then on: nobody can take control between the answer and the stop. Nothing
-        // but that answer stops a living session (`stop_verdict`); the guest is this server's own helper, of the
-        // same version, so it knows the request.
-        let mb = s.mailbox();
-        let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
-        let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
-        let beat_age = beat_age(crate::view::beat_modified(mb.dir()));
-        if let Err(why) = stop_verdict(answer, beat_age) {
+        if let Err(why) = may_stop(s).await {
             return fail(why);
         }
+        let sandbox = matches!(s, Session::Sandbox(_));
         // Keep the session while it is not really gone, so session_stop can be called again.
         match s.stop() {
             Ok(left) => {
@@ -798,7 +819,10 @@ impl Doppel {
                 let gone = guard.take();
                 let _ = tokio::task::spawn_blocking(move || drop(gone)).await;
                 self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                done(stopped_text(&left))
+                // Its own Sandbox is gone; one still running is another (the user's, or one whose processes could not
+                // be confirmed as this session's): left as it is, and said.
+                let other = sandbox && sandbox::running().unwrap_or(false);
+                done(stopped_text(&left) + if other { SANDBOX_LEFT } else { "" })
             }
             Err(e) => fail(e),
         }

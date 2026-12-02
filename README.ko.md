@@ -90,7 +90,8 @@ Codex, Gemini, Antigravity, OpenCode, Hermes, Cursor는 제 색이 있고(Antigr
 에이전트 데스크탑에 입력됩니다. 캐럿 자리를 알려 주지 않는 프로그램(WPF)에서는 마지막으로 누른 곳 옆에, 아직 누른 적이
 없으면 상태 줄에 보입니다. IME 자체의 후보 목록(한자 변환)은 화면 위에 그린 조합 글자 밑에 열립니다. 사용자가
 조작하는 동안이나 에이전트가 사용자를 기다리는 동안 에이전트는 세션을 멈출 수 없습니다(`session_stop`). 에이전트 프로그램
-자체를 닫으면 그 데스크탑도 끝납니다.
+자체를 닫으면 숨은 데스크탑은 끝나지만, 사용자가 조작 중이거나 와 달라는 요청을 받은 Windows Sandbox는 그대로 열려 있어
+사용자가 다 쓰고 닫으면 됩니다. doppeldesk는 자기가 띄운 Windows Sandbox만 닫고, 사용자가 연 Sandbox는 건드리지 않습니다.
 
 열린 세션이 없으면 창은 거기에 무엇이 나타날지와 Claude Code, Codex에 doppeldesk가 등록되어 있는지 보여 줍니다
 (`~/.claude.json`과 `~/.codex/config.toml`에서 doppeldesk 항목을 찾고, 그 밖의 것은 남기지 않음). 세션의 데스크탑이
