@@ -967,7 +967,8 @@ notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing w
 a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
 screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
 --user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance; Edge also \
---inprivate, or it signs the fresh profile in with the user's Microsoft account and syncs their data. Explorer and \
+--inprivate, or it signs the fresh profile in with the user's Microsoft account and syncs their data (Firefox: \
+-profile <folder>). Without these the known ones are refused. Explorer and \
 Office cannot be separated this way; use the Sandbox backend for them. Not needed in Windows Sandbox."
     )]
     async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {

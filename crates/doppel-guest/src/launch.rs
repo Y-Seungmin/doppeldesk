@@ -68,7 +68,61 @@ fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
     if name == "notepad" || ((shell || name == "conhost") && args.iter().any(|a| names_notepad(a))) {
         return Err(NO_NOTEPAD.into());
     }
+    own_profile(&name, args)?;
     Ok(shell)
+}
+
+/// Browsers and Electron apps that run as one instance per profile folder. Started on the hidden desktop with the
+/// user's profile (no folder given), such a program shares the user's sign-ins and data with the session, hands its
+/// window to the user's running instance (it opens on the user's screen), or, when it is the first instance, holds
+/// the profile: the user's own start of it waits until the session ends (measured 2026-12-02 with Chrome and one
+/// profile folder: the user's window came only after session_stop).
+const ONE_INSTANCE: [&str; 15] = [
+    "msedge", "chrome", "brave", "vivaldi", "chromium", "opera", "code", "code - insiders", "cursor", "windsurf", "slack", "discord",
+    "obsidian", "notion", "figma",
+];
+
+/// Whether `args` has the switch `name` with a value (`--name=value`; Chromium also takes `-name=` and `/name=`,
+/// and switch names in any case on Windows), or, when `value` is false, the switch itself.
+fn has_switch(args: &[String], name: &str, value: bool) -> bool {
+    args.iter().any(|a| {
+        let a = a.trim().trim_matches('"');
+        let s = a.strip_prefix("--").or_else(|| a.strip_prefix('-')).or_else(|| a.strip_prefix('/')).unwrap_or("");
+        let (key, val) = s.split_once('=').unwrap_or((s, ""));
+        key.eq_ignore_ascii_case(name) && (!value || !val.trim().trim_matches('"').is_empty())
+    })
+}
+
+/// On the hidden desktop: Err for a one-instance program (`ONE_INSTANCE`, Firefox) started without a profile folder
+/// of its own, naming what to add. Edge also needs --inprivate (a fresh profile signs in with the user's Microsoft
+/// account and syncs their data), VS Code also --extensions-dir. A program a shell is asked to start is not judged.
+fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
+    let name = name.strip_suffix(".cmd").unwrap_or(name);
+    let mut missing = Vec::new();
+    if name == "firefox" {
+        if !has_switch(args, "profile", false) {
+            missing.push("\"-profile\", \"<an empty folder of its own>\"");
+        }
+    } else if ONE_INSTANCE.contains(&name) {
+        if !has_switch(args, "user-data-dir", true) {
+            missing.push("\"--user-data-dir=<an empty folder of its own>\"");
+        }
+        if name == "msedge" && !has_switch(args, "inprivate", false) {
+            missing.push("\"--inprivate\"");
+        }
+        if name.starts_with("code") && !has_switch(args, "extensions-dir", true) {
+            missing.push("\"--extensions-dir=<an empty folder of its own>\"");
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} is not started on the hidden desktop without a profile folder of its own: add {} to args (a new folder, \
+for example under %TEMP%). Without it, it runs with the user's own profile: their sign-ins and data, a window that may open \
+on their screen, and their own start of {name} held up until the session ends",
+        missing.join(" and ")
+    ))
 }
 
 /// The environment variable that carries a shell's command line to conhost.
@@ -407,7 +461,7 @@ mod tests {
         // Not everything with the word in it: another program, a longer name, an argument of a program that is no shell.
         assert_eq!(on_hidden("notepad++.exe", &[]), Ok(false));
         assert_eq!(on_hidden("notepad2", &[]), Ok(false));
-        assert_eq!(on_hidden("code.exe", &s(&["notepad"])), Ok(false));
+        assert_eq!(on_hidden("code.exe", &s(&["--user-data-dir=C:\\t\\u", "--extensions-dir=C:\\t\\e", "notepad"])), Ok(false));
         // Nor a shell's argument that is a text or a path with the word in it, not Notepad to run.
         assert_eq!(on_hidden("powershell.exe", &s(&["-NoProfile", "-Command", r"Write-Output C:\notes\notepad"])), Ok(true));
         assert_eq!(on_hidden("cmd.exe", &s(&["/c", "type", "notepad.txt"])), Ok(true));
@@ -422,7 +476,7 @@ mod tests {
         {
             assert_eq!(on_hidden(command, &s(&["/k", "echo two words"])), Ok(true), "{command}");
         }
-        for command in ["conhost.exe", "msedge.exe", "cmdkey.exe", "powershell_ise.exe", r"C:\tools\cmd\app.exe", "python.exe"] {
+        for command in ["conhost.exe", "mspaint.exe", "cmdkey.exe", "powershell_ise.exe", r"C:\tools\cmd\app.exe", "python.exe"] {
             assert_eq!(on_hidden(command, &s(&["cmd.exe"])), Ok(false), "{command}");
         }
     }
@@ -442,5 +496,33 @@ mod tests {
         assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quote(r"dir with\ "), r#""dir with\ ""#);
         assert_eq!(quote(r"a b\"), r#""a b\\""#);
+    }
+
+    #[test]
+    fn a_one_instance_program_needs_a_profile_folder_of_its_own_on_the_hidden_desktop() {
+        // Refused without one, under any spelling or folder, saying what to add.
+        for command in ["msedge", "MSEDGE.EXE", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "chrome", "brave.exe", "Code.exe", "code.cmd", "Cursor"] {
+            let e = on_hidden(command, &s(&["https://example.com"])).unwrap_err();
+            assert!(e.contains("--user-data-dir=<an empty folder of its own>"), "{command}: {e}");
+        }
+        assert!(on_hidden("firefox", &[]).unwrap_err().contains("-profile"));
+        // Edge also needs --inprivate, VS Code also --extensions-dir.
+        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p"])).unwrap_err().contains("--inprivate"));
+        assert!(!on_hidden("msedge", &s(&["--inprivate"])).unwrap_err().contains("\"--inprivate\""));
+        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\p"])).unwrap_err().contains("--extensions-dir"));
+        // Given, in the spellings Chromium takes: started.
+        assert_eq!(on_hidden("msedge", &s(&["--inprivate", r"--user-data-dir=C:\t\p", "about:blank"])), Ok(false));
+        assert_eq!(on_hidden("chrome.exe", &s(&[r#"--user-data-dir="C:\t\p q""#])), Ok(false));
+        assert_eq!(on_hidden("chrome", &s(&[r"-user-data-dir=C:\t\p"])), Ok(false));
+        assert_eq!(on_hidden("chrome", &s(&[r"--User-Data-Dir=C:\t\p"])), Ok(false));
+        assert_eq!(on_hidden("Cursor.exe", &s(&[r"--user-data-dir=C:\t\p"])), Ok(false));
+        assert_eq!(on_hidden("firefox.exe", &s(&["-profile", r"C:\t\p"])), Ok(false));
+        // A switch with no folder is no folder.
+        assert!(on_hidden("chrome", &s(&["--user-data-dir="])).is_err());
+        assert!(on_hidden("chrome", &s(&["--user-data-dir"])).is_err());
+        // Other programs are not judged, nor a shell's argument.
+        assert_eq!(on_hidden("mspaint", &[]), Ok(false));
+        assert_eq!(on_hidden("chromedriver", &[]), Ok(false));
+        assert_eq!(on_hidden("cmd", &s(&["/c", "start", "msedge"])), Ok(true));
     }
 }
