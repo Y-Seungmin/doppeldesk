@@ -121,7 +121,7 @@ impl Turns {
                 return Err(ENDED.into());
             }
             h.1 = now;
-            self.silent_ms = 0;
+            self.heard(now);
             return Ok(false);
         }
         if token != 0 {
@@ -134,11 +134,17 @@ impl Turns {
             return Err("the agent is stopping this session; control was not taken".into());
         }
         self.holders.push((viewer, now));
-        self.silent_ms = 0;
+        self.heard(now);
         self.token = now.max(self.token + 1);
         self.held_since = Some(now);
         self.story().held_ms.get_or_insert(0);
         Ok(true)
+    }
+
+    /// The viewer in control was heard at `now`: its silence starts again from there, not from the last look.
+    fn heard(&mut self, now: u64) {
+        self.silent_ms = 0;
+        self.looked_at = Some(now);
     }
 
     /// The viewer in control and the token of its control (0, 0: nobody).
@@ -181,7 +187,15 @@ impl Turns {
                 "input is run only from the viewer in control, with the token of its control; nothing was run. Take control first".into()
             });
         }
-        if b.hold { self.hold(b.viewer, b.token, now) } else { Ok(false) }
+        if b.hold {
+            return self.hold(b.viewer, b.token, now);
+        }
+        // Any batch of the viewer in control with its token says it is there (a beat), `hold` set or not.
+        if owner && let Some(h) = self.holders.iter_mut().find(|h| h.0 == b.viewer) {
+            h.1 = now;
+            self.heard(now);
+        }
+        Ok(false)
     }
 
     /// "Done" from a viewer that is not handing back a control: answers the agent's request, ends nobody's control.
@@ -768,5 +782,35 @@ mod tests {
         let c = look(&mut t, 20_000 + LAPSE_MS);
         assert!(c.control_ended);
         assert_eq!(back(c).held_ms, Some(1_000));
+    }
+
+    #[test]
+    fn silence_starts_at_the_beat_and_any_batch_with_the_token_is_one() {
+        // Looked at 1.000 s, control taken at 1.200 s, looks every 10 ms: 5 s of silence from 1.200 s, not 1.000 s.
+        let mut t = Turns::default();
+        t.tick(1_000);
+        assert!(hold(&mut t, A, 1_200));
+        let mut now = 1_210;
+        while t.held() {
+            t.tick(now);
+            now += 10;
+        }
+        assert_eq!(now - 10, 1_200 + LAPSE_MS);
+        // A batch with the token and no hold (input) is a beat too.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 0));
+        let token = t.holder().1;
+        t.tick(0);
+        let mut now = 0;
+        while now < 4_900 {
+            now += 10;
+            t.tick(now);
+        }
+        assert_eq!(t.admit(&batch(A, token, false, false, true), now), Ok(false));
+        while now < 9_000 {
+            now += 10;
+            t.tick(now);
+        }
+        assert!(t.held(), "heard at 4.9 s: still in control at 9 s");
     }
 }
