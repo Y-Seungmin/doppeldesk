@@ -7,25 +7,23 @@ use doppel_proto::{Action, Button};
 /// Ctrl+] switches between watching and control (like telnet's escape key: apps rarely need it).
 pub const TOGGLE: char = '\x1d';
 
-/// The characters of the console's key events (key down, virtual key, UTF-16 unit), less the repeats of Ctrl+]: a key
-/// held down comes as key-downs with no key-up between, and Ctrl+] held down is one press (a repeat would give control
-/// back right after it was taken, and the agent would go on). `held`: a Ctrl+] is down, kept from read to read.
-/// Another key's key-down ends it, and a key-up of any key but Ctrl, Shift, Alt and the Windows keys (one of two Ctrl
-/// keys may be let go while the other and ] are held); not only ]'s, as ConPTY gives the key-down of Ctrl+] no
-/// virtual key and its key-up one. A terminal that sends characters only gives each one a key-up, so there each one
-/// still counts.
-pub fn typed(events: impl IntoIterator<Item = (bool, u16, u16)>, held: &mut bool) -> Vec<u16> {
-    let modifier = |vk: u16| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C);
+/// The characters of the console's key events (key down, virtual key, UTF-16 unit), with Ctrl+] counted once, when ]
+/// is let go. A key held down comes as key-downs with no key-up between, and other events (mouse reports) may come
+/// between them: counted at its key-downs, Ctrl+] held down would toggle on every repeat and give control back right
+/// after it was taken. `pressed`: a Ctrl+] key-down came and ] was not let go since, kept from read to read. The
+/// key-up of ] is told by its character (0x1d) or its virtual key (VK_OEM_6: ConPTY gives the key-up no character,
+/// and Ctrl may be let go first); a terminal or keyboard that gives neither never toggles.
+pub fn typed(events: impl IntoIterator<Item = (bool, u16, u16)>, pressed: &mut bool) -> Vec<u16> {
+    const VK_OEM_6: u16 = 0xDD;
+    let toggle = TOGGLE as u16;
     let mut units = Vec::new();
     for (down, vk, unit) in events {
-        if down && unit == TOGGLE as u16 {
-            if std::mem::replace(held, true) {
-                continue;
-            }
-        } else if down || !modifier(vk) {
-            *held = false; // another key, or one let go: a Ctrl+] after it is pressed again
-        }
-        if down && unit != 0 {
+        if down && unit == toggle {
+            *pressed = true;
+        } else if !down && *pressed && (unit == toggle || vk == VK_OEM_6) {
+            *pressed = false;
+            units.push(toggle);
+        } else if down && unit != 0 {
             units.push(unit);
         }
     }
@@ -251,28 +249,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ctrl_bracket_held_down_is_one_press() {
+    fn ctrl_bracket_counts_when_it_is_let_go() {
         const CTRL: u16 = 0x11;
         const BRACKET: u16 = 0xDD;
         let t = TOGGLE as u16;
-        let mut held = false;
-        // Ctrl down, ] down, two repeats: one toggle.
-        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t), (true, BRACKET, t), (true, BRACKET, t)], &mut held), [t]);
-        // A repeat in the next read is still one; then ] up, Ctrl up.
-        assert_eq!(typed([(true, BRACKET, t), (false, BRACKET, t), (false, CTRL, 0)], &mut held), Vec::<u16>::new());
-        // Pressed again: another.
-        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t), (false, BRACKET, 0)], &mut held), [t]);
+        let mut pressed = false;
+        // Ctrl down, ] down, two repeats: nothing yet; ] let go: one toggle.
+        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t), (true, BRACKET, t), (true, BRACKET, t)], &mut pressed), Vec::<u16>::new());
+        assert_eq!(typed([(true, BRACKET, t), (false, BRACKET, t), (false, CTRL, 0)], &mut pressed), [t]);
+        // A mouse report (characters) and Ctrl let go while ] is held: still one, when ] is let go; the report passes.
+        let held = [(true, CTRL, 0), (true, BRACKET, t), (true, 0, 0x1b), (false, 0, 0x1b), (false, CTRL, 0), (true, BRACKET, t), (false, BRACKET, ']' as u16)];
+        assert_eq!(typed(held, &mut pressed), [0x1b, t]);
         // As ConPTY gives it here: the key-down of Ctrl+] (no virtual key), the key-up of ] (no character); twice is
         // two presses.
-        assert_eq!(typed([(true, 0, t), (false, BRACKET, 0), (true, 0, t), (false, BRACKET, 0)], &mut held), [t, t]);
-        // Both Ctrl keys down with ], one of them let go: the repeat after it is still the same press.
-        let both = [(true, CTRL, 0), (true, CTRL, 0), (true, BRACKET, t), (false, CTRL, 0), (true, BRACKET, t), (false, BRACKET, 0)];
-        assert_eq!(typed(both, &mut held), [t]);
-        // A key-up never seen (released elsewhere): the next key-down of another key ends it.
-        assert_eq!(typed([(true, BRACKET, t)], &mut held), [t]);
-        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t)], &mut held), [t]);
+        assert_eq!(typed([(true, 0, t), (false, BRACKET, 0), (true, 0, t), (false, BRACKET, 0)], &mut pressed), [t, t]);
+        // ] typed alone is a character, and its key-up nothing.
+        assert_eq!(typed([(true, BRACKET, ']' as u16), (false, BRACKET, ']' as u16)], &mut pressed), [']' as u16]);
+        // A key-up never seen (let go elsewhere): the next press counts once, when it is let go.
+        assert_eq!(typed([(true, BRACKET, t)], &mut pressed), Vec::<u16>::new());
+        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t), (false, BRACKET, t)], &mut pressed), [t]);
+        // A key-up of ] told by neither: no toggle.
+        assert_eq!(typed([(true, 0, t), (false, 0x39, 0)], &mut pressed), Vec::<u16>::new());
+        pressed = false;
         // Other keys repeat as before.
-        assert_eq!(typed([(true, 0x41, 'a' as u16), (true, 0x41, 'a' as u16)], &mut held), ['a' as u16, 'a' as u16]);
+        assert_eq!(typed([(true, 0x41, 'a' as u16), (true, 0x41, 'a' as u16)], &mut pressed), ['a' as u16, 'a' as u16]);
     }
 
     fn keys(s: &str) -> Vec<Event> {

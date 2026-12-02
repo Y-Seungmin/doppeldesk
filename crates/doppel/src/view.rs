@@ -149,8 +149,8 @@ struct Console {
     input: HANDLE,
     output: HANDLE,
     saved: (CONSOLE_MODE, CONSOLE_MODE),
-    /// A Ctrl+] is down (`view_input::typed`).
-    held: std::cell::Cell<bool>,
+    /// A Ctrl+] was pressed and ] not let go yet (`view_input::typed`).
+    pressed: std::cell::Cell<bool>,
 }
 
 impl Console {
@@ -165,7 +165,7 @@ impl Console {
             let raw_in = (im & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
             SetConsoleMode(input, raw_in).map_err(|e| e.to_string())?;
             let _ = SetConsoleMode(output, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-            let c = Console { input, output, saved: (im, om), held: std::cell::Cell::new(false) };
+            let c = Console { input, output, saved: (im, om), pressed: std::cell::Cell::new(false) };
             c.write("\x1b[?1049h\x1b[?25l\x1b[2J");
             Ok(c)
         }
@@ -195,9 +195,9 @@ impl Console {
                     let k = &r.Event.KeyEvent;
                     (k.bKeyDown.as_bool(), k.wVirtualKeyCode, k.uChar.UnicodeChar)
                 });
-                let mut held = self.held.get();
-                let units = view_input::typed(keys, &mut held);
-                self.held.set(held);
+                let mut pressed = self.pressed.get();
+                let units = view_input::typed(keys, &mut pressed);
+                self.pressed.set(pressed);
                 s.push_str(&String::from_utf16_lossy(&units));
             }
         }

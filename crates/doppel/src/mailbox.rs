@@ -194,34 +194,6 @@ impl Mailbox {
         let _ = std::fs::remove_file(&path);
         bytes
     }
-
-    /// Remove what showed the agent desktop, once its guest is gone: a Sandbox's mailbox stays on the host until
-    /// the next start, and its last frames may show what the person brought up while they had control (a recovery
-    /// code). See `shows_the_desktop`.
-    pub fn forget_screen(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
-        for e in entries.flatten() {
-            if e.file_name().to_str().is_some_and(shows_the_desktop) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-}
-
-/// A file of the guest's that shows what is on its desktop: a frame for the viewers and what announces it (window
-/// titles, where the caret is), a screenshot or a reply not taken (a tree of the windows, the clipboard's text), or one
-/// of these still being written. Only these names: anything else in the folder is left as it is.
-fn shows_the_desktop(name: &str) -> bool {
-    let n = name.strip_prefix(".tmp-").unwrap_or(name);
-    let numbered = |prefix: &str, ext: &str| {
-        n.strip_prefix(prefix).and_then(|r| r.strip_suffix(ext)).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    };
-    numbered("live-", ".six")
-        || numbered("live-", ".jpg")
-        || numbered("shot-", ".jpg")
-        || numbered("res-", ".json")
-        || n == doppel_proto::LIVE_META_NAME
-        || n == doppel_proto::LIVE_JPEG_META_NAME
 }
 
 static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -256,36 +228,6 @@ pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_showed_the_desktop_is_forgotten() {
-        let dir = std::env::temp_dir().join(format!("doppel-forget-{}", std::process::id()));
-        let mailbox = Mailbox::create(dir.clone()).unwrap();
-        let gone = [
-            doppel_proto::live_file(7, false),
-            doppel_proto::live_file(8, true),
-            ".tmp-".to_string() + &doppel_proto::live_file(9, true),
-            doppel_proto::LIVE_META_NAME.into(),
-            doppel_proto::LIVE_JPEG_META_NAME.into(),
-            doppel_proto::shot_name(3),
-            response_name(4),
-            ".tmp-".to_string() + &response_name(5),
-        ];
-        let kept = ["live-notes.jpg", "shot-1.png", "res-.json", "report.txt", "live.json.bak", INBOX_NAME, VIEW_NAME, CTL_NAME];
-        for n in gone.iter().map(String::as_str).chain(kept) {
-            std::fs::write(dir.join(n), "x").unwrap();
-        }
-        std::fs::create_dir(dir.join("results")).unwrap();
-        mailbox.forget_screen();
-        for n in &gone {
-            assert!(!dir.join(n).exists(), "{n}");
-        }
-        for n in kept.into_iter().chain(["results"]) {
-            assert!(dir.join(n).exists(), "{n}");
-        }
-        drop(mailbox);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn an_answered_request_is_blanked_also_when_the_file_was_held() {
