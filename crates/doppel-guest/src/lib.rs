@@ -235,13 +235,14 @@ pub fn run(args: &[String]) {
                 }
             };
             let refused = error.is_some();
+            // From the start of the person's input to its answer written: the guest reads no batch meanwhile.
+            let busy_from = (!refused).then(doppel_proto::now_ms);
             if !refused {
                 let expires_ms = c.expires_ms;
                 if pulled_under != (c.viewer, c.token) {
                     hidden_input::forget_pull();
                     pulled_under = (c.viewer, c.token);
                 }
-                let from = doppel_proto::now_ms();
                 error = run_inputs(c.actions, |a| {
                     if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
                         Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
@@ -269,7 +270,6 @@ pub fn run(args: &[String]) {
                         Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
                     }
                 });
-                turns.excuse(from, doppel_proto::now_ms());
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
             // With the token of its control it ends that control; with none it is "done" from a viewer not in control.
@@ -287,6 +287,9 @@ pub fn run(args: &[String]) {
             let (holder, token) = turns.holder();
             let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held(), over: hidden_input::take_over(), hovers: true };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
+            if let Some(from) = busy_from {
+                turns.excuse(from, doppel_proto::now_ms());
+            }
         }
         // Whether a viewer in control fell silent is judged only after its batches were read (just above): a hold
         // that waited in ctl.json while this loop was busy keeps the control (`Turns::excuse` for the busy time).
