@@ -89,21 +89,21 @@ fn switch_name(a: &str) -> Option<String> {
     Some(s.split('=').next().unwrap_or_default().to_ascii_lowercase())
 }
 
-/// Whether `args` gives `--name=<value>` in this one spelling, as the skill and the error ask (two dashes, lower
+/// Whether `args` gives `--name=<value>` once (VS Code fails to start on two), in this one spelling, as the skill and the error ask (two dashes, lower
 /// case, one argument as the program gets it, a folder with no quote in it), and no other argument that is the
 /// same switch in any spelling (with no value, an empty one, another case or prefix): programs differ in which of
 /// them they take and whether the first or the last one counts (VS Code takes only this spelling).
 fn has_value(args: &[String], name: &str) -> bool {
     let prefix = format!("--{name}=");
     let same: Vec<&String> = args.iter().filter(|a| switch_name(a).as_deref() == Some(name)).collect();
-    !same.is_empty() && same.iter().all(|a| a.strip_prefix(prefix.as_str()).is_some_and(|v| !v.trim().is_empty() && !v.contains('"')))
+    same.len() == 1 && same[0].strip_prefix(prefix.as_str()).is_some_and(|v| !v.trim().is_empty() && !v.contains('"'))
 }
 
-/// Firefox's `-profile <folder>`: every argument that is the profile switch (any spelling) is `-profile` itself, and
+/// Firefox's `-profile <folder>`: one argument that is the profile switch (any spelling), and it is `-profile` itself, and
 /// the next argument is its folder: not empty, no switch (`-` or `/`), no quote.
 fn firefox_profile(args: &[String]) -> bool {
     let at: Vec<usize> = (0..args.len()).filter(|&i| switch_name(&args[i]).as_deref() == Some("profile")).collect();
-    !at.is_empty()
+    at.len() == 1
         && at.iter().all(|&i| {
             args[i] == "-profile"
                 && args.get(i + 1).is_some_and(|f| !f.trim().is_empty() && !f.starts_with(['-', '/']) && !f.contains('"'))
@@ -115,6 +115,8 @@ fn firefox_profile(args: &[String]) -> bool {
 /// account and syncs their data), VS Code also --extensions-dir. A program a shell is asked to start is not judged.
 fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
     let name = name.strip_suffix(".cmd").unwrap_or(name);
+    // After a lone `--` no argument is a switch (Chromium, VS Code): only those before it are judged.
+    let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     let mut missing = Vec::new();
     if name == "firefox" {
         if !firefox_profile(args) {
@@ -135,7 +137,7 @@ fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{name} is not started on the hidden desktop as it is asked: give {} in args, each as one argument written exactly so, and no other spelling of the same switch (a folder: a new, empty one as a full path, for example in the TEMP folder; no quotes; %TEMP% and other variables are not expanded). Without its own profile folder it runs with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends); Edge without --inprivate signs a new profile in with the user's Microsoft account and syncs their data",
+        "{name} is not started on the hidden desktop as it is asked: give {} in args, each once, as one argument written exactly so, before any lone --, and no other spelling of the same switch (a folder: a new, empty one as a full path, for example in the TEMP folder; no quotes; %TEMP% and other variables are not expanded). Without its own profile folder it runs with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends); Edge without --inprivate signs a new profile in with the user's Microsoft account and syncs their data",
         missing.join(" and ")
     ))
 }
@@ -558,6 +560,15 @@ mod tests {
             assert!(on_hidden("firefox", &s(bad)).is_err(), "{bad:?}");
         }
         assert_eq!(on_hidden("firefox", &s(&["-profile", r"C:\t\p", "-private-window"])), Ok(false));
+        // Once: the same switch twice, even in the right spelling, is refused (VS Code fails to start on two).
+        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\a", r"--user-data-dir=C:\t\b", r"--extensions-dir=C:\t\e"])).is_err());
+        assert!(on_hidden("firefox", &s(&["-profile", r"C:\t\a", "-profile", r"C:\t\b"])).is_err());
+        // After a lone `--` nothing is a switch (Chromium, VS Code): a switch only there is missing.
+        assert!(on_hidden("chrome", &s(&["--", r"--user-data-dir=C:\t\p"])).is_err());
+        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p", "--", "--inprivate"])).unwrap_err().contains("--inprivate"));
+        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\p", "--", r"--extensions-dir=C:\t\e"])).is_err());
+        assert!(on_hidden("firefox", &s(&["--", "-profile", r"C:\t\p"])).is_err());
+        assert_eq!(on_hidden("chrome", &s(&[r"--user-data-dir=C:\t\p", "--", "--user-data-dir="])), Ok(false), "after -- is data");
         // VS Code Insiders' command-line wrapper.
         assert!(on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).is_err());
         // Other programs are not judged, nor a shell's argument.
