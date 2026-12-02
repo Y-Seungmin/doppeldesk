@@ -190,9 +190,6 @@ pub fn run(args: &[String]) {
     // The control (viewer and token) the drag being passed on was begun under: it is not gone on with under another.
     let mut pulled_under = (0u64, 0u64);
     loop {
-        let change = turns.tick(doppel_proto::now_ms());
-        turn_changed(&mut turns, &mut before, change);
-        publish(&dir, session, &turns);
         if let Some(res) = unsent.take()
             && !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default())
         {
@@ -203,29 +200,9 @@ pub fn run(args: &[String]) {
         {
             unsent_ack = Some(ack);
         }
-        if let Some(raw) = read_shared(&inbox) {
-            let reply = match decode_inbox(&raw, done) {
-                Inbox::Idle => None,
-                Inbox::New(req) => {
-                    unsent = None; // the host gave up waiting for that reply and sent this request
-                    if req.expires_ms != 0 && doppel_proto::now_ms() > req.expires_ms {
-                        // The host has stopped waiting and told its caller it timed out: doing it now would surprise.
-                        Some(Response { seq: req.seq, ok: false, error: Some(EXPIRED.to_string()), ..Default::default() })
-                    } else {
-                        Some(agent(&dir, req, hidden, &mut turns, &mut before))
-                    }
-                }
-                Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
-            };
-            // The turn as the reply leaves it is out before the reply is: whoever reads both sees them agree.
-            publish(&dir, session, &turns);
-            if let Some(res) = reply {
-                done = res.seq;
-                if !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default()) {
-                    unsent = Some(res);
-                }
-            }
-        }
+        // The person's batches are read before the agent's request: a control asked for (Ctrl+]) while the agent's
+        // last request ran is given before the agent's next one runs, and a step of a type_text or batch that comes
+        // after it is refused.
         // A batch that could not be blanked: again, unless the viewer has written another one over it meanwhile
         // (that one is read below like any other).
         if unwiped.as_ref().is_some_and(|old| wipe(&ctl, old)) {
@@ -264,6 +241,7 @@ pub fn run(args: &[String]) {
                     hidden_input::forget_pull();
                     pulled_under = (c.viewer, c.token);
                 }
+                let from = doppel_proto::now_ms();
                 error = run_inputs(c.actions, |a| {
                     if expires_ms != 0 && doppel_proto::now_ms() > expires_ms {
                         Some("the viewer had already given up on it (the agent desktop was busy)".to_string())
@@ -291,6 +269,7 @@ pub fn run(args: &[String]) {
                         Some("only clicks, drags, typing, keys, scrolling and bringing a window back can come from the viewer".to_string())
                     }
                 });
+                turns.excuse(from, doppel_proto::now_ms());
             }
             // The hand-back is the person's word, not input: it counts also after an input before it failed.
             // With the token of its control it ends that control; with none it is "done" from a viewer not in control.
@@ -308,6 +287,37 @@ pub fn run(args: &[String]) {
             let (holder, token) = turns.holder();
             let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held(), over: hidden_input::take_over(), hovers: true };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
+        }
+        // Whether a viewer in control fell silent is judged only after its batches were read (just above): a hold
+        // that waited in ctl.json while this loop was busy keeps the control (`Turns::excuse` for the busy time).
+        let change = turns.tick(doppel_proto::now_ms());
+        turn_changed(&mut turns, &mut before, change);
+        publish(&dir, session, &turns);
+        if let Some(raw) = read_shared(&inbox) {
+            let reply = match decode_inbox(&raw, done) {
+                Inbox::Idle => None,
+                Inbox::New(req) => {
+                    unsent = None; // the host gave up waiting for that reply and sent this request
+                    if req.expires_ms != 0 && doppel_proto::now_ms() > req.expires_ms {
+                        // The host has stopped waiting and told its caller it timed out: doing it now would surprise.
+                        Some(Response { seq: req.seq, ok: false, error: Some(EXPIRED.to_string()), ..Default::default() })
+                    } else {
+                        let from = doppel_proto::now_ms();
+                        let res = agent(&dir, req, hidden, &mut turns, &mut before);
+                        turns.excuse(from, doppel_proto::now_ms());
+                        Some(res)
+                    }
+                }
+                Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),
+            };
+            // The turn as the reply leaves it is out before the reply is: whoever reads both sees them agree.
+            publish(&dir, session, &turns);
+            if let Some(res) = reply {
+                done = res.seq;
+                if !put(&dir, &response_name(res.seq), &serde_json::to_value(&res).unwrap_or_default()) {
+                    unsent = Some(res);
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -191,6 +191,16 @@ impl Turns {
         self.settle(now, control_ended)
     }
 
+    /// The guest was busy from `from` to `to` (an agent's request, a viewer's batch) and read no viewer's batch
+    /// meanwhile: that time is not silence. Each viewer in control is taken as heard that much later, at most at
+    /// `to` (one heard during the busy time, as one whose batch started it, is heard at `to`).
+    pub fn excuse(&mut self, from: u64, to: u64) {
+        let busy = to.saturating_sub(from);
+        for h in &mut self.holders {
+            h.1 = h.1.saturating_add(busy).min(to.max(h.1));
+        }
+    }
+
     /// Viewers in control that have not said so for LAPSE_MS are gone: their control ends, a request stays open.
     pub fn tick(&mut self, now: u64) -> Change {
         let held = self.holders.len();
@@ -660,5 +670,30 @@ mod tests {
     fn which_requests_act() {
         assert!(acts(&Action::Key { keys: "enter".into() }) && acts(&Action::ClipboardSet { text: "x".into(), append: false }));
         assert!(!acts(&Action::ListWindows) && !acts(&Action::ClipboardGet) && !acts(&Action::Ping));
+    }
+
+    #[test]
+    fn time_the_guest_was_busy_is_not_silence() {
+        // A's batch started at 1 s and kept the guest busy for 8 s (a slow app): the control does not end at once.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 1_000));
+        t.excuse(1_000, 9_000);
+        assert_eq!(t.tick(9_000 + LAPSE_MS - 1), Change::default());
+        assert!(t.tick(9_000 + LAPSE_MS).control_ended, "silent for LAPSE_MS after the busy time: gone");
+        // Heard at 2 s, then 3 s of silence while the guest listened, then busy 10 s: 3 s are counted, not 13.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 1_000));
+        let token = t.holder().1;
+        assert_eq!(t.hold(A, token, 2_000), Ok(false));
+        t.excuse(5_000, 15_000);
+        assert_eq!(t.tick(15_000 + LAPSE_MS - 3_000 - 1), Change::default());
+        assert!(t.tick(15_000 + LAPSE_MS - 3_000).control_ended);
+        // Many short busy spells (refused requests) excuse almost nothing: a viewer that is gone still lapses.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 1_000));
+        for i in 0..100 {
+            t.excuse(1_000 + i * 60, 1_000 + i * 60 + 1);
+        }
+        assert!(t.tick(1_000 + LAPSE_MS + 100).control_ended);
     }
 }
