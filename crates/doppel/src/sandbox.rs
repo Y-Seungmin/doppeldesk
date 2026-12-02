@@ -211,12 +211,14 @@ impl Sandbox {
         let ready = mailbox.dir().join(READY_NAME);
         while !ready.exists() {
             if t0.elapsed() > BOOT_TIMEOUT {
-                // None ran before this start, and only one can: what runs now is the one it started.
-                if let Ok(owned) = owned_now() {
-                    end(&owned);
-                    let _ = wait_gone(&owned);
-                }
-                return Err(format!("the helper did not report ready within {} s", BOOT_TIMEOUT.as_secs()));
+                // Nothing is ended: the one it started may have failed, and a Sandbox that runs now may be one the
+                // person opened meanwhile (only one runs at a time); they cannot be told apart. Left, and said.
+                forget_pid();
+                return Err(format!(
+                    "the helper did not report ready within {} s; a Windows Sandbox window that is open was left as it is: close it if \
+                     it is the one doppeldesk started",
+                    BOOT_TIMEOUT.as_secs()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -240,16 +242,35 @@ pub fn end(owned: &[Owned]) {
     }
 }
 
+/// Whether the Windows Sandbox of this session still runs: one of its own processes (not the virtual machine alone,
+/// which outlives its window for a while) is still the same process. False once it was closed by hand: then nobody is
+/// in it, and its folder may already hold another server's Sandbox.
+pub fn alive(owned: &[Owned]) -> bool {
+    owned.iter().filter(|o| o.end).any(still_there)
+}
+
 /// Err when this session's Sandbox processes, or its virtual machine (which a new start would trip over), are still
 /// there after 30 s.
 pub fn wait_gone(owned: &[Owned]) -> Result<(), String> {
     wait_for(owned, Duration::from_secs(30))?;
     // The server pid beside the mailbox, once the Sandbox is gone (a failed stop keeps the session listed): a guest
     // started by hand afterwards must not count as this server's session.
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let _ = std::fs::remove_file(PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME));
-    }
+    forget_pid();
     Ok(())
+}
+
+/// Remove the server pid beside the mailbox when it is this server's: another server that started a Sandbox since has
+/// its own there.
+fn forget_pid() {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        forget_pid_at(&PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME));
+    }
+}
+
+fn forget_pid_at(file: &Path) {
+    if std::fs::read_to_string(file).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// Wait until none of `owned` is still the same process; Err after `limit`.
@@ -268,6 +289,32 @@ fn wait_for(owned: &[Owned], limit: Duration) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_whose_sandbox_is_gone_is_not_alive() {
+        use super::{Owned, alive, created};
+        let mut p = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
+        let own = Owned { pid: p.id(), created: created(p.id()).unwrap(), end: true };
+        assert!(alive(&[own]));
+        // The virtual machine alone does not keep it alive.
+        assert!(!alive(&[Owned { end: false, ..own }]));
+        p.kill().unwrap();
+        p.wait().unwrap();
+        assert!(!alive(&[own]));
+    }
+
+    #[test]
+    fn removes_only_its_own_server_pid() {
+        let dir = std::env::temp_dir().join(format!("doppel-pid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mine, other) = (dir.join("mine"), dir.join("other"));
+        std::fs::write(&mine, std::process::id().to_string()).unwrap();
+        std::fs::write(&other, (std::process::id() + 1).to_string()).unwrap();
+        super::forget_pid_at(&mine);
+        super::forget_pid_at(&other);
+        assert!(!mine.exists() && other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn one_sandbox_start_at_a_time() {
         let first = super::Starting::take().unwrap();

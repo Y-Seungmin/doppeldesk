@@ -500,6 +500,13 @@ const SANDBOX_LEFT: &str = "; a Windows Sandbox that this session did not start 
 /// living session (`stop_verdict`); the guest is this server's own helper, of the same version, so it knows the
 /// request.
 async fn may_stop(s: &mut Session) -> Result<(), String> {
+    // This session's Sandbox closed by hand already: nobody is in it, and its folder may hold another server's
+    // Sandbox by now, so nothing is asked there.
+    if let Session::Sandbox(sb) = s
+        && !sandbox::alive(&sb.owned)
+    {
+        return Ok(());
+    }
     let mb = s.mailbox();
     let reply = mb.request(Action::HandOff { reason: None, cancel: false, stop: true }, Instant::now() + STOP_ASK).await.ok();
     let answer = reply.as_ref().and_then(|r| Some((r.data.get("state")?.as_str()?, r.data.get("closing").and_then(|c| c.as_bool()) == Some(true))));
