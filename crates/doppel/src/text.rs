@@ -193,7 +193,7 @@ words! {
     Registered: "doppeldesk is registered", "doppeldesk 등록됨";
     NotRegistered: "doppeldesk isn't registered", "doppeldesk 등록 안 됨";
     SayThis: "To start, tell an agent something like this", "에이전트한테 이렇게 말하면 시작됨";
-    ExamplePrompt: "Use doppeldesk to open Notepad and draft the meeting notes", "doppeldesk로 메모장 열어서 회의록 초안 써 줘";
+    ExamplePrompt: "Use doppeldesk to open Edge and find tomorrow's weather", "doppeldesk로 Edge 열어서 내일 날씨 찾아 줘";
     Composing: "composing {text}", "조합 중 {text}";
 }
 
