@@ -82,19 +82,32 @@ const ONE_INSTANCE: [&str; 16] = [
     "obsidian", "notion", "figma",
 ];
 
-/// Whether `args` gives `--name=<value>` in this one spelling, as the skill and the error ask: two dashes, lower case,
-/// in one argument as the program gets it, with a value that has no quote in it (one would reach the program as part
-/// of the path), and no argument of that switch with an empty value (Chrome takes the first one). Other spellings
-/// that some programs take are refused: what each program accepts differs (VS Code only this one).
-fn has_value(args: &[String], name: &str) -> bool {
-    let prefix = format!("--{name}=");
-    let values: Vec<&str> = args.iter().filter_map(|a| a.strip_prefix(prefix.as_str())).collect();
-    !values.is_empty() && values.iter().all(|v| !v.trim().is_empty() && !v.contains('"'))
+/// The switch an argument is, in any of the spellings programs on Windows take (`--`, `-` or `/`, any case, with or
+/// without `=value`): its name in lower case. None for an argument that is no switch.
+fn switch_name(a: &str) -> Option<String> {
+    let s = a.strip_prefix("--").or_else(|| a.strip_prefix('-')).or_else(|| a.strip_prefix('/'))?;
+    Some(s.split('=').next().unwrap_or_default().to_ascii_lowercase())
 }
 
-/// Firefox's `-profile <folder>`: the switch as one argument, the folder the next one (not another switch).
+/// Whether `args` gives `--name=<value>` in this one spelling, as the skill and the error ask (two dashes, lower
+/// case, one argument as the program gets it, a folder with no quote in it), and no other argument that is the
+/// same switch in any spelling (with no value, an empty one, another case or prefix): programs differ in which of
+/// them they take and whether the first or the last one counts (VS Code takes only this spelling).
+fn has_value(args: &[String], name: &str) -> bool {
+    let prefix = format!("--{name}=");
+    let same: Vec<&String> = args.iter().filter(|a| switch_name(a).as_deref() == Some(name)).collect();
+    !same.is_empty() && same.iter().all(|a| a.strip_prefix(prefix.as_str()).is_some_and(|v| !v.trim().is_empty() && !v.contains('"')))
+}
+
+/// Firefox's `-profile <folder>`: every argument that is the profile switch (any spelling) is `-profile` itself, and
+/// the next argument is its folder: not empty, no switch (`-` or `/`), no quote.
 fn firefox_profile(args: &[String]) -> bool {
-    args.windows(2).any(|w| w[0] == "-profile" && !w[1].trim().is_empty() && !w[1].starts_with('-') && !w[1].contains('"'))
+    let at: Vec<usize> = (0..args.len()).filter(|&i| switch_name(&args[i]).as_deref() == Some("profile")).collect();
+    !at.is_empty()
+        && at.iter().all(|&i| {
+            args[i] == "-profile"
+                && args.get(i + 1).is_some_and(|f| !f.trim().is_empty() && !f.starts_with(['-', '/']) && !f.contains('"'))
+        })
 }
 
 /// On the hidden desktop: Err for a one-instance program (`ONE_INSTANCE`, Firefox) started without a profile folder
@@ -122,7 +135,7 @@ fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{name} is not started on the hidden desktop as it is asked: add {} to args, each as one argument written exactly so (a folder: a new, empty one, for example under %TEMP%, with no quotes). Without its own profile folder it runs with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends); Edge without --inprivate signs a new profile in with the user's Microsoft account and syncs their data",
+        "{name} is not started on the hidden desktop as it is asked: give {} in args, each as one argument written exactly so, and no other spelling of the same switch (a folder: a new, empty one as a full path, for example in the TEMP folder; no quotes; %TEMP% and other variables are not expanded). Without its own profile folder it runs with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends); Edge without --inprivate signs a new profile in with the user's Microsoft account and syncs their data",
         missing.join(" and ")
     ))
 }
@@ -536,6 +549,15 @@ mod tests {
         assert!(on_hidden("firefox", &s(&["-profile"])).is_err());
         assert!(on_hidden("firefox", &s(&["-profile", ""])).is_err());
         assert!(on_hidden("firefox", &s(&["-profile", "-private-window"])).is_err(), "a switch is no folder");
+        // Another spelling of the same switch beside the right one is refused too (first or last may count).
+        for extra in ["--user-data-dir", "-user-data-dir=", "--USER-DATA-DIR=", r"/user-data-dir=C:\t\q"] {
+            assert!(on_hidden("chrome", &s(&[r"--user-data-dir=C:\t\p", extra])).is_err(), "{extra}");
+            assert!(on_hidden("chrome", &s(&[extra, r"--user-data-dir=C:\t\p"])).is_err(), "{extra}");
+        }
+        for bad in [&["-profile", "-profile", r"C:\t\p"][..], &["-profile", "", "-profile", r"C:\t\p"], &["-profile", "/private-window"], &["/profile", r"C:\t\p"]] {
+            assert!(on_hidden("firefox", &s(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(on_hidden("firefox", &s(&["-profile", r"C:\t\p", "-private-window"])), Ok(false));
         // VS Code Insiders' command-line wrapper.
         assert!(on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).is_err());
         // Other programs are not judged, nor a shell's argument.
