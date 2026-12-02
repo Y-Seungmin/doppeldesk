@@ -9,8 +9,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use doppel_proto::READY_NAME;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
+    CreateMutexW,
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
@@ -152,11 +153,36 @@ fn wsb(tools: &Path, mailbox: &Path, o: &Options) -> String {
     )
 }
 
+/// There while a Windows Sandbox is being started, from before the check that none runs until it is ready or the start
+/// failed: a second doppeldesk server starting one meanwhile is refused, instead of passing the same check and clearing
+/// the first one's folder. A named mutex used only for being there (made by one, found by the others), not owned:
+/// its handle is closed when the start ends, from whatever thread the start ends on, and by Windows when the process
+/// ends.
+struct Starting(isize);
+
+impl Starting {
+    fn take() -> Result<Self, String> {
+        let h = unsafe { CreateMutexW(None, false, windows::core::w!("Local\\doppeldesk-sandbox-start")) }.map_err(|e| e.to_string())?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(h) };
+            return Err("another doppeldesk is starting a Windows Sandbox; only one can run at a time".into());
+        }
+        Ok(Starting(h.0 as isize))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(HANDLE(self.0 as *mut core::ffi::c_void)) };
+    }
+}
+
 impl Sandbox {
     pub async fn start(o: Options) -> Result<Self, String> {
         if !available() {
             return Err("Windows Sandbox is not enabled (Pro/Enterprise/Education: Windows Features > Windows Sandbox)".into());
         }
+        let _starting = Starting::take()?;
         if running()? {
             return Err("a Windows Sandbox is already running; only one can run at a time, close it first".into());
         }
@@ -242,6 +268,14 @@ fn wait_for(owned: &[Owned], limit: Duration) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_sandbox_start_at_a_time() {
+        let first = super::Starting::take().unwrap();
+        assert!(super::Starting::take().is_err_and(|e| e.contains("another doppeldesk is starting")));
+        drop(first);
+        assert!(super::Starting::take().is_ok(), "free again once the first start ended");
+    }
+
     #[test]
     fn reads_the_sandbox_rows_of_tasklist_csv_with_their_pids() {
         let csv = concat!(
