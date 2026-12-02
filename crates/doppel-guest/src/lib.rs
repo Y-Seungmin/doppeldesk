@@ -235,8 +235,6 @@ pub fn run(args: &[String]) {
                 }
             };
             let refused = error.is_some();
-            // From the start of the person's input to its answer written: the guest reads no batch meanwhile.
-            let busy_from = (!refused).then(doppel_proto::now_ms);
             if !refused {
                 let expires_ms = c.expires_ms;
                 if pulled_under != (c.viewer, c.token) {
@@ -287,12 +285,10 @@ pub fn run(args: &[String]) {
             let (holder, token) = turns.holder();
             let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held(), over: hidden_input::take_over(), hovers: true };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
-            if let Some(from) = busy_from {
-                turns.excuse(from, doppel_proto::now_ms());
-            }
         }
-        // Whether a viewer in control fell silent is judged only after its batches were read (just above): a hold
-        // that waited in ctl.json while this loop was busy keeps the control (`Turns::excuse` for the busy time).
+        // Whether a viewer in control fell silent is judged right after its batches were read (just above), and
+        // only from the time the guest was listening (`Turns::tick`): a hold that waited in ctl.json while this
+        // loop was busy keeps the control.
         let change = turns.tick(doppel_proto::now_ms());
         turn_changed(&mut turns, &mut before, change);
         publish(&dir, session, &turns);
@@ -305,10 +301,7 @@ pub fn run(args: &[String]) {
                         // The host has stopped waiting and told its caller it timed out: doing it now would surprise.
                         Some(Response { seq: req.seq, ok: false, error: Some(EXPIRED.to_string()), ..Default::default() })
                     } else {
-                        let from = doppel_proto::now_ms();
-                        let res = agent(&dir, req, hidden, &mut turns, &mut before);
-                        turns.excuse(from, doppel_proto::now_ms());
-                        Some(res)
+                        Some(agent(&dir, req, hidden, &mut turns, &mut before))
                     }
                 }
                 Inbox::Bad { seq, error } => Some(Response { seq, ok: false, error: Some(error), ..Default::default() }),

@@ -5,8 +5,15 @@
 
 use doppel_proto::Action;
 
-/// A viewer in control says so at least once a second; this long without and it is taken for gone.
+/// A viewer in control says so at least once a second; this long without and it is taken for gone. Counted only
+/// over time the guest was listening (`LISTEN_GAP_MS`).
 pub const LAPSE_MS: u64 = 5000;
+
+/// The longest gap between two looks (`Turns::tick`, each right after the viewers' batches were read) that counts as
+/// listening. A longer one is time the guest was busy (an agent's request, a person's batch, a slow file) and could
+/// not have heard a viewer: it is not silence. The loop looks every 10-13 ms (sleep of 10 ms measured 2026-12-02:
+/// median 10.6, 99th percentile 12.7, at most 18.4 ms), so 250 ms leaves room for a slow round and is still short.
+pub const LISTEN_GAP_MS: u64 = 250;
 
 #[derive(Default)]
 pub struct Turns {
@@ -22,6 +29,10 @@ pub struct Turns {
     token: u64,
     /// session_stop is under way: no viewer is given control any more.
     closing: bool,
+    /// The last look (`tick`), and the time listened since the viewer in control was last heard (gaps up to
+    /// LISTEN_GAP_MS only).
+    looked_at: Option<u64>,
+    silent_ms: u64,
     /// What happened since it stopped being the agent's turn.
     story: Option<Story>,
     /// For the agent now that it may act again; kept until one of its actions was started.
@@ -110,6 +121,7 @@ impl Turns {
                 return Err(ENDED.into());
             }
             h.1 = now;
+            self.silent_ms = 0;
             return Ok(false);
         }
         if token != 0 {
@@ -122,6 +134,7 @@ impl Turns {
             return Err("the agent is stopping this session; control was not taken".into());
         }
         self.holders.push((viewer, now));
+        self.silent_ms = 0;
         self.token = now.max(self.token + 1);
         self.held_since = Some(now);
         self.story().held_ms.get_or_insert(0);
@@ -191,21 +204,22 @@ impl Turns {
         self.settle(now, control_ended)
     }
 
-    /// The guest was busy from `from` to `to` (an agent's request, a viewer's batch) and read no viewer's batch
-    /// meanwhile: that time is not silence. Each viewer in control is taken as heard that much later, at most at
-    /// `to` (one heard during the busy time, as one whose batch started it, is heard at `to`).
-    pub fn excuse(&mut self, from: u64, to: u64) {
-        let busy = to.saturating_sub(from);
-        for h in &mut self.holders {
-            h.1 = h.1.saturating_add(busy).min(to.max(h.1));
-        }
-    }
-
-    /// Viewers in control that have not said so for LAPSE_MS are gone: their control ends, a request stays open.
+    /// A look, right after the viewers' batches were read. Viewers in control that have not said so for LAPSE_MS of
+    /// listening are gone: their control ends, a request stays open. A gap since the last look longer than
+    /// LISTEN_GAP_MS was busy time and is not counted.
     pub fn tick(&mut self, now: u64) -> Change {
+        let gap = self.looked_at.map_or(0, |t| now.saturating_sub(t));
+        self.looked_at = Some(now);
+        if self.holders.is_empty() {
+            self.silent_ms = 0;
+        } else if gap <= LISTEN_GAP_MS {
+            self.silent_ms += gap;
+        }
         let held = self.holders.len();
         let last_heard = self.holders.iter().map(|h| h.1).max().unwrap_or(now);
-        self.holders.retain(|h| now.saturating_sub(h.1) < LAPSE_MS);
+        if self.silent_ms >= LAPSE_MS {
+            self.holders.clear();
+        }
         // The control lasted until the viewer was last heard from, not until its silence was noticed.
         let control_ended = self.close_span(held, last_heard, true);
         self.settle(now, control_ended)
@@ -359,6 +373,30 @@ mod tests {
         t.hold(viewer, token, now).expect("nobody else is in control")
     }
 
+    /// The guest listening (looking every 100 ms) from its last look or from when the viewer in control was last
+    /// heard, whichever is later, up to `now`: what those looks did, together.
+    fn look(t: &mut Turns, now: u64) -> Change {
+        let heard = t.holders.iter().map(|h| h.1).max();
+        let mut at = t.looked_at.max(heard).unwrap_or(now).min(now);
+        let mut all = Change::default();
+        if t.looked_at != Some(at) {
+            // A look at the start: the gap before it (nobody in control, or a test's jump) is no listening.
+            t.looked_at = None;
+            all = t.tick(at);
+        }
+        loop {
+            at = (at + 100).min(now);
+            let c = t.tick(at);
+            all.control_ended |= c.control_ended;
+            if c.back.is_some() {
+                all.back = c.back;
+            }
+            if at == now {
+                return all;
+            }
+        }
+    }
+
     fn back(c: Change) -> Back {
         c.back.expect("the agent's turn again, with a story")
     }
@@ -396,7 +434,7 @@ mod tests {
         let why = t.refusal(9_000).unwrap();
         assert!(why.starts_with("the person has control of the agent desktop (for 4 s)"), "{why}");
         assert_eq!(t.info(), Some(doppel_proto::Hold { person: true, reason: Some("solve the robot check".into()), since_ms: 5_000 }));
-        assert_eq!(t.tick(9_000), Change::default(), "heard 2 s ago");
+        assert_eq!(look(&mut t, 9_000), Change::default(), "heard 2 s ago");
         let c = t.release(A, 47_000);
         assert!(c.control_ended);
         let b = back(c);
@@ -421,8 +459,8 @@ mod tests {
         assert!(t.holds(A) && !t.holds(B));
         assert_eq!(t.release(B, 3_000), Change::default(), "A still has control");
         assert!(t.refusal(3_500).unwrap().starts_with("the person has control"));
-        assert_eq!(t.tick(1_000 + LAPSE_MS - 1), Change::default());
-        assert!(t.tick(1_000 + LAPSE_MS).control_ended, "B's attempts did not count as A saying so");
+        assert_eq!(look(&mut t, 1_000 + LAPSE_MS - 1), Change::default());
+        assert!(look(&mut t, 1_000 + LAPSE_MS).control_ended, "B's attempts did not count as A saying so");
         // Now B may.
         assert!(hold(&mut t, B, 9_000));
         let c = t.release(B, 10_000);
@@ -449,8 +487,8 @@ mod tests {
         let mut t = Turns::default();
         hold(&mut t, A, 1_000);
         hold(&mut t, A, 2_000);
-        assert_eq!(t.tick(2_000 + LAPSE_MS - 1), Change::default());
-        let c = t.tick(2_000 + LAPSE_MS);
+        assert_eq!(look(&mut t, 2_000 + LAPSE_MS - 1), Change::default());
+        let c = look(&mut t, 2_000 + LAPSE_MS);
         assert!(c.control_ended);
         let b = back(c);
         assert_eq!(b, Back { held_ms: Some(1_000), asked: None, lapsed: true });
@@ -461,7 +499,7 @@ mod tests {
         t.ask("sign in", 0);
         hold(&mut t, A, 1_000);
         hold(&mut t, A, 3_000);
-        let c = t.tick(3_000 + LAPSE_MS);
+        let c = look(&mut t, 3_000 + LAPSE_MS);
         assert_eq!(c, Change { control_ended: true, back: None });
         assert!(t.refusal(10_000).unwrap().starts_with("waiting for the person (asked 10 s ago: sign in)"));
         assert_eq!(t.info().map(|h| h.person), Some(false));
@@ -473,7 +511,7 @@ mod tests {
         t.ask("sign in", 0);
         hold(&mut t, A, 1_000);
         hold(&mut t, A, 3_000);
-        t.tick(3_000 + LAPSE_MS);
+        look(&mut t, 3_000 + LAPSE_MS);
         hold(&mut t, B, 20_000);
         let b = back(t.release(B, 23_000));
         assert_eq!(b, Back { held_ms: Some(5_000), asked: Some(("sign in".into(), 23_000)), lapsed: false });
@@ -496,7 +534,7 @@ mod tests {
         let mut t = Turns::default();
         t.ask("sign in", 0);
         hold(&mut t, A, 1_000);
-        t.tick(1_000 + LAPSE_MS);
+        look(&mut t, 1_000 + LAPSE_MS);
         let b = back(t.cancel(9_000));
         assert_eq!(b, Back { held_ms: Some(0), asked: Some(("sign in".into(), 9_000)), lapsed: true });
     }
@@ -531,7 +569,7 @@ mod tests {
         assert!(who == A && first != 0);
         assert_eq!(t.hold(A, first, 2_000), Ok(false));
         // The viewer falls silent (the laptop slept): its control lapses, the agent may act.
-        assert!(t.tick(2_000 + LAPSE_MS).control_ended);
+        assert!(look(&mut t, 2_000 + LAPSE_MS).control_ended);
         assert_eq!(t.holder(), (0, 0));
         // It wakes up and sends on with its old token: refused, whatever came with it is not run.
         assert!(t.hold(A, first, 9_000).unwrap_err().starts_with("your control of the agent desktop had ended"));
@@ -543,8 +581,8 @@ mod tests {
         assert!(t.hold(A, first, 10_500).is_err());
         // Without the token the viewer in control cannot keep it alive: heard at 10 000 last, it lapses at 15 000.
         assert!(t.hold(A, 0, 14_000).unwrap_err().starts_with("this viewer was given control already"));
-        assert_eq!(t.tick(10_000 + LAPSE_MS - 1), Change::default());
-        assert!(t.tick(10_000 + LAPSE_MS).control_ended, "asking again did not make it last longer");
+        assert_eq!(look(&mut t, 10_000 + LAPSE_MS - 1), Change::default());
+        assert!(look(&mut t, 10_000 + LAPSE_MS).control_ended, "asking again did not make it last longer");
         assert_eq!(t.hold(A, 0, 16_000), Ok(true));
         let second = t.holder().1;
         assert_eq!(t.hold(A, second, 17_000), Ok(false));
@@ -576,7 +614,7 @@ mod tests {
         assert!(t.admit(&batch(B, token, true, false, true), 2_700).is_err(), "the token in another viewer's batch");
         assert!(t.admit(&batch(B, 0, false, false, true), 2_700).unwrap_err().starts_with("another viewer is in control"));
         // The control lapses; what its viewer sends on, with or without `hold`, input or hand-back, is refused.
-        assert!(t.tick(2_600 + LAPSE_MS).control_ended);
+        assert!(look(&mut t, 2_600 + LAPSE_MS).control_ended);
         for b in [batch(A, token, true, false, true), batch(A, token, false, false, true), batch(A, token, false, true, false), batch(A, token, true, false, false)] {
             assert!(t.admit(&b, 9_000).unwrap_err().starts_with("your control of the agent desktop had ended"));
         }
@@ -595,7 +633,7 @@ mod tests {
         t.ask("sign in", 2_000);
         assert_eq!(t.admit(&batch(A, 0, true, false, false), 3_000), Ok(true));
         let token = t.holder().1;
-        t.tick(3_000 + LAPSE_MS);
+        look(&mut t, 3_000 + LAPSE_MS);
         assert!(t.admit(&batch(A, token, false, true, false), 9_000).is_err());
         assert!(t.refusal(9_000).unwrap().starts_with("waiting for the person"));
         // "Done" from another viewer while one is in control answers and leaves that control alone.
@@ -650,7 +688,7 @@ mod tests {
         // viewer went away, not that it handed back.
         let mut t = Turns::default();
         hold(&mut t, A, 0);
-        let b = t.tick(LAPSE_MS).back.unwrap();
+        let b = look(&mut t, LAPSE_MS).back.unwrap();
         assert!(b.lapsed);
         t.tell(b, &[]);
         t.ask("look at it", 6_000);
@@ -673,27 +711,62 @@ mod tests {
     }
 
     #[test]
-    fn time_the_guest_was_busy_is_not_silence() {
-        // A's batch started at 1 s and kept the guest busy for 8 s (a slow app): the control does not end at once.
+    fn only_time_the_guest_was_listening_is_silence() {
+        // Heard at 1 s; the guest looks every 10 ms for 2 s, is busy 8 s (one long request or batch), then looks on.
         let mut t = Turns::default();
         assert!(hold(&mut t, A, 1_000));
-        t.excuse(1_000, 9_000);
-        assert_eq!(t.tick(9_000 + LAPSE_MS - 1), Change::default());
-        assert!(t.tick(9_000 + LAPSE_MS).control_ended, "silent for LAPSE_MS after the busy time: gone");
-        // Heard at 2 s, then 3 s of silence while the guest listened, then busy 10 s: 3 s are counted, not 13.
+        let mut now = 1_000;
+        while now < 3_000 {
+            assert_eq!(t.tick(now), Change::default());
+            now += 10;
+        }
+        now += 8_000; // busy: not counted
+        let mut ended = None;
+        while ended.is_none() && now < 30_000 {
+            if t.tick(now).control_ended {
+                ended = Some(now);
+            }
+            now += 10;
+        }
+        // 1.99 s of silence before the busy time (looks at 1.00 .. 2.99 s), so 3.01 s more after it: not at its end.
+        assert_eq!(ended, Some(11_000 + 3_010), "listened 1.99 s + 3.01 s = LAPSE_MS");
+        // A beat after the busy time keeps it: the silence starts again.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 1_000));
+        let token = t.holder().1;
+        t.tick(1_000);
+        t.tick(4_990); // a gap of 4 s: busy, not counted
+        assert_eq!(t.hold(A, token, 5_000), Ok(false));
+        assert_eq!(t.tick(5_000), Change::default());
+        assert!(t.held());
+        // A gap of exactly LISTEN_GAP_MS counts, one longer does not.
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 0));
+        t.tick(0);
+        let mut now = 0;
+        for _ in 0..20 {
+            now += LISTEN_GAP_MS;
+            t.tick(now);
+        }
+        assert!(!t.held(), "20 x 250 ms = 5 s listened");
+        let mut t = Turns::default();
+        assert!(hold(&mut t, A, 0));
+        t.tick(0);
+        let mut now = 0;
+        for _ in 0..100 {
+            now += LISTEN_GAP_MS + 1;
+            t.tick(now);
+        }
+        assert!(t.held(), "gaps over LISTEN_GAP_MS are busy time");
+        // The time in control told is until the last beat, not until the silence was noticed.
         let mut t = Turns::default();
         assert!(hold(&mut t, A, 1_000));
         let token = t.holder().1;
         assert_eq!(t.hold(A, token, 2_000), Ok(false));
-        t.excuse(5_000, 15_000);
-        assert_eq!(t.tick(15_000 + LAPSE_MS - 3_000 - 1), Change::default());
-        assert!(t.tick(15_000 + LAPSE_MS - 3_000).control_ended);
-        // Many short busy spells (refused requests) excuse almost nothing: a viewer that is gone still lapses.
-        let mut t = Turns::default();
-        assert!(hold(&mut t, A, 1_000));
-        for i in 0..100 {
-            t.excuse(1_000 + i * 60, 1_000 + i * 60 + 1);
-        }
-        assert!(t.tick(1_000 + LAPSE_MS + 100).control_ended);
+        t.tick(2_000);
+        t.tick(20_000); // busy
+        let c = look(&mut t, 20_000 + LAPSE_MS);
+        assert!(c.control_ended);
+        assert_eq!(back(c).held_ms, Some(1_000));
     }
 }
