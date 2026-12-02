@@ -213,7 +213,7 @@ impl Sandbox {
             if t0.elapsed() > BOOT_TIMEOUT {
                 // Nothing is ended: the one it started may have failed, and a Sandbox that runs now may be one the
                 // person opened meanwhile (only one runs at a time); they cannot be told apart. Left, and said.
-                forget_pid();
+                forget_pid(|| ());
                 return Err(format!(
                     "the helper did not report ready within {} s; a Windows Sandbox window that is open was left as it is: close it if \
                      it is the one doppeldesk started",
@@ -250,25 +250,27 @@ pub fn alive(owned: &[Owned]) -> bool {
 }
 
 /// Err when this session's Sandbox processes, or its virtual machine (which a new start would trip over), are still
-/// there after 30 s.
-pub fn wait_gone(owned: &[Owned]) -> Result<(), String> {
+/// there after 30 s. Else, while the folder is still this server's, `then` runs on it (see `forget_pid`).
+pub fn wait_gone(owned: &[Owned], then: impl FnOnce()) -> Result<(), String> {
     wait_for(owned, Duration::from_secs(30))?;
     // The server pid beside the mailbox, once the Sandbox is gone (a failed stop keeps the session listed): a guest
     // started by hand afterwards must not count as this server's session.
-    forget_pid();
+    forget_pid(then);
     Ok(())
 }
 
-/// Remove the server pid beside the mailbox when it is this server's: another server that started a Sandbox since has
-/// its own there.
-fn forget_pid() {
+/// When the server pid beside the mailbox is this server's: `then` runs, and the pid is removed. Another server that
+/// started a Sandbox since (in the same folder, after this one's was closed by hand) has its own there, and the
+/// folder is its: nothing is done.
+fn forget_pid(then: impl FnOnce()) {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        forget_pid_at(&PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME));
+        forget_pid_at(&PathBuf::from(local).join("doppeldesk").join("sandbox").join(doppel_proto::SERVER_PID_NAME), then);
     }
 }
 
-fn forget_pid_at(file: &Path) {
+fn forget_pid_at(file: &Path, then: impl FnOnce()) {
     if std::fs::read_to_string(file).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+        then();
         let _ = std::fs::remove_file(file);
     }
 }
@@ -309,9 +311,16 @@ mod tests {
         let (mine, other) = (dir.join("mine"), dir.join("other"));
         std::fs::write(&mine, std::process::id().to_string()).unwrap();
         std::fs::write(&other, (std::process::id() + 1).to_string()).unwrap();
-        super::forget_pid_at(&mine);
-        super::forget_pid_at(&other);
+        let ran = std::cell::Cell::new(Vec::new());
+        let note = |n: &'static str| {
+            let mut v = ran.take();
+            v.push(n);
+            ran.set(v);
+        };
+        super::forget_pid_at(&mine, || note("mine"));
+        super::forget_pid_at(&other, || note("other"));
         assert!(!mine.exists() && other.exists());
+        assert_eq!(ran.take(), ["mine"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

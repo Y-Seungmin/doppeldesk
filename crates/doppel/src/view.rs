@@ -149,8 +149,8 @@ struct Console {
     input: HANDLE,
     output: HANDLE,
     saved: (CONSOLE_MODE, CONSOLE_MODE),
-    /// A Ctrl+] that is down (`view_input::typed`).
-    held: std::cell::Cell<Option<u16>>,
+    /// A Ctrl+] is down (`view_input::typed`).
+    held: std::cell::Cell<bool>,
 }
 
 impl Console {
@@ -165,7 +165,7 @@ impl Console {
             let raw_in = (im & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
             SetConsoleMode(input, raw_in).map_err(|e| e.to_string())?;
             let _ = SetConsoleMode(output, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-            let c = Console { input, output, saved: (im, om), held: std::cell::Cell::new(None) };
+            let c = Console { input, output, saved: (im, om), held: std::cell::Cell::new(false) };
             c.write("\x1b[?1049h\x1b[?25l\x1b[2J");
             Ok(c)
         }
@@ -193,7 +193,7 @@ impl Console {
                 }
                 let keys = recs[..got as usize].iter().filter(|r| r.EventType as u32 == KEY_EVENT).map(|r| {
                     let k = &r.Event.KeyEvent;
-                    (k.bKeyDown.as_bool(), k.wVirtualKeyCode, k.uChar.UnicodeChar)
+                    (k.bKeyDown.as_bool(), k.uChar.UnicodeChar)
                 });
                 let mut held = self.held.get();
                 let units = view_input::typed(keys, &mut held);

@@ -40,9 +40,10 @@ impl Session {
                     sandbox::end(&s.owned);
                     s.killed = true;
                 }
-                sandbox::wait_gone(&s.owned)?;
-                // Its guest is gone: what showed its desktop does not stay on the host until the next start.
-                s.mailbox.forget_screen();
+                // Its guest is gone: what showed its desktop does not stay on the host until the next start. Only
+                // while the folder is still this server's: after this one's Sandbox was closed by hand, another
+                // server may have started one there, whose frames and replies these would be.
+                sandbox::wait_gone(&s.owned, || s.mailbox.forget_screen())?;
                 Ok(Vec::new())
             }
             Session::Hidden(h) => Ok(h.end_strays()),

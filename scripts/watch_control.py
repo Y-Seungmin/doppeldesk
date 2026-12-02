@@ -107,9 +107,9 @@ def key(h, vk):
 
 
 def held(h, vk):
-    """A key held down: pressed, repeated twice by the keyboard (lParam bit 30: it was down already), released."""
-    u.PostMessageW(h, WM_KEYDOWN, vk, 1)
-    u.PostMessageW(h, WM_KEYDOWN, vk, 0x40000001); u.PostMessageW(h, WM_KEYDOWN, vk, 0x40000001)
+    """A key held down: pressed, repeated once by the keyboard (lParam bit 30: it was down already), released. Once:
+    a viewer that took every repeat as a press would end with control handed back."""
+    u.PostMessageW(h, WM_KEYDOWN, vk, 1); u.PostMessageW(h, WM_KEYDOWN, vk, 0x40000001)
     u.PostMessageW(h, WM_KEYUP, vk, 0xC0000001)
 
 

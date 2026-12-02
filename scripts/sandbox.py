@@ -27,6 +27,8 @@ k32.CloseHandle.argtypes = [W.HANDLE]
 SANDBOX = ("WindowsSandboxRemoteSession.exe", "WindowsSandboxServer.exe", "WindowsSandbox.exe", "WindowsSandboxClient.exe")
 VM = "vmmemWindowsSandbox"
 QUERY, TERMINATE = 0x1000, 0x0001  # PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE
+k32.CreateMutexW.restype = W.HANDLE
+k32.CreateMutexW.argtypes = [ctypes.c_void_p, W.BOOL, W.LPCWSTR]
 
 
 def pids(names):
@@ -90,13 +92,21 @@ def clicks():
         return None
 
 
+def still(pid, made):
+    """Whether pid is still the process made at that time."""
+    h, now = created(pid)
+    if h:
+        k32.CloseHandle(h)
+    return now == made
+
+
 def sandbox_window(owned):
     """The largest visible window of the test's own Sandbox processes (not any window whose title says Sandbox)."""
-    mine, found = {pid for pid, _ in owned}, []
+    mine, found = dict(owned), []
 
     def cb(h, _):
         pid = W.DWORD(); u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-        if u32.IsWindowVisible(h) and pid.value in mine:
+        if u32.IsWindowVisible(h) and pid.value in mine and still(pid.value, mine[pid.value]):
             r = W.RECT(); u32.GetWindowRect(h, ctypes.byref(r)); found.append(((r.right - r.left) * (r.bottom - r.top), h))
         return True
     u32.EnumWindows(WNDENUM(cb), 0)
@@ -113,6 +123,12 @@ def wait(cond, secs):
 
 
 def main():
+    # doppeldesk's own Sandbox start mutex (sandbox.rs `Starting`), held for the whole test: another run of it, or a
+    # doppel server starting a Sandbox, does not start meanwhile (both would share what is ready). Closed at exit.
+    starting = k32.CreateMutexW(None, False, "Local\\doppeldesk-sandbox-start")
+    if not starting or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        print("another run of this test, or doppeldesk, is starting a Windows Sandbox; sandbox not tested")
+        sys.exit(2)
     if pids(SANDBOX + (VM,)):
         # Only one Sandbox runs at a time: it would be someone's (with their work in it), or one still shutting down.
         print("a Windows Sandbox is running (or its virtual machine is still shutting down): close it first; sandbox not tested")
