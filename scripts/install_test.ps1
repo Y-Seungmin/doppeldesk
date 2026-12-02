@@ -553,7 +553,11 @@ public static class StandIn {
         $local = $env:LOCALAPPDATA
         $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $work 'local')).FullName
         try { $out = & $run @('-Exe', $exePath, '-Dir', $win, '-NoPath') } finally { $env:LOCALAPPDATA = $local }
-        Check 'an install closes the tray that runs from the folder, removes its program, and starts the tray again' ($out -match 'sha256 ok' -and $out -match 'started again' -and $tray.HasExited -and (& $names $win) -eq '.doppeldesk,doppel.exe') $true
+        # The tray started again: the real one, from the new program (where the person's tray runs, it ends at once);
+        # ended at the end of the test if it still runs then.
+        $again = if ($out -match 'started again \(process (\d+)\)') { Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue }
+        if ($again) { [void]$started.Add($again) }
+        Check 'an install closes the tray that runs from the folder, removes its program, and starts the tray again' ($out -match 'sha256 ok' -and $out -match 'started again \(process \d+\)' -and $tray.HasExited -and (& $names $win) -eq '.doppeldesk,doppel.exe') $true
         Check 'a viewer that runs from another folder is not closed, whatever its program is named' (-not $other.HasExited) $true
         # The tray started again has its window, or is gone (the person's tray runs), before the uninstall.
         $until = (Get-Date).AddSeconds(30)

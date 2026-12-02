@@ -127,16 +127,25 @@ param(
     # A step that failed: which, why, what this run did, and what to do.
     $stop = { param($step, $err, $then) throw "$step failed: $err. This run: $(if ($did.Count) { $did -join '; ' } else { 'changed nothing' }).$(if ($then) { " $then" })" }
 
+    # Whether `path` names a file in `dir`: the two folders compared in their long form (8.3 short names, as in some
+    # TEMP folders, are the same folder), each put in it while it is there (the folder, not the file: a program
+    # removed already has no long form). A path that cannot be read is not.
+    function Test-InFolder([string]$path, [string]$dir) {
+        try {
+            $parent = [IO.Path]::GetDirectoryName($path)
+            try { $parent, $dir = [Doppeldesk.Win]::Long($parent), [Doppeldesk.Win]::Long($dir) } catch { }
+            [string]::Equals($parent.TrimEnd('\'), $dir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)
+        } catch { $false }
+    }
+
     # What runs a program in the folder, as the path of its program says (not its name: a doppel run from anywhere
-    # else is not touched), both paths in their long form (8.3 short names, as in some TEMP folders, are the same
-    # folder). A process of another user, or one Windows does not tell about, is not seen; when the processes cannot
-    # be listed, none is (a warning), and a program that runs stops the run where it did before.
+    # else is not touched). A process of another user, or one Windows does not tell about, is not seen; when the
+    # processes cannot be listed, none is (a warning), and a program that runs stops the run where it did before.
     function Get-InstallProcesses([string]$dir) {
         try {
             # Once per PowerShell session: a second Add-Type of this name with another definition would fail.
             if (-not ('Doppeldesk.Win' -as [type])) { Add-Type -Namespace Doppeldesk -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l); [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n); public static string Long(string p) { var b = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(p, b, 32768); return n > 0 && n < 32768 ? b.ToString() : p; }' }
-            $in = [Doppeldesk.Win]::Long($dir).TrimEnd('\')
-            @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and [string]::Equals([IO.Path]::GetDirectoryName([Doppeldesk.Win]::Long($_.ExecutablePath)), $in, [StringComparison]::OrdinalIgnoreCase) })
+            @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and (Test-InFolder $_.ExecutablePath $dir) })
         } catch { Write-Warning "the programs that run could not be listed ($($_.Exception.Message)): close doppeldesk's tray and viewers yourself if this stops"; @() }
     }
     # doppeldesk's own windows among them: the tray's (`doppel tray`) and the window viewers' (`doppel watch`), by
@@ -173,9 +182,7 @@ param(
         $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
         if (-not $k -or $k.GetValueNames() -notcontains 'doppeldesk') { return $false }
         if ([string]$k.GetValue('doppeldesk', '', 'DoNotExpandEnvironmentNames') -notmatch '^"([^"]+)" tray$') { return $false }
-        $program = $Matches[1]
-        try { $program, $dir = [Doppeldesk.Win]::Long($program), [Doppeldesk.Win]::Long($dir) } catch { }
-        if (-not [string]::Equals([IO.Path]::GetDirectoryName($program), $dir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        if (-not (Test-InFolder $Matches[1] $dir)) { return $false }
         Remove-ItemProperty -LiteralPath $key -Name 'doppeldesk'
         [void]$did.Add("removed the tray's start with Windows ($key\doppeldesk)")
         return $true
@@ -426,7 +433,7 @@ param(
             Write-Host "Register it with your agent, for example: claude mcp add -s user doppeldesk -- `"$exe`" mcp"
         }
         if ($closedTray) {
-            try { Start-Process -FilePath $exe -ArgumentList 'tray' -WindowStyle Hidden; Write-Host 'The tray, closed for this, was started again.' }
+            try { $tray = Start-Process -FilePath $exe -ArgumentList 'tray' -WindowStyle Hidden -PassThru; Write-Host "The tray, closed for this, was started again (process $($tray.Id))." }
             catch { Write-Warning "the tray was closed for this and could not be started again ($($_.Exception.Message)); start it with: doppel tray" }
         }
         if ($had) { Write-Host "Agents that are already running use the new version once they are restarted." }

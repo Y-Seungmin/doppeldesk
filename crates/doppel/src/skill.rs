@@ -26,11 +26,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 println!("already up to date: {}", target.display());
                 return Ok(());
             }
-            std::fs::create_dir_all(target.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
             // A folder of that name is not moved: the write below fails on it, as before.
             let kept = if state == Installed::Differs && !target.is_dir() { Some(keep(&target, &now())?) } else { None };
             let then = kept.as_ref().map(|k| format!("; the one that was there is kept as {}", k.display())).unwrap_or_default();
-            std::fs::write(&target, SKILL_MD).map_err(|e| format!("{}: {e}{then}", target.display()))?;
+            // Made new (`install_new`): a file saved there meanwhile, after the look or the move, is not written over.
+            install_new(&dir).map_err(|e| format!("{e}{then}"))?;
             println!("{} {}{then}", if state == Installed::No { "installed" } else { "updated" }, target.display());
             Ok(())
         }
