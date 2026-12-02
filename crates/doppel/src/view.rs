@@ -149,6 +149,8 @@ struct Console {
     input: HANDLE,
     output: HANDLE,
     saved: (CONSOLE_MODE, CONSOLE_MODE),
+    /// A Ctrl+] that is down (`view_input::typed`).
+    held: std::cell::Cell<Option<u16>>,
 }
 
 impl Console {
@@ -163,7 +165,7 @@ impl Console {
             let raw_in = (im & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
             SetConsoleMode(input, raw_in).map_err(|e| e.to_string())?;
             let _ = SetConsoleMode(output, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-            let c = Console { input, output, saved: (im, om) };
+            let c = Console { input, output, saved: (im, om), held: std::cell::Cell::new(None) };
             c.write("\x1b[?1049h\x1b[?25l\x1b[2J");
             Ok(c)
         }
@@ -189,12 +191,13 @@ impl Console {
                 if ReadConsoleInputW(self.input, &mut recs, &mut got).is_err() {
                     return s;
                 }
-                let units: Vec<u16> = recs[..got as usize]
-                    .iter()
-                    .filter(|r| r.EventType as u32 == KEY_EVENT && r.Event.KeyEvent.bKeyDown.as_bool())
-                    .map(|r| r.Event.KeyEvent.uChar.UnicodeChar)
-                    .filter(|&u| u != 0)
-                    .collect();
+                let keys = recs[..got as usize].iter().filter(|r| r.EventType as u32 == KEY_EVENT).map(|r| {
+                    let k = &r.Event.KeyEvent;
+                    (k.bKeyDown.as_bool(), k.wVirtualKeyCode, k.uChar.UnicodeChar)
+                });
+                let mut held = self.held.get();
+                let units = view_input::typed(keys, &mut held);
+                self.held.set(held);
                 s.push_str(&String::from_utf16_lossy(&units));
             }
         }

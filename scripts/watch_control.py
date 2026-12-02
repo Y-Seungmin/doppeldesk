@@ -106,6 +106,13 @@ def key(h, vk):
     u.PostMessageW(h, WM_KEYDOWN, vk, 1); u.PostMessageW(h, WM_KEYUP, vk, 0xC0000001)
 
 
+def held(h, vk):
+    """A key held down: pressed, repeated twice by the keyboard (lParam bit 30: it was down already), released."""
+    u.PostMessageW(h, WM_KEYDOWN, vk, 1)
+    u.PostMessageW(h, WM_KEYDOWN, vk, 0x40000001); u.PostMessageW(h, WM_KEYDOWN, vk, 0x40000001)
+    u.PostMessageW(h, WM_KEYUP, vk, 0xC0000001)
+
+
 def dip(h, v):
     """A length of a 96 DPI screen in the watch window's pixels, as the window rounds it."""
     return int(v * u.GetDpiForWindow(h) / 96 + 0.5)
@@ -285,11 +292,11 @@ try:
         return [] if r.get("isError") else [x["title"] for x in json.loads(r["content"][0]["text"])]
 
     # In control the agent is stopped (it cannot even look): what the person did is checked after the hand-back.
-    with_ctrl(h, lambda: key(h, 0xDD))  # ctrl+]
+    with_ctrl(h, lambda: held(h, 0xDD))  # ctrl+], held down: its repeats do not hand control back at once
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(px, py)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(px, py))
     time.sleep(1.5)
     r = c.call("list_windows")[0]
-    check("in control the agent is refused", r.get("isError") and "the person has control" in r["content"][0]["text"])
+    check("in control the agent is refused (ctrl+] held down is one press)", r.get("isError") and "the person has control" in r["content"][0]["text"])
     with_ctrl(h, lambda: key(h, 0xDD))  # hand back
     clicked = wait(lambda: any("done clicked" in t for t in titles()) or None, 5)
     check("ctrl+] then a click on the picture clicks the agent's button", clicked)

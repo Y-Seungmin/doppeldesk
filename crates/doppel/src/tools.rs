@@ -40,7 +40,10 @@ impl Session {
                     sandbox::end(&s.owned);
                     s.killed = true;
                 }
-                sandbox::wait_gone(&s.owned).map(|()| Vec::new())
+                sandbox::wait_gone(&s.owned)?;
+                // Its guest is gone: what showed its desktop does not stay on the host until the next start.
+                s.mailbox.forget_screen();
+                Ok(Vec::new())
             }
             Session::Hidden(h) => Ok(h.end_strays()),
         }

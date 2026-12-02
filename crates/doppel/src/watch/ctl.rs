@@ -302,12 +302,22 @@ fn toggle_control(s: &mut State) {
     s.cam.freeze(s.ctl.on || s.lost.is_some(), Instant::now());
 }
 
+/// Ctrl+] as a key message: None when it is not; Some(true) for a press, Some(false) for the key's auto-repeat
+/// (lParam bit 30: the key was down already). Keys held down are one press: a repeat taking control back right after
+/// it was taken would let the agent go on while the person thinks they have it.
+fn bracket(msg: u32, wp: WPARAM, lp: LPARAM, ctrl: bool) -> Option<bool> {
+    ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 == 0xDD && ctrl).then_some(lp.0 & (1 << 30) == 0)
+}
+
 /// Keyboard and mouse messages: Ctrl+] toggles control; in control, everything becomes input for the agent desktop.
 /// True when the message was used (not passed on, so alt+f4 closes the agent's window, not this one).
 pub(super) fn input(s: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp.0 == 0xDD && ctrl {
-        toggle_control(s);
+    if let Some(press) = bracket(msg, wp, lp, ctrl) {
+        // A repeat is taken too: it is no key for the agent desktop either.
+        if press {
+            toggle_control(s);
+        }
         return true;
     }
     // The settings sheet is closed with Esc; while it is open the wheel turns nothing under it.
@@ -585,6 +595,18 @@ pub(super) fn control_tick(s: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_bracket_held_down_is_one_press() {
+        let (down, repeat) = (LPARAM(1), LPARAM(0x4000_0001));
+        assert_eq!(bracket(WM_KEYDOWN, WPARAM(0xDD), down, true), Some(true));
+        assert_eq!(bracket(WM_KEYDOWN, WPARAM(0xDD), repeat, true), Some(false));
+        assert_eq!(bracket(WM_SYSKEYDOWN, WPARAM(0xDD), repeat, true), Some(false));
+        assert_eq!(bracket(WM_SYSKEYDOWN, WPARAM(0xDD), down, true), Some(true));
+        assert_eq!(bracket(WM_KEYDOWN, WPARAM(0xDD), down, false), None);
+        assert_eq!(bracket(WM_KEYDOWN, WPARAM(0xDC), down, true), None);
+        assert_eq!(bracket(windows::Win32::UI::WindowsAndMessaging::WM_KEYUP, WPARAM(0xDD), LPARAM(0xC000_0001), true), None);
+    }
 
     #[test]
     fn the_wheel_and_typed_characters_are_put_together() {

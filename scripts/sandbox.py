@@ -1,8 +1,9 @@
 """Click + screenshot test of the guest inside Windows Sandbox (Pro/Enterprise/Education only).
 Opens a Sandbox window for about a minute. The guest starts at logon next to a test form (sandbox/form.ps1)
 that counts clicks on its button; the test clicks it with the window normal and then minimized.
+It does not start while a Windows Sandbox runs (only one can), and it ends only the one it started (as doppeldesk does).
 Run after `cargo build --release`: python scripts/sandbox.py"""
-import ctypes, json, os, shutil, subprocess, sys, time
+import csv, ctypes, json, os, shutil, subprocess, sys, time
 from ctypes import wintypes as W
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +16,58 @@ WNDENUM = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 u32.EnumWindows.argtypes = [WNDENUM, W.LPARAM]
 u32.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
 u32.IsIconic.argtypes = [W.HWND]
+u32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.OpenProcess.restype = W.HANDLE
+k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+k32.GetProcessTimes.argtypes = [W.HANDLE] + [ctypes.POINTER(W.FILETIME)] * 4
+k32.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
+k32.CloseHandle.argtypes = [W.HANDLE]
+# The processes of a Windows Sandbox (sandbox.rs SANDBOX_PROCESSES), and its virtual machine, which is not ended.
+SANDBOX = ("WindowsSandboxRemoteSession.exe", "WindowsSandboxServer.exe", "WindowsSandbox.exe", "WindowsSandboxClient.exe")
+VM = "vmmemWindowsSandbox"
+QUERY, TERMINATE = 0x1000, 0x0001  # PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE
+
+
+def pids(names):
+    """The pids of the processes running under these image names."""
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace", check=True).stdout
+    want = {n.lower() for n in names}
+    return [int(r[1]) for r in csv.reader(out.splitlines()) if len(r) > 1 and r[0].lower() in want and r[1].isdigit()]
+
+
+def created(pid, access=QUERY):
+    """(handle, creation time) of a process, or (None, None) when it cannot be opened; the caller closes the handle."""
+    h = k32.OpenProcess(access, False, pid)
+    if not h:
+        return None, None
+    c, e, k, u = (W.FILETIME() for _ in range(4))
+    if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+        return h, None
+    return h, (c.dwHighDateTime << 32) | c.dwLowDateTime
+
+
+def owned_now():
+    """The Sandbox processes now, as (pid, creation time): the test's own, once it is ready (none ran before)."""
+    found = []
+    for pid in pids(SANDBOX):
+        h, made = created(pid)
+        if h:
+            k32.CloseHandle(h)
+        if made is not None:
+            found.append((pid, made))
+    return found
+
+
+def end(owned):
+    """End the test's own Sandbox processes, each only while it is still the same process (a pid given since to
+    another process is left alone)."""
+    for pid, made in owned:
+        h, now = created(pid, QUERY | TERMINATE)
+        if h:
+            if now == made:
+                k32.TerminateProcess(h, 1)
+            k32.CloseHandle(h)
 
 
 def request(action, timeout=20, **kw):
@@ -37,12 +90,13 @@ def clicks():
         return None
 
 
-def sandbox_window():
-    found = []
+def sandbox_window(owned):
+    """The largest visible window of the test's own Sandbox processes (not any window whose title says Sandbox)."""
+    mine, found = {pid for pid, _ in owned}, []
 
     def cb(h, _):
-        t = ctypes.create_unicode_buffer(256); u32.GetWindowTextW(h, t, 256)
-        if u32.IsWindowVisible(h) and ("Sandbox" in t.value or "샌드박스" in t.value):
+        pid = W.DWORD(); u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if u32.IsWindowVisible(h) and pid.value in mine:
             r = W.RECT(); u32.GetWindowRect(h, ctypes.byref(r)); found.append(((r.right - r.left) * (r.bottom - r.top), h))
         return True
     u32.EnumWindows(WNDENUM(cb), 0)
@@ -59,6 +113,10 @@ def wait(cond, secs):
 
 
 def main():
+    if pids(SANDBOX + (VM,)):
+        # Only one Sandbox runs at a time: it would be someone's (with their work in it), or one still shutting down.
+        print("a Windows Sandbox is running (or its virtual machine is still shutting down): close it first; sandbox not tested")
+        sys.exit(2)
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(TOOLS); os.makedirs(BOX)
     # The guest is doppel.exe under the name doppel-guest.exe, as sandbox.rs copies it.
     shutil.copy(os.path.join(ROOT, "target", "release", "doppel.exe"), os.path.join(TOOLS, "doppel-guest.exe"))
@@ -77,10 +135,12 @@ def main():
   </MappedFolders>
   <LogonCommand><Command>{logon}</Command></LogonCommand>
 </Configuration>""")
-    out = {}
+    out, owned = {}, []
     try:
         subprocess.Popen(["WindowsSandbox.exe", wsb])
         out["boot_to_ready_s"] = wait(lambda: os.path.exists(os.path.join(BOX, "ready.json")), 240)
+        if out["boot_to_ready_s"] is not None:
+            owned = owned_now()  # none ran before it, and only one runs: what runs now is the test's
         out["form_after_ready_s"] = wait(lambda: clicks() is not None, 60)
         out["ready"] = json.load(open(os.path.join(BOX, "ready.json"), encoding="utf-8"))
         normal = []
@@ -89,7 +149,7 @@ def main():
             normal.append({"ok": r.get("ok"), "ms": r.get("ms"), "error": r.get("error"), "counted": clicks() != before})
         out["normal_clicks"] = normal
         s = request("screenshot"); out["normal_shot"] = {k: s.get(k) for k in ("ok", "ms", "error", "data")}
-        h = sandbox_window()
+        h = sandbox_window(owned)
         if h:
             u32.ShowWindow(h, 6); time.sleep(15)  # SW_MINIMIZE
             out["iconic"] = bool(u32.IsIconic(h))
@@ -99,11 +159,15 @@ def main():
             out["still_iconic"] = bool(u32.IsIconic(h))
         out["clicks_total"] = clicks()
     finally:
-        for im in ("WindowsSandboxRemoteSession.exe", "WindowsSandboxServer.exe", "WindowsSandbox.exe", "WindowsSandboxClient.exe"):
-            subprocess.run(["taskkill", "/F", "/IM", im], capture_output=True)
+        if owned:
+            end(owned)
+        else:
+            # Not ready: the one it started may have failed, and a Sandbox that runs may be someone's. Left, and said.
+            print("the Sandbox did not report ready; a Windows Sandbox window that is open was left as it is: close it if it is the test's")
     print(json.dumps(out, indent=1, ensure_ascii=False))
     good = all(c["counted"] for c in out.get("normal_clicks", [])) and out.get("min_click", {}).get("counted")
     print("sandbox ok" if good else "sandbox FAILED"); sys.exit(0 if good else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

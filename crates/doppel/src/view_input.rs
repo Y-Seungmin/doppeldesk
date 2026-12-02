@@ -7,6 +7,33 @@ use doppel_proto::{Action, Button};
 /// Ctrl+] switches between watching and control (like telnet's escape key: apps rarely need it).
 pub const TOGGLE: char = '\x1d';
 
+/// The characters of the console's key events (key down, virtual key, UTF-16 unit), less the repeats of Ctrl+]: a key
+/// held down comes as key-downs with no key-up between, and Ctrl+] held down is one press (a repeat would give control
+/// back right after it was taken, and the agent would go on). `held`: the virtual key of a Ctrl+] that is down, kept
+/// from read to read. A terminal that sends characters only gives each one a key-up, so there each one still counts.
+pub fn typed(events: impl IntoIterator<Item = (bool, u16, u16)>, held: &mut Option<u16>) -> Vec<u16> {
+    let mut units = Vec::new();
+    for (down, vk, unit) in events {
+        let toggle = unit == TOGGLE as u16;
+        if !down {
+            if toggle || *held == Some(vk) {
+                *held = None;
+            }
+            continue;
+        }
+        if toggle && held.replace(vk).is_some() {
+            continue;
+        }
+        if !toggle {
+            *held = None; // another key: a Ctrl+] after it is pressed again
+        }
+        if unit != 0 {
+            units.push(unit);
+        }
+    }
+    units
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Text(char),
@@ -224,6 +251,28 @@ pub fn to_actions(events: Vec<Event>, g: &Geometry, pressed: &mut Option<(Button
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_bracket_held_down_is_one_press() {
+        const CTRL: u16 = 0x11;
+        const BRACKET: u16 = 0xDD;
+        let t = TOGGLE as u16;
+        let mut held = None;
+        // Ctrl down, ] down, two repeats, ] up, Ctrl up: one toggle.
+        let one = [(true, CTRL, 0), (true, BRACKET, t), (true, BRACKET, t)];
+        assert_eq!(typed(one, &mut held), [t]);
+        // A repeat in the next read is still one.
+        assert_eq!(typed([(true, BRACKET, t), (false, BRACKET, t), (false, CTRL, 0)], &mut held), Vec::<u16>::new());
+        // Pressed again: another.
+        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t), (false, BRACKET, 0)], &mut held), [t]);
+        // A key-up never seen (released elsewhere): the next key-down of another key ends it.
+        assert_eq!(typed([(true, BRACKET, t)], &mut held), [t]);
+        assert_eq!(typed([(true, CTRL, 0), (true, BRACKET, t)], &mut held), [t]);
+        // A terminal that sends characters only: each comes with a key-up, so each counts. Other keys repeat as before.
+        held = None;
+        assert_eq!(typed([(true, 0, t), (false, 0, t), (true, 0, t), (false, 0, t)], &mut held), [t, t]);
+        assert_eq!(typed([(true, 0x41, 'a' as u16), (true, 0x41, 'a' as u16)], &mut held), ['a' as u16, 'a' as u16]);
+    }
 
     fn keys(s: &str) -> Vec<Event> {
         parse(s).0
