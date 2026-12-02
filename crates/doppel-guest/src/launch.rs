@@ -77,19 +77,33 @@ fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
 /// window to the user's running instance (it opens on the user's screen), or, when it is the first instance, holds
 /// the profile: the user's own start of it waits until the session ends (measured 2026-12-02 with Chrome and one
 /// profile folder: the user's window came only after session_stop).
-const ONE_INSTANCE: [&str; 15] = [
-    "msedge", "chrome", "brave", "vivaldi", "chromium", "opera", "code", "code - insiders", "cursor", "windsurf", "slack", "discord",
+const ONE_INSTANCE: [&str; 16] = [
+    "msedge", "chrome", "brave", "vivaldi", "chromium", "opera", "code", "code - insiders", "code-insiders", "cursor", "windsurf", "slack", "discord",
     "obsidian", "notion", "figma",
 ];
 
 /// Whether `args` has the switch `name` with a value (`--name=value`; Chromium also takes `-name=` and `/name=`,
-/// and switch names in any case on Windows), or, when `value` is false, the switch itself.
+/// and switch names in any case on Windows), or, when `value` is false, the switch itself. Each argument is taken as
+/// it reaches the program, one argument as written: one that starts with a blank or a quote is no switch there.
 fn has_switch(args: &[String], name: &str, value: bool) -> bool {
     args.iter().any(|a| {
-        let a = a.trim().trim_matches('"');
         let s = a.strip_prefix("--").or_else(|| a.strip_prefix('-')).or_else(|| a.strip_prefix('/')).unwrap_or("");
         let (key, val) = s.split_once('=').unwrap_or((s, ""));
-        key.eq_ignore_ascii_case(name) && (!value || !val.trim().trim_matches('"').is_empty())
+        key.eq_ignore_ascii_case(name) && (if value { has_text(val) } else { !s.contains('=') })
+    })
+}
+
+/// A value that names something: not empty, and not only quotes and blanks.
+fn has_text(v: &str) -> bool {
+    !v.trim_matches(|c: char| c == '"' || c.is_whitespace()).is_empty()
+}
+
+/// Firefox's `-profile <folder>` (also `--profile`, `/profile`): the switch as one argument and the folder as the
+/// next; Firefox takes no `=` there.
+fn firefox_profile(args: &[String]) -> bool {
+    args.windows(2).any(|w| {
+        let s = w[0].strip_prefix("--").or_else(|| w[0].strip_prefix('-')).or_else(|| w[0].strip_prefix('/')).unwrap_or("");
+        s.eq_ignore_ascii_case("profile") && has_text(&w[1])
     })
 }
 
@@ -100,7 +114,7 @@ fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
     let name = name.strip_suffix(".cmd").unwrap_or(name);
     let mut missing = Vec::new();
     if name == "firefox" {
-        if !has_switch(args, "profile", false) {
+        if !firefox_profile(args) {
             missing.push("\"-profile\", \"<an empty folder of its own>\"");
         }
     } else if ONE_INSTANCE.contains(&name) {
@@ -118,8 +132,8 @@ fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{name} is not started on the hidden desktop without a profile folder of its own: add {} to args (a new folder, \
-for example under %TEMP%). Without it, it runs with the user's own profile: their sign-ins and data, a window that may open \
+        "{name} is not started on the hidden desktop as it is asked: add {} to args (an empty folder of its own, \
+a new one under %TEMP%). Without that, it runs with the user's own profile: their sign-ins and data, a window that may open \
 on their screen, and their own start of {name} held up until the session ends",
         missing.join(" and ")
     ))
@@ -520,6 +534,18 @@ mod tests {
         // A switch with no folder is no folder.
         assert!(on_hidden("chrome", &s(&["--user-data-dir="])).is_err());
         assert!(on_hidden("chrome", &s(&["--user-data-dir"])).is_err());
+        assert!(on_hidden("chrome", &s(&[r#"--user-data-dir="   ""#])).is_err());
+        // An argument is judged as the program gets it: a blank or a quote before the dashes makes no switch.
+        assert!(on_hidden("chrome", &s(&[r" --user-data-dir=C:\t\p"])).is_err());
+        assert!(on_hidden("chrome", &s(&[r#""--user-data-dir=C:\t\p""#])).is_err());
+        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p", " --inprivate"])).unwrap_err().contains("--inprivate"));
+        // Firefox: the folder is the next argument; `-profile=` and a lone `-profile` are no folder.
+        assert!(on_hidden("firefox", &s(&[r"-profile=C:\t\p"])).is_err());
+        assert!(on_hidden("firefox", &s(&["-profile"])).is_err());
+        assert!(on_hidden("firefox", &s(&["-profile", ""])).is_err());
+        assert_eq!(on_hidden("firefox", &s(&["--profile", r"C:\t\p"])), Ok(false));
+        // VS Code Insiders' command-line wrapper.
+        assert!(on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).is_err());
         // Other programs are not judged, nor a shell's argument.
         assert_eq!(on_hidden("mspaint", &[]), Ok(false));
         assert_eq!(on_hidden("chromedriver", &[]), Ok(false));
