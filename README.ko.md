@@ -233,7 +233,10 @@ irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | i
 `-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove -s user doppeldesk`, 프로젝트 하나에 등록했으면
 그 프로젝트 폴더에서 `-s local`로도, 또는 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
 에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
-있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 도우미가 옆에 따로
+있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 그 폴더에서 돌고 있는
+doppeldesk 트레이와 보기 창은 먼저 닫힙니다(각자의 끝내기·닫기 버튼과 같은 길, 설치 뒤 트레이는 다시 뜸). 5초 안에 안
+닫히는 것이 있으면 폴더를 건드리기 전에 멈춥니다. `-Uninstall`은 그 폴더에서 에이전트의 MCP 서버가 돌고 있으면 아무것도
+닫거나 지우지 않고 멈추니, doppeldesk를 쓰는 에이전트를 먼저 닫으세요. 도우미가 옆에 따로
 있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
 에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
 
@@ -272,7 +275,8 @@ doppel skill install
 
 (`doppel.exe register`가 첫 줄을, 실행한 그 exe로 출력합니다.)
 
-`doppel skill install`은 이미 있는 스킬을 덮어씁니다(손으로 고친 내용도 사라짐). `doppel skill install --dir <folder>`는
+`doppel skill install`은 이미 있는 스킬(이전 버전이거나 손으로 고친 것)을 이 버전 것으로 바꾸고, 있던 것은 옆에
+`SKILL.md.bak`(그 이름이 있으면 `SKILL.md.bak-<날짜>-<시각>`)으로 남겨 둡니다. `doppel skill install --dir <folder>`는
 다른 에이전트의 스킬 폴더에 스킬을 넣고, `doppel skill`은 스킬을 출력합니다.
 같은 파일이 여기의 `skills/doppeldesk/SKILL.md`이고, doppel.exe에 들어 있습니다.
 

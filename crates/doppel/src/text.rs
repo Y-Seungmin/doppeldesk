@@ -65,7 +65,7 @@ words! {
     TraySkillThere: "A Claude Code skill is there already", "Claude Code용 스킬이 이미 있음";
     TraySkillBlocked: "Something else is where the Claude Code skill goes", "Claude Code용 스킬 자리에 다른 것이 있음";
     TraySkillFolder: "{path} is a folder, so neither the tray nor doppel skill install can put the skill there. Move it, then choose this again.", "{path} 자리에 폴더가 있어서 트레이도 doppel skill install도 스킬을 넣지 못함. 그 폴더를 옮긴 뒤 다시 고르면 됨.";
-    TraySkillHow: "The tray leaves it as it is. To put this version's in its place, run doppel skill install (it writes over it, changes you made included).", "트레이는 그대로 둠. 이 버전 것으로 바꾸려면 doppel skill install 을 실행(덮어써서 손으로 고친 내용도 사라짐).";
+    TraySkillHow: "The tray leaves it as it is. To put this version's in its place, run doppel skill install (the one there is kept beside it, as SKILL.md.bak).", "트레이는 그대로 둠. 이 버전 것으로 바꾸려면 doppel skill install 을 실행(있던 것은 옆에 SKILL.md.bak으로 남겨 둠).";
     TraySessions: "Sessions", "세션";
     SessionByPerson: "You're in control (agent paused)", "사람이 조작 중 (에이전트는 멈춤)";
     SessionWaits: "Waiting for you: {reason}", "사람을 기다림: {reason}";

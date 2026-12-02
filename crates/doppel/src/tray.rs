@@ -462,7 +462,7 @@ fn install_skill(hwnd: HWND) {
 
 /// What choosing the skill's line does in DIR (`state`: what is there): the skill is installed where none is there
 /// (`skill::install_new`); one that is there, of another version too, is left as it is, and the notice says how to
-/// put this version's there (`doppel skill install`, which writes over it). The notice: title, text, an error.
+/// put this version's there (`doppel skill install`, which keeps that one beside it). The notice: title, text, an error.
 fn skill_chosen(state: Installed, dir: &Path) -> (String, String, bool) {
     let file = crate::skill::target(dir);
     if state != Installed::No && file.is_dir() {

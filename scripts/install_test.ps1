@@ -104,6 +104,11 @@ if ($Exe) {
     $defaultKey = "[string]`$key = 'HKCU:\Environment'"
     if ([regex]::Matches($src, [regex]::Escape($defaultKey)).Count -ne 1) { throw 'Set-UserPath has no default key to change' }
     $src = $src.Replace($defaultKey, "[string]`$key = '$pathKey'")
+    # The Run key too: one of the test's own.
+    $runKey = 'HKCU:\Software\doppeldesk-install-test-run-' + [Guid]::NewGuid().ToString('N')
+    $defaultRun = "[string]`$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'"
+    if ([regex]::Matches($src, [regex]::Escape($defaultRun)).Count -ne 1) { throw 'Remove-RunValue has no default key to change' }
+    $src = $src.Replace($defaultRun, "[string]`$key = '$runKey'")
     $faulty = Join-Path $work 'install-faulty.ps1'
     [IO.File]::WriteAllText($faulty, $src, (New-Object Text.UTF8Encoding $true))
     $env:DOPPEL_TEST_LOG = Join-Path $work 'moves.log'
@@ -415,6 +420,19 @@ if ($Exe) {
         $toldOk = $out -match 'terminals opened from now on find it' -and $out -notmatch 'see the warning'
         Check 'PATH changed: the message says new terminals find it' $toldOk $true
         Check 'a file of an earlier release cannot be removed: the new program is in, PATH not; run again, all of it' ($half -and (& $names $fresh) -eq '.doppeldesk,doppel.exe' -and (& $onKey $fresh)) $true
+        # The tray's start with Windows: kept while it starts a doppel elsewhere; taken out with the install it starts.
+        $runs = Join-Path $work 'runs'
+        $null = & $runFile $faulty @('-Exe', $exePath, '-Dir', $runs, '-NoPath')
+        New-Item -Path $runKey | Out-Null
+        New-ItemProperty -LiteralPath $runKey -Name doppeldesk -Value "`"$(Join-Path $work 'elsewhere-run\doppel.exe')`" tray" -PropertyType String | Out-Null
+        New-ItemProperty -LiteralPath $runKey -Name other -Value "`"$(Join-Path $runs 'doppel.exe')`" tray" -PropertyType String | Out-Null
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $runs, '-NoPath')
+        $kept = $out -notmatch 'no longer starts with Windows' -and (Get-Item -LiteralPath $runKey).GetValue('doppeldesk') -like '*elsewhere-run*'
+        $null = & $runFile $faulty @('-Exe', $exePath, '-Dir', $runs, '-NoPath')
+        Set-ItemProperty -LiteralPath $runKey -Name doppeldesk -Value "`"$(Join-Path $runs 'doppel.exe')`" tray"
+        $out = & $runFile $faulty @('-Uninstall', '-Dir', $runs, '-NoPath')
+        $values = @((Get-Item -LiteralPath $runKey).GetValueNames())
+        Check "uninstall: the tray's start with Windows goes when it starts this install's program, not when it starts another" ($kept -and $out -match 'no longer starts with Windows' -and $values -notcontains 'doppeldesk' -and $values -contains 'other' -and -not (Test-Path -LiteralPath $runs)) $true
         # U3: doppel.exe in use: the install and PATH are as they were.
         $lock = [IO.File]::Open((Join-Path $fresh 'doppel.exe'), 'Open', 'Read', 'Read')
         try { $out = & $runFile $faulty @('-Uninstall', '-Dir', $fresh) } finally { $lock.Close() }
@@ -450,9 +468,121 @@ if ($Exe) {
         $taken = (& $run @('-Exe', $exePath, '-Dir', $byHand, '-NoPath')) -match 'sha256 ok' -and (& $prog $byHand) -eq $newProg
         $null = & $run @('-Uninstall', '-Dir', $byHand, '-NoPath')
         Check 'a folder doppel.exe was put in by hand: refused without the mark, taken with an empty one put in by hand' ($noInstall -and $noUninstall -and $memo -and $taken -and -not (Test-Path -LiteralPath $byHand)) $true
+        # doppeldesk's tray and viewers that run from the folder: closed by an install (the tray started again) and by
+        # the uninstall, found by the path of their program, never ended by force; an MCP server is not closed. They
+        # are stand-ins, so nothing is shown and no tray or viewer of the person's is ever the one: a copy of this
+        # PowerShell named as a program of the folder (doppel.old.exe, which a tray started before the last install
+        # runs), with a window of the tray's or a viewer's class that is never shown and that closes on WM_CLOSE as
+        # theirs do ('stuck': it does not). The tray an install starts again is the real one (where the person's tray
+        # runs, it ends at once).
+        $null = Get-InstallProcesses $work
+        $windowOf = { param($id, $class)
+            $h = [IntPtr]::Zero
+            while (($h = [Doppeldesk.Win]::FindWindowEx([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) {
+                $o = [uint32]0
+                [void][Doppeldesk.Win]::GetWindowThreadProcessId($h, [ref]$o)
+                if ($o -eq $id) { return $true }
+            }
+            $false
+        }
+        $standInFile = Join-Path $work 'stand-in.ps1'
+        [IO.File]::WriteAllText($standInFile, @'
+param($class, $how)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class StandIn {
+    delegate IntPtr Proc(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASS { public uint style; public Proc proc; public int clsExtra, wndExtra; public IntPtr instance, icon, cursor, background; public string menu, name; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSG { public IntPtr hwnd; public uint message; public IntPtr w, l; public uint time; public int x, y; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WNDCLASS c);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern void PostQuitMessage(int code);
+    [DllImport("user32.dll")] static extern int GetMessageW(out MSG m, IntPtr h, uint min, uint max);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG m);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+    static Proc keep;
+    static bool stuck;
+    static IntPtr OnMessage(IntPtr h, uint m, IntPtr w, IntPtr l) {
+        if (m == 0x10) { if (!stuck) DestroyWindow(h); return IntPtr.Zero; }
+        if (m == 0x2) { PostQuitMessage(0); return IntPtr.Zero; }
+        return DefWindowProcW(h, m, w, l);
+    }
+    public static void Run(string name, bool s) {
+        stuck = s;
+        keep = OnMessage;
+        IntPtr instance = GetModuleHandleW(null);
+        WNDCLASS c = new WNDCLASS { proc = keep, instance = instance, name = name };
+        if (RegisterClassW(ref c) == 0) throw new Exception("RegisterClassW failed");
+        if (CreateWindowExW(0, name, "stand-in", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero) == IntPtr.Zero) throw new Exception("CreateWindowExW failed");
+        MSG msg;
+        while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) DispatchMessageW(ref msg);
+    }
+}
+"@
+[StandIn]::Run($class, $how -eq 'stuck')
+'@)
+        $started = New-Object Collections.ArrayList
+        $standIn = { param($program, $class, $how)
+            $p = Start-Process -FilePath $program -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$standInFile`"", $class, $how) -PassThru -WindowStyle Hidden
+            [void]$started.Add($p)
+            $until = (Get-Date).AddSeconds(60)
+            while (-not (& $windowOf $p.Id $class)) {
+                if ($p.HasExited -or (Get-Date) -gt $until) { throw "the stand-in $class did not make its window" }
+                Start-Sleep -Milliseconds 100
+            }
+            $p
+        }
+        $win = Join-Path $work 'win'
+        $null = & $run @('-Exe', $exePath, '-Dir', $win, '-NoPath')
+        $ps = Join-Path $PSHOME 'powershell.exe'
+        $aside = Join-Path $win 'doppel.old.exe'
+        $elsewhere = Join-Path $work 'elsewhere'
+        New-Item -ItemType Directory -Path $elsewhere | Out-Null
+        Copy-Item -LiteralPath $ps (Join-Path $elsewhere 'doppel.exe')
+        # W1: an install over a tray that runs from the folder (from the copy the last install moved aside), with a
+        # viewer running from elsewhere: the tray is closed, its program removed, the tray started again (with a
+        # LOCALAPPDATA of the test's own); the other viewer runs on.
+        Copy-Item -LiteralPath $ps $aside
+        $tray = & $standIn $aside 'DoppeldeskTray' 'closes'
+        $other = & $standIn (Join-Path $elsewhere 'doppel.exe') 'DoppeldeskWatch' 'closes'
+        $local = $env:LOCALAPPDATA
+        $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $work 'local')).FullName
+        try { $out = & $run @('-Exe', $exePath, '-Dir', $win, '-NoPath') } finally { $env:LOCALAPPDATA = $local }
+        Check 'an install closes the tray that runs from the folder, removes its program, and starts the tray again' ($out -match 'sha256 ok' -and $out -match 'started again' -and $tray.HasExited -and (& $names $win) -eq '.doppeldesk,doppel.exe') $true
+        Check 'a viewer that runs from another folder is not closed, whatever its program is named' (-not $other.HasExited) $true
+        # The tray started again has its window, or is gone (the person's tray runs), before the uninstall.
+        $until = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $until -and @(Get-InstallProcesses $win | Where-Object { -not (& $windowOf $_.ProcessId 'DoppeldeskTray') }).Count) { Start-Sleep -Milliseconds 200 }
+        # W2: a viewer that does not close: the uninstall stops after 5 s, the folder as it was; it is not ended.
+        Copy-Item -LiteralPath $ps $aside
+        $before = & $names $win
+        $stuck = & $standIn $aside 'DoppeldeskWatch' 'stuck'
+        $out = & $run @('-Uninstall', '-Dir', $win, '-NoPath')
+        Check 'a viewer that does not close stops the uninstall, the folder as it was; it is not ended' ($out -match 'did not close within 5 s' -and (& $names $win) -eq $before -and -not $stuck.HasExited) $true
+        $stuck.Kill(); $stuck.WaitForExit()
+        # W3: an MCP server that runs from the folder (as an agent keeps it), and a viewer: nothing is closed or
+        # removed, and the uninstall says to close the agents.
+        $viewer = & $standIn $aside 'DoppeldeskWatch' 'closes'
+        $si = New-Object Diagnostics.ProcessStartInfo (Join-Path $win 'doppel.exe'), 'mcp'
+        $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+        $mcp = [Diagnostics.Process]::Start($si)
+        [void]$started.Add($mcp)
+        $out = & $run @('-Uninstall', '-Dir', $win, '-NoPath')
+        Check 'an MCP server runs from the folder: the uninstall says to close the agents; nothing closed or removed' ($out -match 'doppel mcp \(process' -and $out -match 'close the agents' -and (& $names $win) -eq $before -and -not $mcp.HasExited -and -not $viewer.HasExited) $true
+        $mcp.Kill(); $mcp.WaitForExit()
+        # W4: the uninstall closes the viewer that runs from the folder and removes it all; the other runs on.
+        $out = & $run @('-Uninstall', '-Dir', $win, '-NoPath')
+        Check 'the uninstall closes a viewer that runs from the folder and removes the install; the other runs on' ($out -match 'doppeldesk removed' -and $viewer.HasExited -and -not (Test-Path -LiteralPath $win) -and -not $other.HasExited) $true
     } finally {
+        foreach ($p in @($started)) { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
         & $setFaults @{}
         Remove-Item -LiteralPath $pathKey -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $runKey -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

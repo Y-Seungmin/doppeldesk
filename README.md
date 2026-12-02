@@ -246,7 +246,10 @@ doppeldesk`, and `-s local` in a project's folder where it was registered for th
 doppeldesk`). `-Skill` puts the skill where Claude Code reads it
 (`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
 that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
-once restarted. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
+once restarted. doppeldesk's tray and window viewers that run from the folder are closed first, as by their own Quit
+or close button (the tray is started again after an install); one that does not close within 5 seconds stops the run
+before the folder is touched. `-Uninstall` closes nothing and removes nothing while an agent's MCP server runs from the
+folder: close the agents that use doppeldesk first. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
 removed, with its other files), an agent still running 0.2.1 starts no new session until it is restarted.
 
 Or run the release's `doppel.exe` from wherever you keep it, with no install: double-click it for the tray and the
@@ -287,7 +290,8 @@ doppel skill install
 
 (`doppel.exe register` prints the first for the exe it is run from.)
 
-`doppel skill install` writes over a skill that is there, with any changes you made to it. `doppel skill install --dir
+`doppel skill install` puts this version's skill in place of one that is there (an earlier version, or one you changed),
+keeping that one beside it as `SKILL.md.bak` (`SKILL.md.bak-<date>-<time>` when that name is taken). `doppel skill install --dir
 <folder>` puts the skill into another agent's skills folder; `doppel skill` prints it.
 The same file is `skills/doppeldesk/SKILL.md` here, built into doppel.exe.
 

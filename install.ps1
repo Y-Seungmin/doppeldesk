@@ -127,6 +127,60 @@ param(
     # A step that failed: which, why, what this run did, and what to do.
     $stop = { param($step, $err, $then) throw "$step failed: $err. This run: $(if ($did.Count) { $did -join '; ' } else { 'changed nothing' }).$(if ($then) { " $then" })" }
 
+    # What runs a program in the folder, as the path of its program says (not its name: a doppel run from anywhere
+    # else is not touched), both paths in their long form (8.3 short names, as in some TEMP folders, are the same
+    # folder). A process of another user, or one Windows does not tell about, is not seen; when the processes cannot
+    # be listed, none is (a warning), and a program that runs stops the run where it did before.
+    function Get-InstallProcesses([string]$dir) {
+        try {
+            # Once per PowerShell session: a second Add-Type of this name with another definition would fail.
+            if (-not ('Doppeldesk.Win' -as [type])) { Add-Type -Namespace Doppeldesk -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l); [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n); public static string Long(string p) { var b = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(p, b, 32768); return n > 0 && n < 32768 ? b.ToString() : p; }' }
+            $in = [Doppeldesk.Win]::Long($dir).TrimEnd('\')
+            @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and [string]::Equals([IO.Path]::GetDirectoryName([Doppeldesk.Win]::Long($_.ExecutablePath)), $in, [StringComparison]::OrdinalIgnoreCase) })
+        } catch { Write-Warning "the programs that run could not be listed ($($_.Exception.Message)): close doppeldesk's tray and viewers yourself if this stops"; @() }
+    }
+    # doppeldesk's own windows among them: the tray's (`doppel tray`) and the window viewers' (`doppel watch`), by
+    # their class. A process of `procs` with no such window (an agent's MCP server, a doppel in a terminal) is not one.
+    function Find-InstallWindows($procs) {
+        if (-not $procs) { return }
+        $ids = @($procs | ForEach-Object { [uint32]$_.ProcessId })
+        foreach ($class in 'DoppeldeskTray', 'DoppeldeskWatch') {
+            $h = [IntPtr]::Zero
+            while (($h = [Doppeldesk.Win]::FindWindowEx([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) {
+                $owner = [uint32]0
+                [void][Doppeldesk.Win]::GetWindowThreadProcessId($h, [ref]$owner)
+                if ($ids -contains $owner) { [pscustomobject]@{ Window = $h; Id = $owner; Tray = $class -eq 'DoppeldeskTray' } }
+            }
+        }
+    }
+    # Each asked to close as its own Quit or close button does (WM_CLOSE: a viewer hands a control back first), then
+    # waited for, 5 s in all; none is ended by force. One that is still there stops the run, the folder as it was.
+    function Close-InstallWindow($w) { [void][Doppeldesk.Win]::PostMessage($w.Window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); [void]$did.Add("asked doppeldesk's $(if ($w.Tray) { 'tray' } else { 'window viewer' }) (process $($w.Id)) to close") }
+    function Close-InstallWindows($found) {
+        foreach ($w in $found) { Close-InstallWindow $w }
+        $until = [DateTime]::UtcNow.AddSeconds(5)
+        $left = @($found | ForEach-Object { $_.Id } | Sort-Object -Unique | Where-Object {
+            $p = Get-Process -Id $_ -ErrorAction SilentlyContinue
+            $p -and -not $p.WaitForExit([int][Math]::Max(0, ($until - [DateTime]::UtcNow).TotalMilliseconds))
+        })
+        if ($left) { & $stop "closing doppeldesk's tray and viewers" "process $($left -join ', ') did not close within 5 s" 'Close it yourself (the tray: Quit in its menu; a viewer: its window), then run this again.' }
+    }
+
+    # The tray's start with Windows (the Run value `doppeldesk` it writes: "<its program>" tray), taken out by the
+    # uninstall when it starts a program of the folder; one that starts a doppel elsewhere, or anything else, stays.
+    # (The tray's own settings, HKCU\Software\doppeldesk, stay.) True when it was taken out.
+    function Remove-RunValue([string]$dir, [string]$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run') {
+        $k = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $k -or $k.GetValueNames() -notcontains 'doppeldesk') { return $false }
+        if ([string]$k.GetValue('doppeldesk', '', 'DoNotExpandEnvironmentNames') -notmatch '^"([^"]+)" tray$') { return $false }
+        $program = $Matches[1]
+        try { $program, $dir = [Doppeldesk.Win]::Long($program), [Doppeldesk.Win]::Long($dir) } catch { }
+        if (-not [string]::Equals([IO.Path]::GetDirectoryName($program), $dir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        Remove-ItemProperty -LiteralPath $key -Name 'doppeldesk'
+        [void]$did.Add("removed the tray's start with Windows ($key\doppeldesk)")
+        return $true
+    }
+
     # The first thing in `dir` that is not doppeldesk's (nothing when all of it is, or it is not there). The folder
     # and the folders under it, as they are on disk, one after the other; a link is not looked into, and once
     # something is found nothing more is. A .doppeldesk with something in it is not the mark: it is the person's.
@@ -181,6 +235,16 @@ param(
         if (-not $owned) {
             throw "$Dir has no doppeldesk mark (an empty $mark), so it is not taken for an install; nothing was removed"
         }
+        # A doppel that runs from the folder cannot be removed. doppeldesk's tray and viewers are closed; anything
+        # else that runs it (an agent's MCP server) is not, and stops the run first, with nothing closed or removed.
+        $procs = @(Get-InstallProcesses $Dir)
+        $windows = @(Find-InstallWindows $procs)
+        $others = @($procs | Where-Object { @($windows | ForEach-Object { $_.Id }) -notcontains $_.ProcessId })
+        if ($others) {
+            $what = @($others | ForEach-Object { "doppel $(([string]$_.CommandLine -replace '^\s*("[^"]*"|\S+)\s*', '').Trim()) (process $($_.ProcessId))" }) -join ', '
+            throw "doppel runs from ${Dir}: $what; nothing was removed. An agent's MCP server (doppel mcp) ends when the agent is closed: close the agents that use doppeldesk (and any other doppel listed), then run -Uninstall again."
+        }
+        Close-InstallWindows $windows
         # The files one by one, each by its name and nothing recursive: the programs first (a doppel still running
         # stops this there, with all else in place), then the other files and the skill's folders. Then PATH, then
         # the mark: until then the folder stays doppeldesk's, so an uninstall that stops at any step is finished by
@@ -196,9 +260,10 @@ param(
             }
         } catch { & $stop 'removing the files' $_ "Is doppel still running? Close the agents that use it and any 'doppel watch' window, then run -Uninstall again." }
         try { $fromPath = (-not $NoPath) -and (Set-UserPath $Dir $false) } catch { & $stop 'changing PATH' $_ 'Run -Uninstall again.' }
+        try { $fromRun = Remove-RunValue $Dir } catch { & $stop "removing the tray's start with Windows" $_ 'Run -Uninstall again.' }
         try { Remove-InstallFile $markPath } catch { & $stop "removing $markPath" $_ 'Run -Uninstall again.' }
         try { Remove-InstallDir $Dir } catch { Write-Warning "the empty folder $Dir could not be removed ($_); delete it when nothing uses it" }
-        Write-Host "doppeldesk removed from $Dir$(if ($fromPath) { ' and from your PATH' })."
+        Write-Host "doppeldesk removed from $Dir$(if ($fromPath) { ' and from your PATH' })$(if ($fromRun) { '; the tray no longer starts with Windows' })."
         Write-Host "If you registered it with an agent, remove it there too: claude mcp remove -s user doppeldesk (and -s local in a project's folder where it was registered for that project) / codex mcp remove doppeldesk"
         Write-Host "The agent skill, if installed: delete the doppeldesk folder in your agent's skills folder."
         return
@@ -238,6 +303,15 @@ param(
             throw "checksum mismatch for $(if ($Exe) { Split-Path $Exe -Leaf } else { $main }): the .sha256 file says '$want', the exe is $have. Nothing was installed."
         }
         Write-Host "sha256 ok: $have"
+        # doppeldesk's tray and viewers that run from the folder are closed before it is touched: they would run on
+        # from the old program, moved aside, and the next install could not remove it. An agent's MCP server runs on
+        # (it takes the new program once its agent restarts). A tray closed here is started again at the end.
+        $closedTray = $false
+        if ($owned) {
+            $windows = @(Find-InstallWindows @(Get-InstallProcesses $Dir))
+            Close-InstallWindows $windows
+            $closedTray = @($windows | Where-Object { $_.Tray }).Count -gt 0
+        }
         # A checksum says only that the file is the one its .sha256 was made for: given with -Exe, the file and its
         # .sha256 are taken as the person gives them (a file that is not doppel.exe would be installed as it is).
         $from = $work
@@ -350,6 +424,10 @@ param(
         if ($Skill) { & $register $exe @('skill', 'install') }
         if (-not ($Claude -or $Codex)) {
             Write-Host "Register it with your agent, for example: claude mcp add -s user doppeldesk -- `"$exe`" mcp"
+        }
+        if ($closedTray) {
+            try { Start-Process -FilePath $exe -ArgumentList 'tray' -WindowStyle Hidden; Write-Host 'The tray, closed for this, was started again.' }
+            catch { Write-Warning "the tray was closed for this and could not be started again ($($_.Exception.Message)); start it with: doppel tray" }
         }
         if ($had) { Write-Host "Agents that are already running use the new version once they are restarted." }
         if ($failed) { throw "installed, but this did not work: $($failed -join '; ')" }
