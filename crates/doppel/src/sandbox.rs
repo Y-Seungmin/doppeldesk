@@ -254,8 +254,12 @@ pub fn alive(owned: &[Owned]) -> bool {
 pub fn wait_gone(owned: &[Owned], then: impl FnOnce()) -> Result<(), String> {
     wait_for(owned, Duration::from_secs(30))?;
     // The server pid beside the mailbox, once the Sandbox is gone (a failed stop keeps the session listed): a guest
-    // started by hand afterwards must not count as this server's session.
-    forget_pid(then);
+    // started by hand afterwards must not count as this server's session. Under the start mutex, so no other server
+    // starts a Sandbox in the folder meanwhile: whose folder it is and what is done in it stay one step. While one
+    // is being started, the folder is that one's already: nothing is done.
+    if let Ok(_starting) = Starting::take() {
+        forget_pid(then);
+    }
     Ok(())
 }
 
@@ -328,6 +332,8 @@ mod tests {
     fn one_sandbox_start_at_a_time() {
         let first = super::Starting::take().unwrap();
         assert!(super::Starting::take().is_err_and(|e| e.contains("another doppeldesk is starting")));
+        // A stop meanwhile does nothing in the folder (it is the one being started's).
+        super::wait_gone(&[], || panic!("the folder of a Sandbox being started was touched")).unwrap();
         drop(first);
         assert!(super::Starting::take().is_ok(), "free again once the first start ended");
     }

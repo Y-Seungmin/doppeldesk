@@ -193,7 +193,7 @@ impl Console {
                 }
                 let keys = recs[..got as usize].iter().filter(|r| r.EventType as u32 == KEY_EVENT).map(|r| {
                     let k = &r.Event.KeyEvent;
-                    (k.bKeyDown.as_bool(), k.uChar.UnicodeChar)
+                    (k.bKeyDown.as_bool(), k.wVirtualKeyCode, k.uChar.UnicodeChar)
                 });
                 let mut held = self.held.get();
                 let units = view_input::typed(keys, &mut held);

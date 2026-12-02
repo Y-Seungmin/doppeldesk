@@ -29,6 +29,7 @@ VM = "vmmemWindowsSandbox"
 QUERY, TERMINATE = 0x1000, 0x0001  # PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE
 k32.CreateMutexW.restype = W.HANDLE
 k32.CreateMutexW.argtypes = [ctypes.c_void_p, W.BOOL, W.LPCWSTR]
+k32.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD)]
 
 
 def pids(names):
@@ -49,15 +50,23 @@ def created(pid, access=QUERY):
     return h, (c.dwHighDateTime << 32) | c.dwLowDateTime
 
 
+def image(h):
+    """The file name of the program of an opened process ('' when it cannot be read)."""
+    buf, size = ctypes.create_unicode_buffer(32768), W.DWORD(32768)
+    return os.path.basename(buf.value) if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+
+
 def owned_now():
-    """The Sandbox processes now, as (pid, creation time): the test's own, once it is ready (none ran before)."""
-    found = []
+    """The Sandbox processes now, as (pid, creation time): the test's own, once it is ready (none ran before). A pid is
+    taken only when the process opened under it has a Sandbox program (it may have ended since the list and the pid
+    gone to another), read from the handle that also gives its creation time."""
+    found, names = [], {n.lower() for n in SANDBOX}
     for pid in pids(SANDBOX):
         h, made = created(pid)
         if h:
+            if made is not None and image(h).lower() in names:
+                found.append((pid, made))
             k32.CloseHandle(h)
-        if made is not None:
-            found.append((pid, made))
     return found
 
 

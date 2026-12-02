@@ -292,14 +292,16 @@ try:
         return [] if r.get("isError") else [x["title"] for x in json.loads(r["content"][0]["text"])]
 
     # In control the agent is stopped (it cannot even look): what the person did is checked after the hand-back.
-    with_ctrl(h, lambda: held(h, 0xDD))  # ctrl+], held down: its repeats do not hand control back at once
+    # ctrl+], held down: its repeat does not hand control back at once (if it did, the click below would not reach
+    # the agent desktop, and the next ctrl+] would take control again instead of handing it back)
+    with_ctrl(h, lambda: held(h, 0xDD))
     u.PostMessageW(h, WM_LBUTTONDOWN, 1, lparam(px, py)); u.PostMessageW(h, WM_LBUTTONUP, 0, lparam(px, py))
     time.sleep(1.5)
     r = c.call("list_windows")[0]
-    check("in control the agent is refused (ctrl+] held down is one press)", r.get("isError") and "the person has control" in r["content"][0]["text"])
+    check("in control the agent is refused", r.get("isError") and "the person has control" in r["content"][0]["text"])
     with_ctrl(h, lambda: key(h, 0xDD))  # hand back
     clicked = wait(lambda: any("done clicked" in t for t in titles()) or None, 5)
-    check("ctrl+] then a click on the picture clicks the agent's button", clicked)
+    check("ctrl+] (held down: one press) then a click on the picture clicks the agent's button", clicked)
     r = c.call("hand_off")[0]
     note = " ".join(x["text"] for x in r["content"])
     check("ctrl+] again hands back, and the agent is told what changed", "the person had control" in note and "done clicked" in note, note[:160])
