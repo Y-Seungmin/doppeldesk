@@ -377,6 +377,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sandbox_config_keeps_tools_read_only_and_the_clipboard_separate() {
+        let config = wsb(Path::new(r"D:\Build"), Path::new(r"E:\Mail & Files"), &Options { network: true, memory_mb: 3072 });
+        assert!(config.contains("<Networking>Default</Networking>"));
+        assert!(config.contains("<ClipboardRedirection>Disable</ClipboardRedirection>"));
+        assert!(config.contains(r"<Command>C:\agent\tools\doppel-guest.exe</Command>"));
+        let mappings: Vec<_> = config.split("<MappedFolder>").skip(1)
+            .map(|s| s.split_once("</MappedFolder>").unwrap().0).collect();
+        assert_eq!(mappings.len(), 2);
+        for (host, guest, read_only) in [(r"D:\Build", "tools", true), (r"E:\Mail &amp; Files", "mailbox", false)] {
+            let mapping = mappings.iter().find(|s| s.contains(&format!("<HostFolder>{host}</HostFolder>"))).unwrap();
+            assert!(mapping.contains(&format!(r"<SandboxFolder>C:\agent\{guest}</SandboxFolder>")));
+            assert!(mapping.contains(&format!("<ReadOnly>{read_only}</ReadOnly>")));
+        }
+    }
+
+    #[test]
     fn wsb_escapes_paths_and_sets_network() {
         let o = Options { network: false, memory_mb: 2048 };
         let x = wsb(Path::new(r"C:\Users\A&B\tools"), Path::new(r"C:\m"), &o);

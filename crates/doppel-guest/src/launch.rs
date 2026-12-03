@@ -516,6 +516,12 @@ mod tests {
     }
 
     #[test]
+    fn embedded_quotes_preserve_the_preceding_backslashes_in_a_command_line() {
+        assert_eq!(command_line("app.exe", &s(&[r#"한글\\"file"#, "next"])),
+            r#"app.exe "한글\\\\\"file" next"#);
+    }
+
+    #[test]
     fn a_one_instance_program_needs_a_profile_folder_of_its_own_on_the_hidden_desktop() {
         // Refused without one, under any spelling or folder, saying what to add.
         for command in ["msedge", "MSEDGE.EXE", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "chrome", "brave.exe", "Code.exe", "code.cmd", "Cursor"] {

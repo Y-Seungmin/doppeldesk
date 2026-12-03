@@ -509,9 +509,7 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let mut bound = [0, 0, sw, sh]; // x0, y0, x1, y1
-    let mut origin = (0, 0);
-    if let Some(t) = window {
+    let window_rect = if let Some(t) = window {
         // A window titled exactly that but not shown: say so, rather than "not found" or a window whose title only
         // contains the words (which `window action=restore` with this title would pick too).
         let hidden = crate::windows_list::hidden_exact(t);
@@ -537,15 +535,22 @@ pub fn crop_for(region: Option<[i32; 4]>, window: Option<&str>) -> Result<Option
         }
         let mut r = RECT::default();
         unsafe { GetWindowRect(h, &mut r) }.map_err(|e| e.to_string())?;
-        bound = [r.left.max(0), r.top.max(0), r.right.min(sw), r.bottom.min(sh)];
-        origin = (r.left, r.top);
-    }
+        Some([r.left, r.top, r.right, r.bottom])
+    } else {
+        None
+    };
+    crop_rect(region, window_rect, (sw, sh))
+}
+
+fn crop_rect(region: Option<[i32; 4]>, window: Option<[i32; 4]>, (sw, sh): (i32, i32)) -> Result<Option<Crop>, String> {
+    let [left, top, right, bottom] = window.unwrap_or([0, 0, sw, sh]);
+    let bound = [left.max(0), top.max(0), right.min(sw), bottom.min(sh)];
     let asked = match region {
         Some([x, y, w, h]) => {
             if w <= 0 || h <= 0 {
                 return Err(format!("nothing captured: the region needs a positive width and height (got {w}x{h})"));
             }
-            let (x, y) = (x.saturating_add(origin.0), y.saturating_add(origin.1));
+            let (x, y) = (x.saturating_add(left), y.saturating_add(top));
             [x, y, w, h]
         }
         None if window.is_some() => [bound[0], bound[1], bound[2] - bound[0], bound[3] - bound[1]],
@@ -631,6 +636,30 @@ pub fn encode_jpeg(path: &Path, w: u32, h: u32, buf: &[u8], out: (u32, u32), qua
 #[cfg(test)]
 mod crop_tests {
     use super::{BLANK_FOR, Surface, copy_from, covered, forget_moved, hidden_behind, hides_some, not_pictured, still_blank};
+
+    #[test]
+    fn a_window_crop_starts_at_its_unclipped_corner() {
+        let crop = |region| super::crop_rect(region, Some([-15, 8, 55, 60]), (100, 50));
+        let part = crop(Some([10, 7, 70, 45])).unwrap().unwrap();
+        assert_eq!(part.asked, Some([-5, 15, 70, 45]));
+        assert_eq!(part.rect, [0, 15, 55, 35]);
+        let whole = crop(None).unwrap().unwrap();
+        assert_eq!((whole.rect, whole.asked), ([0, 8, 55, 42], None));
+        assert_eq!(crop(Some([70, 0, 1, 1])).err().unwrap(),
+            "nothing captured: the region 55,8,1,1 is wholly outside the window");
+    }
+
+    #[test]
+    fn a_screen_crop_distinguishes_empty_outside_and_full_screen() {
+        let crop = |region| super::crop_rect(region, None, (100, 50));
+        assert!(crop(None).unwrap().is_none());
+        let part = crop(Some([99, 49, 1, 1])).unwrap().unwrap();
+        assert_eq!((part.rect, part.asked), ([99, 49, 1, 1], None));
+        for (w, h) in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
+            assert!(crop(Some([0, 0, w, h])).err().unwrap().contains("positive width and height"));
+        }
+        assert!(crop(Some([0, 50, 1, 1])).err().unwrap().contains("wholly outside the screen"));
+    }
 
     #[test]
     fn only_the_windows_own_picture_is_copied_from() {

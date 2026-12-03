@@ -410,6 +410,14 @@ fn from_viewer(seq: u64, second: bool) -> bool {
     second && seq == 0
 }
 
+fn clipboard_reply(res: &mut Response, text: Option<String>) {
+    let prefix = text.map(|text| {
+        res.data.insert("chars".into(), text.chars().count().into());
+        text.chars().take(clipboard::MAX_GET_CHARS).collect::<String>()
+    });
+    res.data.insert("text".into(), prefix.into());
+}
+
 fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -> Response {
     let mut res = Response { seq, ok: true, ..Default::default() };
     // For the agent's input: what it changed (windows opened, closed, renamed, the front one), so it need not look
@@ -538,14 +546,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         Action::Launch { command, args } => launch::launch(&command, &args, !hidden).map(|pid| {
             res.data.insert("pid".into(), pid.into());
         }),
-        Action::ClipboardGet => clipboard::get().map(|t| {
-            let text = t.map(|t| {
-                let n = t.chars().count();
-                res.data.insert("chars".into(), n.into());
-                t.chars().take(clipboard::MAX_GET_CHARS).collect::<String>()
-            });
-            res.data.insert("text".into(), text.into());
-        }),
+        Action::ClipboardGet => clipboard::get().map(|text| clipboard_reply(&mut res, text)),
         Action::ClipboardSet { text, append } => clipboard::set(&text, append),
         Action::ClickRef { target, button, double } => refs::click(&target, button, double, hidden).map(|how| {
             res.data.insert("how".into(), how.into());
@@ -614,6 +615,24 @@ fn read_shared(path: &Path) -> Option<Vec<u8>> {
 fn put(dir: &Path, name: &str, value: &serde_json::Value) -> bool {
     let tmp = dir.join(format!(".tmp-{name}"));
     fs::write(&tmp, value.to_string()).is_ok() && fs::rename(&tmp, dir.join(name)).is_ok()
+}
+
+#[cfg(test)]
+mod clipboard_reply_tests {
+    use super::*;
+
+    #[test]
+    fn a_clipboard_reply_counts_all_characters_and_returns_the_first_100000() {
+        let data = |text| {
+            let mut res = Response::default();
+            clipboard_reply(&mut res, text);
+            serde_json::Value::Object(res.data)
+        };
+        assert_eq!(data(None), serde_json::json!({"text": null}));
+        assert_eq!(data(Some(String::new())), serde_json::json!({"text": "", "chars": 0}));
+        let prefix = "가".repeat(99_999) + "😀";
+        assert_eq!(data(Some(prefix.clone() + "끝")), serde_json::json!({"text": prefix, "chars": 100_001}));
+    }
 }
 
 #[cfg(test)]

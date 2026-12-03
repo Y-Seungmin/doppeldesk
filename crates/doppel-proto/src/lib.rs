@@ -1116,4 +1116,104 @@ mod tests {
     fn unknown_action_is_reported_not_skipped() {
         assert!(matches!(decode_inbox(br#"{"seq":3,"action":"dance"}"#, 2), Inbox::Bad { seq: 3, .. }));
     }
+
+    #[test]
+    fn ref_and_window_requests_keep_their_wire_names_and_deadline() {
+        use serde_json::json;
+        let cases = [
+            (Action::ClickRef { target: "@4.2".into(), button: Button::Middle, double: true },
+             json!({"action":"click_ref", "ref":"@4.2", "button":"middle", "double":true})),
+            (Action::SetValue { target: "@4.3".into(), value: "한글".into() },
+             json!({"action":"set_value", "ref":"@4.3", "value":"한글"})),
+            (Action::Window { window: "Notes".into(), hwnd: Some(12), owner: Some((17, 9001)), op: WindowOp::Restore, rect: None },
+             json!({"action":"window", "window":"Notes", "hwnd":12, "owner":[17,9001], "op":"restore"})),
+            (Action::HandOff { reason: None, cancel: false, stop: true }, json!({"action":"hand_off", "stop":true})),
+        ];
+        for (action, mut expected) in cases {
+            let request = Request { seq: 18, expires_ms: 1_700_000_000_123, action };
+            expected["seq"] = json!(18);
+            expected["expires_ms"] = json!(1_700_000_000_123_u64);
+            let raw = encode_inbox(&request).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&raw).unwrap(), expected);
+            assert!(matches!(decode_inbox(&raw, 17), Inbox::New(r) if r == request));
+        }
+    }
+
+    #[test]
+    fn older_requests_keep_their_defaults() {
+        use serde_json::json;
+        let cases = [
+            (json!({"action":"screenshot"}), Action::Screenshot { scale: None, quality: None, region: None, window: None }),
+            (json!({"action":"ui_tree"}), Action::UiTree { window: None, depth: None, find: None, offscreen: false }),
+            (json!({"action":"hand_off"}), Action::HandOff { reason: None, cancel: false, stop: false }),
+            (json!({"action":"click_ref","ref":"@1.2"}), Action::ClickRef { target: "@1.2".into(), button: Button::Left, double: false }),
+            (json!({"action":"clipboard_set","text":"replace"}), Action::ClipboardSet { text: "replace".into(), append: false }),
+            (json!({"action":"launch","command":"editor.exe"}), Action::Launch { command: "editor.exe".into(), args: vec![] }),
+            (json!({"action":"window","window":"Notes","op":"front"}),
+             Action::Window { window: "Notes".into(), hwnd: None, owner: None, op: WindowOp::Front, rect: None }),
+            (json!({"action":"drag","from_x":2,"from_y":3,"to_x":4,"to_y":5}),
+             Action::Drag { from_x: 2, from_y: 3, to_x: 4, to_y: 5, button: Button::Left }),
+        ];
+        for (mut message, action) in cases {
+            message["seq"] = json!(5);
+            let raw = serde_json::to_vec(&message).unwrap();
+            let Inbox::New(request) = decode_inbox(&raw, 4) else { panic!("older request was refused: {message}") };
+            assert_eq!(request, Request { seq: 5, expires_ms: 0, action });
+        }
+    }
+
+    #[test]
+    fn a_malformed_action_is_answered_only_for_a_new_valid_sequence() {
+        let missing_value = br#"{"seq":9,"action":"set_value","ref":"@2.3"}"#;
+        assert!(matches!(decode_inbox(missing_value, 8), Inbox::Bad { seq: 9, error } if error.contains("value")));
+        for done in [9, 10] {
+            assert!(matches!(decode_inbox(missing_value, done), Inbox::Idle));
+        }
+        for raw in [&br#"{"action":"ping"}"#[..], br#"{"seq":-1,"action":"ping"}"#, br#"{"seq":"9","action":"ping"}"#] {
+            assert!(matches!(decode_inbox(raw, 0), Inbox::Idle));
+        }
+    }
+
+    #[test]
+    fn inbox_limit_counts_escaped_utf8_bytes_including_the_envelope() {
+        // These sizes are properties of the wire format, independent of the serializer's implementation.
+        let envelope = br#"{"seq":1,"action":"type_text","text":""}"#;
+        let escaped_prefix = r#"한😀\n\""#;
+        let text = format!("한😀\n\"{}", "a".repeat(4096 - envelope.len() - escaped_prefix.len()));
+        let mut request = Request { seq: 1, expires_ms: 0, action: Action::TypeText { text } };
+        let raw = encode_inbox(&request).unwrap();
+        assert_eq!(raw.len(), 4096);
+        assert!(matches!(decode_inbox(&raw, 0), Inbox::New(decoded) if decoded == request));
+        let Action::TypeText { text } = &mut request.action else { unreachable!() };
+        text.push('!');
+        assert_eq!(encode_inbox(&request).unwrap_err(), "request is 4097 bytes, inbox holds 4096");
+    }
+
+    #[test]
+    fn key_aliases_keep_virtual_keys_and_extended_flags() {
+        for (name, vk, extended) in [
+            (" F1 ", 0x70, false), ("f24", 0x87, false), ("7", 0x37, false),
+            ("return", 0x0d, false), ("esc", 0x1b, false), ("plus", 0xbb, false),
+            ("cmd", 0x5b, true), ("PgDn", 0x22, true), ("prtsc", 0x2c, true), ("apps", 0x5d, true),
+        ] {
+            assert_eq!(parse_chord(name).unwrap(), [Key { vk, extended }], "{name}");
+        }
+        for bad in ["f0", "f25"] {
+            assert!(parse_chord(bad).unwrap_err().contains("unknown key"), "{bad}");
+        }
+        assert!(parse_chord("super+cmd+a").unwrap_err().contains("appears twice"));
+        assert_eq!(parse_chord(" Meta + Control + 7 ").unwrap(), [
+            Key { vk: 0x5b, extended: true }, Key { vk: 0x11, extended: false }, Key { vk: 0x37, extended: false },
+        ]);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_recognize_aliases_and_distinguish_modifiers() {
+        for chord in [" Control + X ", "control+ins", "SHIFT + Del", "shift+ins"] {
+            assert!(touches_clipboard(chord), "{chord}");
+        }
+        for chord in ["control+del", "shift+c", "alt+ins", "cmd+v"] {
+            assert!(!touches_clipboard(chord), "{chord}");
+        }
+    }
 }

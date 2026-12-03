@@ -24,53 +24,77 @@ const KEEP: usize = 4;
 /// Invoke does not return while a modal dialog it opened is up, so it runs on its own thread for at most this long.
 const INVOKE_WAIT: Duration = Duration::from_secs(3);
 
-#[derive(Default)]
-struct Table {
+struct Table<T> {
     next: u32,
-    snaps: VecDeque<(u32, Vec<IUIAutomationElement>)>,
+    snaps: VecDeque<(u32, Vec<T>)>,
     /// Snapshots up to this one were made before a person had control of the desktop: their refs are void.
     void: u32,
 }
 
+impl<T> Table<T> {
+    const fn new() -> Self {
+        Self { next: 0, snaps: VecDeque::new(), void: 0 }
+    }
+
+    fn begin(&mut self) -> u32 {
+        self.next += 1;
+        if self.snaps.len() == KEEP {
+            self.snaps.pop_front();
+        }
+        self.snaps.push_back((self.next, Vec::new()));
+        self.next
+    }
+
+    fn void_all(&mut self) {
+        self.void = self.next;
+        self.snaps.clear();
+    }
+
+    fn clear(&mut self, snap: u32) {
+        if let Some((_, elements)) = self.snaps.iter_mut().find(|s| s.0 == snap) {
+            elements.clear();
+        }
+    }
+
+    fn add(&mut self, snap: u32, el: &T) -> String where T: Clone {
+        let Some((_, elements)) = self.snaps.iter_mut().find(|s| s.0 == snap) else { return String::new() };
+        elements.push(el.clone());
+        format!("@{snap}.{}", elements.len())
+    }
+
+    fn lookup(&self, r: &str) -> Result<&T, String> {
+        let (snap, idx) = parse(r).ok_or_else(|| format!("{r:?} is not a ref; refs look like @4.12 and come from ui_tree"))?;
+        if snap <= self.void {
+            return Err(format!("stale ref {r}: it is from before the person had control of the agent desktop; run ui_tree again"));
+        }
+        self.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1))
+            .ok_or_else(|| format!("stale ref {r}: it is not from one of the last {KEEP} ui_tree calls; run ui_tree again"))
+    }
+}
+
 thread_local! {
-    static TABLE: RefCell<Table> = RefCell::new(Table::default());
+    static TABLE: RefCell<Table<IUIAutomationElement>> = const { RefCell::new(Table::new()) };
 }
 
 /// Start a snapshot; its refs replace the oldest kept one.
 pub fn begin() -> u32 {
-    TABLE.with_borrow_mut(|t| {
-        t.next += 1;
-        if t.snaps.len() == KEEP {
-            t.snaps.pop_front();
-        }
-        t.snaps.push_back((t.next, Vec::new()));
-        t.next
-    })
+    TABLE.with_borrow_mut(Table::begin)
 }
 
 /// A person had control of the desktop: every ref so far is void (what it pointed at may have moved or gone, and
 /// acting on it could undo what the person did).
 pub fn void_all() {
-    TABLE.with_borrow_mut(|t| {
-        t.void = t.next;
-        t.snaps.clear();
-    });
+    TABLE.with_borrow_mut(Table::void_all);
 }
 
 /// Forget what a snapshot collected (ui_tree walks a Chromium window again while it builds its tree).
 pub fn clear(snap: u32) {
-    TABLE.with_borrow_mut(|t| t.snaps.iter_mut().filter(|s| s.0 == snap).for_each(|s| s.1.clear()));
+    TABLE.with_borrow_mut(|t| t.clear(snap));
 }
 
 /// Keep `el` and return its ref.
 pub fn add(snap: u32, el: &IUIAutomationElement) -> String {
-    TABLE.with_borrow_mut(|t| match t.snaps.iter_mut().find(|s| s.0 == snap) {
-        Some(s) => {
-            s.1.push(el.clone());
-            format!("@{snap}.{}", s.1.len())
-        }
-        None => String::new(),
-    })
+    TABLE.with_borrow_mut(|t| t.add(snap, el))
 }
 
 /// "@4.12" -> (4, 12).
@@ -85,12 +109,7 @@ pub fn element(r: &str) -> Result<IUIAutomationElement, String> {
 }
 
 fn get(r: &str) -> Result<IUIAutomationElement, String> {
-    let (snap, idx) = parse(r).ok_or_else(|| format!("{r:?} is not a ref; refs look like @4.12 and come from ui_tree"))?;
-    if TABLE.with_borrow(|t| snap <= t.void) {
-        return Err(format!("stale ref {r}: it is from before the person had control of the agent desktop; run ui_tree again"));
-    }
-    let el = TABLE.with_borrow(|t| t.snaps.iter().find(|s| s.0 == snap).and_then(|s| s.1.get(idx - 1).cloned()));
-    let el = el.ok_or_else(|| format!("stale ref {r}: it is not from one of the last {KEEP} ui_tree calls; run ui_tree again"))?;
+    let el = TABLE.with_borrow(|t| t.lookup(r).cloned())?;
     // Reading the rectangle fails once the control is gone, and says why when it is something else.
     unsafe { el.CurrentBoundingRectangle() }.map_err(|e| unreadable(r, e.code().0))?;
     Ok(el)
@@ -496,6 +515,47 @@ fn is_combo_class(class: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refs_select_the_element_in_their_snapshot_until_the_fifth_tree() {
+        let mut t = super::Table::new();
+        let first = t.begin();
+        assert_eq!(t.add(first, &"file"), "@1.1");
+        let save = t.add(first, &"save");
+        assert_eq!(save, "@1.2");
+        for _ in 0..3 {
+            let snap = t.begin();
+            t.add(snap, &"other window");
+        }
+        assert_eq!(t.lookup("@1.1"), Ok(&"file"));
+        assert_eq!(t.lookup(&save), Ok(&"save"));
+        assert!(t.lookup("@1.3").is_err());
+        let next = t.begin();
+        let newest = t.add(next, &"fresh");
+        assert!(t.lookup(&save).unwrap_err().contains("last 4 ui_tree calls"));
+        assert_eq!(t.lookup(&newest), Ok(&"fresh"));
+    }
+
+    #[test]
+    fn retry_clears_one_tree_and_handing_back_invalidates_all_old_refs() {
+        let mut t = super::Table::new();
+        let first = t.begin();
+        let prior = t.add(first, &"earlier window");
+        let retry = t.begin();
+        let stale = t.add(retry, &"incomplete tree");
+        t.clear(retry);
+        assert!(t.lookup(&stale).is_err());
+        assert_eq!(t.lookup(&prior), Ok(&"earlier window"));
+        let current = t.add(retry, &"complete tree");
+        assert_eq!(t.lookup(&current), Ok(&"complete tree"));
+        t.void_all();
+        let fresh = t.begin();
+        let fresh = t.add(fresh, &"after hand-back");
+        for old in [prior, current] {
+            assert!(t.lookup(&old).unwrap_err().contains("before the person had control"));
+        }
+        assert_eq!(t.lookup(&fresh), Ok(&"after hand-back"));
+    }
+
     #[test]
     fn why_a_ref_could_not_be_read_is_told_apart() {
         let say = |code: u32| super::unreadable("@3.4", code as i32);

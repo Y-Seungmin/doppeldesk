@@ -198,6 +198,10 @@ impl Mailbox {
 
 static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+// Tool results drain the process-wide notes. Tests that produce or drain them share this lock.
+#[cfg(test)]
+pub(crate) static NOTE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A note the guest may repeat over several replies of one tool call: once is enough.
 fn push_note_once(note: String) {
     let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +232,37 @@ pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replies_must_match_the_request_and_preserve_guest_errors() {
+        let dir = std::env::temp_dir().join(format!("doppel-reply-seq-{}", std::process::id()));
+        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        for (seq, raw, expected) in [
+            (1, r#"{"seq":2,"ok":true}"#, "reply 2 does not match request 1"),
+            (2, r#"{"seq":1,"ok":true}"#, "reply 1 does not match request 2"),
+            (3, r#"{"seq":3,"ok":false,"error":"window is gone"}"#, "window is gone"),
+            (4, r#"{"seq":4,"ok":false}"#, "guest error"),
+        ] {
+            let path = dir.join(response_name(seq));
+            std::fs::write(&path, raw).unwrap();
+            let result = mb.request(Action::ListWindows, Instant::now() + Duration::from_secs(5)).await;
+            assert_eq!(result.unwrap_err(), expected);
+            assert!(!path.exists(), "consumed reply {seq}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_leaves_the_inbox_untouched() {
+        let dir = std::env::temp_dir().join(format!("doppel-expired-{}", std::process::id()));
+        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let inbox = dir.join(INBOX_NAME);
+        let before = std::fs::read(&inbox).unwrap();
+        let result = mb.request(Action::TypeText { text: "too late".into() }, Instant::now()).await;
+        assert!(result.unwrap_err().contains("before the request was sent"));
+        assert_eq!(std::fs::read(inbox).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn an_answered_request_is_blanked_also_when_the_file_was_held() {
@@ -306,6 +341,7 @@ mod tests {
     /// No guest: a click times out, its reply shows up afterwards, and the next request turns it into a note.
     #[tokio::test]
     async fn a_late_reply_becomes_a_note_on_the_next_call() {
+        let _notes = NOTE_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("doppel-late-{}", std::process::id()));
         let mut mb = Mailbox::create(dir.clone()).unwrap();
         let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false, second: false };

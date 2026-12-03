@@ -1092,6 +1092,16 @@ mod tests {
         assert_eq!(t.out, "@1.0 Window \"W\"\n  @1.1 Edit \"user\" value=\"plain\"\n  @1.2 Edit \"secret\" password\n  @1.3 Custom \"\" password\n");
     }
 
+    #[test]
+    fn a_hyperlink_url_is_shown_only_when_found() {
+        let mut f = Fake::new(node("Window", "Docs", ""));
+        f.add(0, Node { value: Some("https://example.com/help".into()), ..node("Hyperlink", "Help", "") });
+        assert!(walk(&f, 6, false).out.lines().any(|l| l.trim() == "@1.1 Hyperlink \"Help\""));
+        let mut find = super::FindWalk::new("help".into());
+        find.window(&f, &pops(&[]), &0);
+        assert!(find.out.contains(r#"@1.1 Hyperlink "Help" value="https://example.com/help""#), "{}", find.out);
+    }
+
     /// Visible group A, offscreen group B, onscreen button C inside B.
     fn a_b_c() -> Fake {
         let mut f = Fake::new(node("Window", "W", ""));

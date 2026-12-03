@@ -33,8 +33,11 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// The front-most window titled exactly `title`, else the front-most whose title contains it (case-insensitive):
 /// "Report" must not pick "Report Preview" in front of "Report".
 pub fn find(title: &str) -> Result<HWND, String> {
+    find_listed(&list()?, title).map(|h| HWND(h as usize as *mut _))
+}
+
+fn find_listed(wins: &[Value], title: &str) -> Result<u64, String> {
     let want = title.to_lowercase();
-    let wins = list()?;
     let titled = |w: &&Value, exact: bool| {
         w["title"].as_str().is_some_and(|t| if exact { t.to_lowercase() == want } else { t.to_lowercase().contains(&want) })
     };
@@ -42,7 +45,6 @@ pub fn find(title: &str) -> Result<HWND, String> {
         .find(|w| titled(w, true))
         .or_else(|| wins.iter().find(|w| titled(w, false)))
         .and_then(|w| w["hwnd"].as_u64())
-        .map(|h| HWND(h as usize as *mut _))
         .ok_or_else(|| format!("no window title contains {title:?} (see list_windows)"))
 }
 
@@ -298,6 +300,18 @@ pub fn list() -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod by_handle_tests {
     use super::{NOTHING_DONE, known, same_owner};
+
+    #[test]
+    fn an_exact_window_title_wins_then_front_to_back_order() {
+        let wins = [
+            serde_json::json!({"hwnd": 7, "title": "Report preview"}),
+            serde_json::json!({"hwnd": 4, "title": "REPORT"}),
+            serde_json::json!({"hwnd": 1, "title": "Report"}),
+        ];
+        assert_eq!(super::find_listed(&wins, "Report"), Ok(4));
+        assert_eq!(super::find_listed(&wins, "POR"), Ok(7));
+        assert_eq!(super::find_listed(&wins, "Notes").unwrap_err(), "no window title contains \"Notes\" (see list_windows)");
+    }
 
     #[test]
     fn a_handle_is_its_window_only_for_the_process_it_was_told_with() {

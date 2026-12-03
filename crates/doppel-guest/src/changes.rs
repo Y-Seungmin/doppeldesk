@@ -74,6 +74,10 @@ pub fn diff(a: &Snap, b: &Snap) -> Vec<String> {
 /// Pixels that may differ between two captures and still count as "no change": a text caret is about 2 x 20.
 const CARET_PIXELS: usize = 200;
 
+fn changed_pixels(current: &[u8], previous: &[u8]) -> bool {
+    current.as_chunks::<4>().0.iter().zip(previous.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count() > CARET_PIXELS
+}
+
 /// Wait until the screen has not changed for `quiet`; Err when it is still changing after `timeout`. Ok(ms waited).
 pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64, String> {
     let t0 = Instant::now();
@@ -83,7 +87,7 @@ pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64
         let (w, h, px) = crate::capture::grab_screen(hidden).map_err(|e| e.to_string())?;
         let changed = match &last {
             Some((lw, lh, lpx)) if (*lw, *lh) == (w, h) => {
-                px.as_chunks::<4>().0.iter().zip(lpx.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count() > CARET_PIXELS
+                changed_pixels(&px, lpx)
             }
             _ => true,
         };
@@ -105,6 +109,22 @@ pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64
 mod tests {
     use super::*;
 
+    #[test]
+    fn idle_tolerates_caret_pixels_and_ignores_alpha() {
+        let before = vec![0; 201 * 4];
+        let mut after = [0, 0, 0, 255].repeat(201);
+        assert!(!changed_pixels(&after, &before));
+        for px in after[..200 * 4].as_chunks_mut::<4>().0 {
+            px[..3].fill(255);
+        }
+        assert!(!changed_pixels(&after, &before));
+        for channel in 0..3 {
+            after[200 * 4 + channel] = 1;
+            assert!(changed_pixels(&after, &before));
+            after[200 * 4 + channel] = 0;
+        }
+    }
+
     fn s(wins: &[(usize, &str)], front: Option<usize>) -> Snap {
         Snap { wins: wins.iter().map(|(h, t)| (*h, t.to_string())).collect(), front, disabled: Vec::new() }
     }
@@ -119,5 +139,14 @@ mod tests {
         assert_eq!(diff(&a, &c), ["\"Editor\" is now \"saved - Editor\"", "closed \"Mail\""]);
         let d = s(&[(1, "Editor"), (2, "Mail")], Some(2));
         assert_eq!(diff(&a, &d), ["front: \"Mail\""]);
+    }
+
+    #[test]
+    fn an_existing_window_reports_both_modal_state_changes() {
+        let open = s(&[(1, "Editor")], Some(1));
+        let mut blocked = open.clone();
+        blocked.disabled.push(1);
+        assert_eq!(diff(&open, &blocked), ["\"Editor\" is now disabled"]);
+        assert_eq!(diff(&blocked, &open), ["\"Editor\" is now enabled"]);
     }
 }

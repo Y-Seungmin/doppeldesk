@@ -1143,6 +1143,9 @@ impl ServerHandler for Doppel {
 }
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
