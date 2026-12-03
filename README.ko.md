@@ -10,24 +10,24 @@
 
 <img src="https://img.shields.io/badge/license-MIT-20c9a7" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-20c9a7" alt="Windows 10 and 11"> <img src="https://img.shields.io/badge/MCP-Claude%20Code%20%C2%B7%20Codex-20c9a7" alt="MCP">
 
-<img src="docs/assets/readme/hero.webp" width="100%" alt="에이전트가 숨은 데스크탑에서 가입 양식을 채우다 암호 칸에서 멈추고 사람에게 묻는 모습">
+<img src=".github/readme/hero.webp" width="100%" alt="에이전트가 숨은 데스크탑에서 가입 양식을 채우다 암호 칸에서 멈추고 사람에게 묻는 모습">
 
 </div>
 
 <table>
 <tr>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-own.jpg" width="100%" alt="">
+<img src=".github/readme/card2-own.jpg" width="100%" alt="">
 <h3>자기만의 데스크탑</h3>
 에이전트는 숨은 데스크탑에서 실제 Windows 앱을 열고 조작합니다. 사용자의 데스크탑에서는 아무것도 움직이지 않습니다: 커서를 뺏지 않고, 창이 튀어나오지 않습니다.
 </td>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-control.jpg" width="100%" alt="">
+<img src=".github/readme/card2-control.jpg" width="100%" alt="">
 <h3>언제든 직접 조작</h3>
 실시간으로 지켜보다가 <kbd>Ctrl</kbd>+<kbd>]</kbd>를 누르면 직접 조작합니다. 돌려줄 때까지 에이전트는 기다리고 화면도 보지 못합니다.
 </td>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-asks.jpg" width="100%" alt="">
+<img src=".github/readme/card2-asks.jpg" width="100%" alt="">
 <h3>암호 앞에서는 묻기</h3>
 암호 칸에서 에이전트는 멈추고 그 단계를 사용자에게 넘깁니다. 암호 칸의 값은 에이전트에게 절대 알리지 않습니다.
 </td>
@@ -42,7 +42,6 @@
 
 <p align="center">
 <sub><b>CONNECTS WITH</b></sub><br>
-<a href="https://geminicli.com"><kbd><img src="https://www.google.com/s2/favicons?domain=geminicli.com&sz=64" width="16" valign="middle" alt=""> Gemini CLI</kbd></a>&nbsp;
 <a href="https://antigravity.google"><kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" width="16" valign="middle" alt=""> Antigravity</kbd></a>&nbsp;
 <a href="https://cursor.com"><kbd><img src="https://www.google.com/s2/favicons?domain=cursor.com&sz=64" width="16" valign="middle" alt=""> Cursor</kbd></a>&nbsp;
 <a href="https://opencode.ai"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" width="16" valign="middle" alt=""> OpenCode</kbd></a>&nbsp;
@@ -54,8 +53,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/banner-mid-light.png">
-  <img src="docs/assets/readme/banner-mid-dark.png" width="100%" alt="에이전트는 자기 데스크탑을 갖고, 사용자는 자기 데스크탑을 지킵니다.">
+  <source media="(prefers-color-scheme: light)" srcset=".github/readme/banner-mid-light.png">
+  <img src=".github/readme/banner-mid-dark.png" width="100%" alt="에이전트는 자기 데스크탑을 갖고, 사용자는 자기 데스크탑을 지킵니다.">
 </picture>
 
 </div>

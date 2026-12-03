@@ -10,24 +10,24 @@ English · [한국어](https://github.com/Y-Seungmin/doppeldesk/blob/main/README
 
 <img src="https://img.shields.io/badge/license-MIT-20c9a7" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-20c9a7" alt="Windows 10 and 11"> <img src="https://img.shields.io/badge/MCP-Claude%20Code%20%C2%B7%20Codex-20c9a7" alt="MCP">
 
-<img src="docs/assets/readme/hero.webp" width="100%" alt="An agent fills a sign-up form on its hidden desktop and stops at the password box to ask the person">
+<img src=".github/readme/hero.webp" width="100%" alt="An agent fills a sign-up form on its hidden desktop and stops at the password box to ask the person">
 
 </div>
 
 <table>
 <tr>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-own.jpg" width="100%" alt="">
+<img src=".github/readme/card2-own.jpg" width="100%" alt="">
 <h3>Its own desktop</h3>
 Agents open and drive real Windows apps on a hidden desktop. Nothing moves on yours: no stolen cursor, no windows popping up.
 </td>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-control.jpg" width="100%" alt="">
+<img src=".github/readme/card2-control.jpg" width="100%" alt="">
 <h3>You take over anytime</h3>
 Watch it live and press <kbd>Ctrl</kbd>+<kbd>]</kbd> to drive it yourself. The agent waits and cannot see the screen until you hand it back.
 </td>
 <td width="33%" valign="top">
-<img src="docs/assets/readme/card2-asks.jpg" width="100%" alt="">
+<img src=".github/readme/card2-asks.jpg" width="100%" alt="">
 <h3>Asks before secrets</h3>
 At a password box the agent stops and hands that step to you. Password boxes are never read back to it.
 </td>
@@ -42,7 +42,6 @@ At a password box the agent stops and hands that step to you. Password boxes are
 
 <p align="center">
 <sub><b>CONNECTS WITH</b></sub><br>
-<a href="https://geminicli.com"><kbd><img src="https://www.google.com/s2/favicons?domain=geminicli.com&sz=64" width="16" valign="middle" alt=""> Gemini CLI</kbd></a>&nbsp;
 <a href="https://antigravity.google"><kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" width="16" valign="middle" alt=""> Antigravity</kbd></a>&nbsp;
 <a href="https://cursor.com"><kbd><img src="https://www.google.com/s2/favicons?domain=cursor.com&sz=64" width="16" valign="middle" alt=""> Cursor</kbd></a>&nbsp;
 <a href="https://opencode.ai"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" width="16" valign="middle" alt=""> OpenCode</kbd></a>&nbsp;
@@ -54,8 +53,8 @@ At a password box the agent stops and hands that step to you. Password boxes are
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/banner-mid-light.png">
-  <img src="docs/assets/readme/banner-mid-dark.png" width="100%" alt="Your agent gets its own desktop. You keep yours.">
+  <source media="(prefers-color-scheme: light)" srcset=".github/readme/banner-mid-light.png">
+  <img src=".github/readme/banner-mid-dark.png" width="100%" alt="Your agent gets its own desktop. You keep yours.">
 </picture>
 
 </div>
@@ -124,7 +123,7 @@ For other MCP clients see [Other clients](#other-clients) (under **Tools**, **Bu
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (the guest, built into `doppel.exe`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
-Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on Windows 11 Pro and Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; not in S mode.
+Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on Windows 11 Pro and Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; it does not run in S mode.
 
 ### Launching apps on the hidden desktop
 
@@ -192,7 +191,7 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
   custom-drawn programs) may ignore the agent's clicks and keys, and a game that draws with OpenGL may come out
   black in screenshots (seen with one); dragging something from one window into another (OLE drag and drop);
   Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro and
-  Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; not in S mode.
+  Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; it does not run in S mode.
 
 </details>
 
