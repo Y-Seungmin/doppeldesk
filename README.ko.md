@@ -2,32 +2,164 @@
 
 [English](https://github.com/Y-Seungmin/doppeldesk/blob/main/README.md) · 한국어
 
-<img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
+<img src="crates/doppel/assets/readme-icon.png" width="96" height="96" alt="">
 
 # doppeldesk
 
 **AI 에이전트를 위한 두 번째 Windows 데스크탑.**
 
-에이전트는 자기 데스크탑에서 일합니다. 마우스, 키보드, 화면은 그대로 사용자의 것입니다.
+<img src="https://img.shields.io/badge/license-MIT-20c9a7" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-20c9a7" alt="Windows 10 and 11"> <img src="https://img.shields.io/badge/MCP-Claude%20Code%20%C2%B7%20Codex-20c9a7" alt="MCP">
 
-<img src="https://img.shields.io/badge/license-MIT-yellow" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-11-blue" alt="Windows 11">
-
-[백엔드](#백엔드) · [하는 일과 하지 않는 일](#하는-일과-하지-않는-일) · [에이전트 지켜보기](#에이전트-지켜보기) · [빌드](#빌드) · [v1 도구](#v1-도구)
+<img src="docs/assets/readme/hero.webp" width="100%" alt="에이전트가 숨은 데스크탑에서 가입 양식을 채우다 암호 칸에서 멈추고 사람에게 묻는 모습">
 
 </div>
 
-AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트는 MCP로 자기 데스크탑을 보고 조작하고, 사용자의 데스크탑은 건드리지 않습니다: 마우스를 뺏지 않고, 창이 튀어나오지 않습니다.
+<table>
+<tr>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-own.jpg" width="100%" alt="">
+<h3>자기만의 데스크탑</h3>
+에이전트는 숨은 데스크탑에서 실제 Windows 앱을 열고 조작합니다. 사용자의 데스크탑에서는 아무것도 움직이지 않습니다: 커서를 뺏지 않고, 창이 튀어나오지 않습니다.
+</td>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-control.jpg" width="100%" alt="">
+<h3>언제든 직접 조작</h3>
+실시간으로 지켜보다가 <kbd>Ctrl</kbd>+<kbd>]</kbd>를 누르면 직접 조작합니다. 돌려줄 때까지 에이전트는 기다리고 화면도 보지 못합니다.
+</td>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-asks.jpg" width="100%" alt="">
+<h3>암호 앞에서는 묻기</h3>
+암호 칸에서 에이전트는 멈추고 그 단계를 사용자에게 넘깁니다. 암호 칸의 값은 에이전트에게 절대 알리지 않습니다.
+</td>
+</tr>
+</table>
 
-상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro PC 한 대에서만 시험했습니다.
+<p align="center">
+<sub><b>TESTED WITH</b></sub><br>
+<a href="https://docs.anthropic.com/en/docs/claude-code"><kbd><img src="https://www.google.com/s2/favicons?domain=claude.ai&sz=64" width="16" valign="middle" alt=""> Claude Code</kbd></a>&nbsp;
+<a href="https://github.com/openai/codex"><kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&sz=64" width="16" valign="middle" alt=""> Codex</kbd></a>
+</p>
 
-## 백엔드
+<p align="center">
+<sub><b>CONNECTS WITH</b></sub><br>
+<a href="https://geminicli.com"><kbd><img src="https://www.google.com/s2/favicons?domain=geminicli.com&sz=64" width="16" valign="middle" alt=""> Gemini CLI</kbd></a>&nbsp;
+<a href="https://antigravity.google"><kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" width="16" valign="middle" alt=""> Antigravity</kbd></a>&nbsp;
+<a href="https://cursor.com"><kbd><img src="https://www.google.com/s2/favicons?domain=cursor.com&sz=64" width="16" valign="middle" alt=""> Cursor</kbd></a>&nbsp;
+<a href="https://opencode.ai"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" width="16" valign="middle" alt=""> OpenCode</kbd></a>&nbsp;
+<a href="https://hermes-agent.nousresearch.com"><kbd><img src="https://www.google.com/s2/favicons?domain=nousresearch.com&sz=64" width="16" valign="middle" alt=""> Hermes Agent</kbd></a>&nbsp;
+<kbd>+ any MCP client</kbd>
+<br><sub><a href="#설치">에이전트에 doppeldesk를 등록하는 법 →</a></sub>
+</p>
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/banner-mid-light.png">
+  <img src="docs/assets/readme/banner-mid-dark.png" width="100%" alt="에이전트는 자기 데스크탑을 갖고, 사용자는 자기 데스크탑을 지킵니다.">
+</picture>
+
+</div>
+
+## 설치
+
+```powershell
+irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
+```
+
+exe 하나, 관리자 권한 없음, 텔레메트리 없음. Claude Code, Codex와 그 밖의 MCP 클라이언트에서 씁니다. 그다음 에이전트에게 이렇게 말하세요:
+
+> doppeldesk로 Edge 열어서 내일 날씨 찾아 줘
+
+<details>
+<summary><b>설치가 하는 일</b> — 스위치(<code>-Claude</code>, <code>-Codex</code>, <code>-Skill</code>, <code>-Uninstall</code>...), 설치 없이 doppel.exe 쓰기, 쓰는 폴더</summary>
+
+위 줄은 PowerShell에서, 사용자 권한으로(관리자 권한 없이) 실행합니다. 이 줄은 최신 릴리스의 `doppel.exe`와 그 `.sha256`을 GitHub에서 받고, 둘이 맞지 않으면 멈추고, 그것을
+`%LOCALAPPDATA%\Programs\doppeldesk`에 복사한 뒤 그 폴더를 PATH에 넣습니다. Claude Code나 Codex에 등록하고 에이전트 스킬도 설치하려면 스위치를 붙여
+실행하세요:
+
+```
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
+```
+
+`-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스 페이지에서 받아 풀기), `-Exe <file>`은 이미 받은
+`doppel.exe`를 설치하고(그 `.sha256`이 옆에 있어야 함),
+`-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove -s user doppeldesk`, 프로젝트 하나에 등록했으면
+그 프로젝트 폴더에서 `-s local`로도, 또는 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
+에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
+있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 그 폴더에서 돌고 있는
+doppeldesk 트레이와 보기 창은 먼저 닫힙니다(각자의 끝내기·닫기 버튼과 같은 길, 설치 뒤 트레이는 다시 뜸). 5초 안에 안
+닫히는 것이 있으면 폴더를 건드리기 전에 멈춥니다. `-Uninstall`은 그 폴더에서 에이전트의 MCP 서버가 돌고 있으면 아무것도
+닫거나 지우지 않고 멈추니, doppeldesk를 쓰는 에이전트를 먼저 닫으세요. 도우미가 옆에 따로
+있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
+에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
+
+설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜹니다. 그 폴더의
+PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 그 자리 그대로 Claude Code에 등록하는 명령을
+출력합니다. 그 명령을 실행하세요. Codex는 `codex mcp add doppeldesk -- "<doppel.exe 전체 경로>" mcp`. doppel.exe는 경로에
+`&`, `%`, `^`가 없는 폴더에 두세요: npm으로 깐 에이전트 명령(claude든 codex든)은 .cmd라 받은 경로를 다시 읽습니다.
+에이전트는 exe를 경로로 기억하니 옮긴 뒤에는 다시 등록하세요. `.\doppel.exe licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는 THIRD-PARTY-NOTICES.txt도 따로 있음).
+
+폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
+심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
+것이라는 표지입니다(릴리스에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
+멈춘 제거도 다시 실행하면 마저 끝납니다. 예전 릴리스 zip을 손으로 푼 폴더에는 표지가 없습니다: 스크립트를 그 폴더에
+돌리기 전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 받은 `doppel.exe`(와 그
+`.sha256`)를 두는 폴더는 설치할 곳이 아닙니다: 다른 폴더(기본 폴더)에 설치하거나, 위처럼 그 `doppel.exe`를 그 자리에서
+쓰세요. 이 규칙들은 잘못 준 `-Dir` 같은
+실수를 막습니다. 스크립트가 도는 동안 사용자 권한으로 도는 다른 프로그램이 폴더를 바꾸는 것까지는 막지 않습니다.
+
+다른 MCP 클라이언트는 아래 **도구**, **빌드**, **다른 클라이언트**의 [다른 클라이언트](#다른-클라이언트)를 보세요.
+
+</details>
+
+<details>
+<summary><b>백엔드</b> — 숨은 데스크탑(모든 에디션) 또는 Windows Sandbox(Pro)</summary>
 
 | Windows 에디션 | 백엔드 | 무엇인지 |
 |---|---|---|
 | Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel.exe`에 들어 있는 게스트)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
 | Home (또는 `backend: "hidden"`) | 숨은 데스크탑 | 사용자 세션 안의 두 번째 데스크탑 객체(`CreateDesktop`)로, 약 0.1초면 준비됩니다. 스크린샷은 `PrintWindow`로 합성하고, 입력은 창 메시지로 들어가며 실제 마우스나 키보드는 쓰지 않습니다. 클릭은 웹/Electron과 표준 Win32 컨트롤에서 동작하고, 실제 커서를 읽는 앱(Tk, 게임)에서는 동작하지 않습니다. 층(layered) 오버레이 창의 비치는 부분도 거기서는 클릭을 받습니다. 주 모니터만 됩니다. 보안 경계가 아닙니다: 프로그램은 사용자 권한으로 돕니다. 사용자 데스크탑에 이미 열려 있는 프로그램(같은 프로필의 브라우저)은 창을 거기에 열 수 있습니다. 그 위에서 시작한 것은 모두 job object에 들어가서 세션과 함께 끝납니다. |
 
-## 하는 일과 하지 않는 일
+상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro와 Windows 10 Education 22H2에서 시험했습니다. Windows Home이 쓰는 숨은 데스크탑은 Sandbox를 끈 Windows 10에서 확인했습니다. S 모드에서는 돌지 않습니다.
+
+### 숨은 데스크탑에서 앱 실행하기
+
+숨은 데스크탑은 사용자 세션을 같이 쓰므로, 사용자 데스크탑에서 이미 돌고 있는 프로그램이 새 창을 가져갑니다: 사용자의
+Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아니라 사용자 화면에 나타납니다. 브라우저와 Electron 앱에는 빈
+프로필 폴더를 따로 주면 별도 인스턴스가 됩니다:
+
+| 앱 | `launch` 인자 |
+|---|---|
+| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (`--inprivate`가 없으면 새 Edge 프로필이 사용자의 Windows Microsoft 계정으로 스스로 로그인하고 사용자 데이터를 동기화해 들여옴) |
+| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
+| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
+| 그 밖의 Electron 앱(Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (로그아웃 상태: 새 프로필에는 사용자의 로그인이 하나도 없음) |
+
+탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 이것들에는 Sandbox 백엔드를 쓰세요.
+
+Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
+MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, 쓰는 doppel.exe의 전체 경로로;
+`install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저 `claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
+`session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
+사용자의 실제 파일에 일어납니다.
+
+숨은 데스크탑은 클립보드도 같이 씁니다(같은 window station에 있음): 에이전트가 복사하면 사용자가 복사해 둔 것이 바뀌고,
+붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
+붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
+`DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
+`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
+doppeldesk`; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
+(doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
+중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
+프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
+Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Code를 이렇게 실행하고 사용자 데스크탑에 아무것도
+닿지 않는지 확인합니다.
+
+</details>
+
+<details>
+<summary><b>하는 일과 하지 않는 일</b> — 텔레메트리 없음, 코드 주입 없음, 보안 경계 아님</summary>
 
 - **텔레메트리 없음.** doppeldesk에는 네트워크 코드도 HTTP 라이브러리도 없고, 아무것도 보고하지 않습니다(텔레메트리도,
   업데이트 확인도 없음). MCP 클라이언트와는 stdin/stdout으로, 에이전트 데스크탑의 도우미와는
@@ -54,10 +186,13 @@ AI 에이전트를 위한 두 번째 Windows 데스크탑입니다. 에이전트
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
   에이전트의 클릭과 키를 무시할 수 있고, OpenGL로 그리는 게임은 스크린샷에 검게 나올 수 있습니다(하나에서 봄). 한
   창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
-  PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서만 해 봤고, Windows Home에서는
-  아직 안 해 봤습니다.
+  PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro와 Windows 10 Education
+  22H2에서 해 봤고, Windows Home이 쓰는 숨은 데스크탑은 Sandbox를 끈 Windows 10에서 확인했습니다. S 모드에서는 돌지 않습니다.
 
-## 에이전트 지켜보기
+</details>
+
+<details>
+<summary><b>에이전트 지켜보기</b> — 보기 창, 트레이, 조작 잡기</summary>
 
 ```
 doppel watch
@@ -115,7 +250,7 @@ doppel view
 
 에이전트가 세션을 연 동안 Windows Terminal 1.22 이상(또는 Sixel을 지원하는 터미널)에서 실행하세요: 에이전트의 데스크탑이
 터미널에 나타나 따라가고, 새 그림은 뭔가 바뀌었을 때만 나옵니다(초당 최대 4장). `q`로 끝냅니다. 지켜보기로만 시작합니다.
-**Ctrl+]**로 조작을 잡습니다: 클릭(왼쪽, 오른쪽, 가운데), 끌기, 휠, 키가 에이전트 데스크탑으로 갑니다(클릭이나 끌기는 버튼을
+<b>Ctrl+]</b>로 조작을 잡습니다: 클릭(왼쪽, 오른쪽, 가운데), 끌기, 휠, 키가 에이전트 데스크탑으로 갑니다(클릭이나 끌기는 버튼을
 놓을 때 보냄). Ctrl+]를 다시 누를 때까지입니다. 상태 줄이 어느 모드인지 말하고, 에이전트가 사용자에게 요청하는 것을
 보여 줍니다. 조작하는 동안 에이전트는 `doppel watch`에서처럼 멈춥니다. 색이 216개로 줄어서 따라가며 보는 용도이고, 작은
 글씨를 읽는 용도는 아닙니다. 에이전트 자신의 스크린샷은 원래 화질의 JPEG입니다.
@@ -145,41 +280,12 @@ Code용 스킬 설치 (선택)"이 있습니다(고를 때만, 스킬이 없을 
 언어에서 다른 것을 고르면 그것을 씁니다(HKCU\Software\doppeldesk, `Language`에 저장). 이미 열려 있는 창은 다시 열 때까지 그 언어를
 유지합니다.
 
-## 숨은 데스크탑에서 앱 실행하기
+</details>
 
-숨은 데스크탑은 사용자 세션을 같이 쓰므로, 사용자 데스크탑에서 이미 돌고 있는 프로그램이 새 창을 가져갑니다: 사용자의
-Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아니라 사용자 화면에 나타납니다. 브라우저와 Electron 앱에는 빈
-프로필 폴더를 따로 주면 별도 인스턴스가 됩니다:
+<details>
+<summary><b>도구</b>, <b>빌드</b>, <b>다른 클라이언트</b></summary>
 
-| 앱 | `launch` 인자 |
-|---|---|
-| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (`--inprivate`가 없으면 새 Edge 프로필이 사용자의 Windows Microsoft 계정으로 스스로 로그인하고 사용자 데이터를 동기화해 들여옴) |
-| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
-| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
-| 그 밖의 Electron 앱(Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (로그아웃 상태: 새 프로필에는 사용자의 로그인이 하나도 없음) |
-
-탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 이것들에는 Sandbox 백엔드를 쓰세요.
-
-Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
-MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, 쓰는 doppel.exe의 전체 경로로;
-`install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저 `claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
-`session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
-사용자의 실제 파일에 일어납니다.
-
-숨은 데스크탑은 클립보드도 같이 씁니다(같은 window station에 있음): 에이전트가 복사하면 사용자가 복사해 둔 것이 바뀌고,
-붙여 넣으면 사용자의 클립보드가 에이전트의 앱으로 들어갑니다. 같은 이유로 `clipboard_get`, `clipboard_set`과 복사·잘라내기·
-붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
-`DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
-doppeldesk`; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
-(doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
-중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
-프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
-Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Code를 이렇게 실행하고 사용자 데스크탑에 아무것도
-닿지 않는지 확인합니다.
-
-## v1 도구
+### v1 도구
 
 `session_start`, `session_stop`, `screenshot`, `click` (좌표, 또는 `ui_tree`의 `ref`로), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
 
@@ -192,7 +298,7 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
 다른 것(컨트롤 이름, automation id, 도움말, 창 제목)에 넣는 경우는 여기에 들지 않습니다: 그것들은 그대로 알립니다(답,
 `doppel watch`의 기록, 최소화한 창 목록에서).
 
-## 구성
+### 구성
 
 ```
 crates/doppel         MCP 서버(stdio) + CLI          -> doppel.exe
@@ -212,50 +318,7 @@ scripts/soak.py          섞인 동작 N개, 누수 지켜보기
 scripts/install_test.ps1 install.ps1: PATH 편집, 그리고 릴리스의 doppel.exe로 설치(사용자의 것은 건드리지 않음)
 ```
 
-## 설치
-
-PowerShell에서, 사용자 권한으로(관리자 권한 없이):
-
-```
-irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
-```
-
-최신 릴리스의 `doppel.exe`와 그 `.sha256`을 GitHub에서 받고, 둘이 맞지 않으면 멈추고, 그것을
-`%LOCALAPPDATA%\Programs\doppeldesk`에 복사한 뒤 그 폴더를 PATH에 넣습니다. Claude Code나 Codex에 등록하고 에이전트 스킬도 설치하려면 스위치를 붙여
-실행하세요:
-
-```
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
-```
-
-`-Version <version>`은 릴리스를 고르고(0.2.1까지는 zip이라 그 릴리스 페이지에서 받아 풀기), `-Exe <file>`은 이미 받은
-`doppel.exe`를 설치하고(그 `.sha256`이 옆에 있어야 함),
-`-Uninstall`은 폴더와 PATH 항목을 지웁니다(에이전트 등록은 `claude mcp remove -s user doppeldesk`, 프로젝트 하나에 등록했으면
-그 프로젝트 폴더에서 `-s local`로도, 또는 `codex mcp remove doppeldesk`로 지움). `-Skill`은 스킬을 Claude Code가 읽는 곳(`~/.claude/skills`)에 둡니다. 다른
-에이전트에는 `doppel skill install --dir <그 스킬 폴더>`를 실행하세요. 돌고 있는 doppel 위에 설치해도 됩니다: 돌고
-있는 파일은 옆으로 이름이 바뀌고 다음 설치가 지웁니다. 에이전트는 다시 시작하면 새 것을 씁니다. 그 폴더에서 돌고 있는
-doppeldesk 트레이와 보기 창은 먼저 닫힙니다(각자의 끝내기·닫기 버튼과 같은 길, 설치 뒤 트레이는 다시 뜸). 5초 안에 안
-닫히는 것이 있으면 폴더를 건드리기 전에 멈춥니다. `-Uninstall`은 그 폴더에서 에이전트의 MCP 서버가 돌고 있으면 아무것도
-닫거나 지우지 않고 멈추니, doppeldesk를 쓰는 에이전트를 먼저 닫으세요. 도우미가 옆에 따로
-있던 0.2.1 위에 설치하면(`doppel-guest.exe`는 옆으로 옮겨졌다 지워지고 다른 파일도 지워짐) 아직 0.2.1을 돌리는
-에이전트는 다시 시작할 때까지 새 세션을 못 엽니다.
-
-설치 없이 릴리스의 `doppel.exe`를 둔 곳에서 바로 써도 됩니다: 더블클릭하면 트레이와 보기 창이 뜹니다. 그 폴더의
-PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 그 자리 그대로 Claude Code에 등록하는 명령을
-출력합니다. 그 명령을 실행하세요. Codex는 `codex mcp add doppeldesk -- "<doppel.exe 전체 경로>" mcp`. doppel.exe는 경로에
-`&`, `%`, `^`가 없는 폴더에 두세요: npm으로 깐 에이전트 명령(claude든 codex든)은 .cmd라 받은 경로를 다시 읽습니다.
-에이전트는 exe를 경로로 기억하니 옮긴 뒤에는 다시 등록하세요. `.\doppel.exe licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는 THIRD-PARTY-NOTICES.txt도 따로 있음).
-
-폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
-심볼릭 링크)가 있는 폴더는 건드리지 않습니다. 설치는 폴더에 빈 파일 `.doppeldesk`를 남기는데, 이 폴더가 doppeldesk의
-것이라는 표지입니다(릴리스에는 없음). `-Uninstall`은 이것을 마지막에 지우므로, doppel이 아직 돌고 있어서 중간에
-멈춘 제거도 다시 실행하면 마저 끝납니다. 예전 릴리스 zip을 손으로 푼 폴더에는 표지가 없습니다: 스크립트를 그 폴더에
-돌리기 전에 빈 `.doppeldesk`를 넣거나(`New-Item <folder>\.doppeldesk`) 폴더를 비우세요. 받은 `doppel.exe`(와 그
-`.sha256`)를 두는 폴더는 설치할 곳이 아닙니다: 다른 폴더(기본 폴더)에 설치하거나, 위처럼 그 `doppel.exe`를 그 자리에서
-쓰세요. 이 규칙들은 잘못 준 `-Dir` 같은
-실수를 막습니다. 스크립트가 도는 동안 사용자 권한으로 도는 다른 프로그램이 폴더를 바꾸는 것까지는 막지 않습니다.
-
-## 빌드
+### 빌드
 
 Rust(stable, MSVC 대상)와 Visual Studio Build Tools가 필요합니다.
 
@@ -353,6 +416,8 @@ python scripts/package.py
 GitHub Actions(`.github/workflows/build.yml`)가 push와 pull request마다 clippy, 단위 시험, 같은 패키징을 돌리고 그
 결과를 artifact로 남깁니다. `Cargo.toml`과 맞는 태그 `v<version>`을 push하면 doppel.exe, 그 `.sha256`,
 THIRD-PARTY-NOTICES.txt가 든 GitHub 릴리스가 나갑니다.
+
+</details>
 
 ## 라이선스
 

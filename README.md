@@ -2,32 +2,169 @@
 
 English · [한국어](https://github.com/Y-Seungmin/doppeldesk/blob/main/README.ko.md)
 
-<img src="crates/doppel/assets/readme-icon.png" width="112" height="112" alt="">
+<img src="crates/doppel/assets/readme-icon.png" width="96" height="96" alt="">
 
 # doppeldesk
 
 **A second Windows desktop for AI agents.**
 
-The agent works on its own desktop. Your mouse, keyboard and screen stay yours.
+<img src="https://img.shields.io/badge/license-MIT-20c9a7" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-20c9a7" alt="Windows 10 and 11"> <img src="https://img.shields.io/badge/MCP-Claude%20Code%20%C2%B7%20Codex-20c9a7" alt="MCP">
 
-<img src="https://img.shields.io/badge/license-MIT-yellow" alt="license: MIT"> <img src="https://img.shields.io/badge/Windows-11-blue" alt="Windows 11">
-
-[Backends](#backends) · [What it does and does not do](#what-it-does-and-does-not-do) · [Watching the agent](#watching-the-agent) · [Build](#build) · [v1 tools](#v1-tools)
+<img src="docs/assets/readme/hero.webp" width="100%" alt="An agent fills a sign-up form on its hidden desktop and stops at the password box to ask the person">
 
 </div>
 
-A second Windows desktop for AI agents. The agent sees and drives its own desktop over MCP while yours stays untouched: no stolen mouse, no windows popping up.
+<table>
+<tr>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-own.jpg" width="100%" alt="">
+<h3>Its own desktop</h3>
+Agents open and drive real Windows apps on a hidden desktop. Nothing moves on yours: no stolen cursor, no windows popping up.
+</td>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-control.jpg" width="100%" alt="">
+<h3>You take over anytime</h3>
+Watch it live and press <kbd>Ctrl</kbd>+<kbd>]</kbd> to drive it yourself. The agent waits and cannot see the screen until you hand it back.
+</td>
+<td width="33%" valign="top">
+<img src="docs/assets/readme/card2-asks.jpg" width="100%" alt="">
+<h3>Asks before secrets</h3>
+At a password box the agent stops and hands that step to you. Password boxes are never read back to it.
+</td>
+</tr>
+</table>
 
-Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on one Windows 11 Pro PC only.
+<p align="center">
+<sub><b>TESTED WITH</b></sub><br>
+<a href="https://docs.anthropic.com/en/docs/claude-code"><kbd><img src="https://www.google.com/s2/favicons?domain=claude.ai&sz=64" width="16" valign="middle" alt=""> Claude Code</kbd></a>&nbsp;
+<a href="https://github.com/openai/codex"><kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&sz=64" width="16" valign="middle" alt=""> Codex</kbd></a>
+</p>
 
-## Backends
+<p align="center">
+<sub><b>CONNECTS WITH</b></sub><br>
+<a href="https://geminicli.com"><kbd><img src="https://www.google.com/s2/favicons?domain=geminicli.com&sz=64" width="16" valign="middle" alt=""> Gemini CLI</kbd></a>&nbsp;
+<a href="https://antigravity.google"><kbd><img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=64" width="16" valign="middle" alt=""> Antigravity</kbd></a>&nbsp;
+<a href="https://cursor.com"><kbd><img src="https://www.google.com/s2/favicons?domain=cursor.com&sz=64" width="16" valign="middle" alt=""> Cursor</kbd></a>&nbsp;
+<a href="https://opencode.ai"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=64" width="16" valign="middle" alt=""> OpenCode</kbd></a>&nbsp;
+<a href="https://hermes-agent.nousresearch.com"><kbd><img src="https://www.google.com/s2/favicons?domain=nousresearch.com&sz=64" width="16" valign="middle" alt=""> Hermes Agent</kbd></a>&nbsp;
+<kbd>+ any MCP client</kbd>
+<br><sub><a href="#install">How to register doppeldesk with your agent →</a></sub>
+</p>
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/banner-mid-light.png">
+  <img src="docs/assets/readme/banner-mid-dark.png" width="100%" alt="Your agent gets its own desktop. You keep yours.">
+</picture>
+
+</div>
+
+## Install
+
+```powershell
+irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
+```
+
+One exe, no administrator rights, no telemetry. Works with Claude Code, Codex and other MCP clients. Then tell your agent:
+
+> Use doppeldesk to open Edge and find tomorrow's weather
+
+<details>
+<summary><b>What the install does</b> — its switches (<code>-Claude</code>, <code>-Codex</code>, <code>-Skill</code>, <code>-Uninstall</code>...), running doppel.exe without installing, the folder it uses</summary>
+
+The line above is run in PowerShell, as yourself (no administrator rights). It downloads the latest release's `doppel.exe` and its `.sha256` from GitHub, stops if the two do not agree, copies
+it to `%LOCALAPPDATA%\Programs\doppeldesk` and adds that folder to your PATH. To also register it with Claude Code or
+Codex and install the agent skill, run it with switches:
+
+```
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
+```
+
+`-Version <version>` picks a release (one up to 0.2.1 is a zip: download it from its release page and unpack it),
+`-Exe <file>` installs a `doppel.exe` already downloaded (its `.sha256` beside it), and
+`-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove -s user
+doppeldesk`, and `-s local` in a project's folder where it was registered for that project, or `codex mcp remove
+doppeldesk`). `-Skill` puts the skill where Claude Code reads it
+(`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
+that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
+once restarted. doppeldesk's tray and window viewers that run from the folder are closed first, as by their own Quit
+or close button (the tray is started again after an install); one that does not close within 5 seconds stops the run
+before the folder is touched. `-Uninstall` closes nothing and removes nothing while an agent's MCP server runs from the
+folder: close the agents that use doppeldesk first. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
+removed, with its other files), an agent still running 0.2.1 starts no new session until it is restarted.
+
+Or run the release's `doppel.exe` from wherever you keep it, with no install: double-click it for the tray and the
+viewer. In PowerShell in its folder (not on PATH: with `.\`), `.\doppel.exe register` prints the commands that
+register it with Claude Code where it is; run them. For Codex: `codex mcp add doppeldesk -- "<the full path of
+doppel.exe>" mcp`. Keep doppel.exe in a folder whose path has no `&`, `%` or `^`: an agent's command installed with
+npm (claude or codex) is a .cmd, which reads the path it is given again. An agent names the exe by its path: after
+moving it, register it again. `.\doppel.exe
+licenses` prints the licences of what is built into it (the release has THIRD-PARTY-NOTICES.txt beside it too).
+
+The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
+files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
+in the folder, its mark that the folder is doppeldesk's (the release does not have it); `-Uninstall` removes it
+last, so an uninstall that stops part way, a doppel still running, is finished by running it again. A folder where
+an earlier release's zip was unpacked by hand has no mark: put an empty `.doppeldesk` in it (`New-Item
+<folder>\.doppeldesk`), or empty it, before running the script for it. A folder you keep a downloaded `doppel.exe` in
+(with its `.sha256`) is not one to install into: install to another folder (the default one), or run that
+`doppel.exe` from where it is, as above. These rules guard against mistakes such as a wrong
+`-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
+
+For other MCP clients see [Other clients](#other-clients) (under **Tools**, **Build**, **Other clients** below).
+
+</details>
+
+<details>
+<summary><b>Backends</b> — hidden desktop (any edition) or Windows Sandbox (Pro)</summary>
 
 | Windows edition | Backend | What it is |
 |---|---|---|
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (the guest, built into `doppel.exe`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
-## What it does and does not do
+Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on Windows 11 Pro and Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; not in S mode.
+
+### Launching apps on the hidden desktop
+
+The hidden desktop shares your session, so a program that is already running on your desktop takes over new
+windows: start Edge while your own Edge is open and the window appears on your screen, not the agent's. Give
+browsers and Electron apps their own empty profile folder, which makes them a separate instance:
+
+| App | `launch` args |
+|---|---|
+| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (without `--inprivate` a fresh Edge profile signs itself in with your Windows Microsoft account and syncs your data into it) |
+| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
+| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
+| Other Electron apps (Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (signed out: the new profile has none of your logins) |
+
+Explorer and Office cannot be separated this way; use the Sandbox backend for them.
+
+To make the hidden desktop the default where Windows Sandbox is available too (so the agent can use your installed
+programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:
+`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, with the full path of the
+doppel.exe you use; registered already, as `install.ps1 -Claude` does, run `claude mcp remove -s user doppeldesk`
+first). `sandbox` and `auto` (the default) also work;
+an explicit `backend` in `session_start` wins. The hidden desktop is not a security boundary: what the agent does there
+happens to your real files.
+
+The hidden desktop also shares your clipboard (it is in your window station): when the agent copies, what you had
+copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get`,
+`clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
+with `key`) refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
+environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, after
+`claude mcp remove -s user doppeldesk` when it is registered already; to set both, give each `-e`). Windows
+Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. An app's own copy
+and paste (its menus or buttons) cannot be stopped this way; use the Sandbox when that matters. Input you send
+yourself from `doppel view` is not filtered: it is your clipboard. A fresh profile may go online
+on first start (VS Code installs its chat extension). None of this applies to Windows Sandbox, which is a separate
+machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing reaches your desktop.
+
+</details>
+
+<details>
+<summary><b>What it does and does not do</b> — no telemetry, no code injection, not a security boundary</summary>
 
 - **No telemetry.** doppeldesk has no network code and no HTTP library, and reports nothing (no telemetry, no
   update check). It talks to its MCP client over stdin/stdout, and to its helper on the agent desktop through files
@@ -54,10 +191,13 @@ Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`sc
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys, and a game that draws with OpenGL may come out
   black in screenshots (seen with one); dragging something from one window into another (OLE drag and drop);
-  Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro only,
-  not yet on Windows Home.
+  Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro and
+  Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; not in S mode.
 
-## Watching the agent
+</details>
+
+<details>
+<summary><b>Watching the agent</b> — the viewer, the tray, taking control</summary>
 
 ```
 doppel watch
@@ -154,42 +294,12 @@ The window and the tray speak English or Korean: Korean when Windows shows its o
 other language, unless another is chosen under Language in the tray's menu (kept in HKCU\Software\doppeldesk, `Language`). A window already open
 keeps its language until it is opened again.
 
-## Launching apps on the hidden desktop
+</details>
 
-The hidden desktop shares your session, so a program that is already running on your desktop takes over new
-windows: start Edge while your own Edge is open and the window appears on your screen, not the agent's. Give
-browsers and Electron apps their own empty profile folder, which makes them a separate instance:
+<details>
+<summary><b>Tools</b>, <b>Build</b>, <b>Other clients</b></summary>
 
-| App | `launch` args |
-|---|---|
-| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (without `--inprivate` a fresh Edge profile signs itself in with your Windows Microsoft account and syncs your data into it) |
-| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
-| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
-| Other Electron apps (Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (signed out: the new profile has none of your logins) |
-
-Explorer and Office cannot be separated this way; use the Sandbox backend for them.
-
-To make the hidden desktop the default where Windows Sandbox is available too (so the agent can use your installed
-programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:
-`claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, with the full path of the
-doppel.exe you use; registered already, as `install.ps1 -Claude` does, run `claude mcp remove -s user doppeldesk`
-first). `sandbox` and `auto` (the default) also work;
-an explicit `backend` in `session_start` wins. The hidden desktop is not a security boundary: what the agent does there
-happens to your real files.
-
-The hidden desktop also shares your clipboard (it is in your window station): when the agent copies, what you had
-copied is replaced, and when it pastes, your clipboard goes into its app. For the same reason `clipboard_get`,
-`clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
-with `key`) refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
-environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, after
-`claude mcp remove -s user doppeldesk` when it is registered already; to set both, give each `-e`). Windows
-Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. An app's own copy
-and paste (its menus or buttons) cannot be stopped this way; use the Sandbox when that matters. Input you send
-yourself from `doppel view` is not filtered: it is your clipboard. A fresh profile may go online
-on first start (VS Code installs its chat extension). None of this applies to Windows Sandbox, which is a separate
-machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing reaches your desktop.
-
-## v1 tools
+### v1 tools
 
 `session_start`, `session_stop`, `screenshot`, `click` (at a point, or by `ref` from `ui_tree`), `set_value`, `type_text`, `key`, `scroll`, `drag`, `launch`, `list_windows`, `window`, `ui_tree`, `wait_for`, `batch`, `clipboard_get`, `clipboard_set`, `hand_off`
 
@@ -203,7 +313,7 @@ is hidden is a password box's value itself and what is typed. An app that puts t
 about itself (a control's name, automation id or help text, its window's title) is not covered: those are told as
 they are (in replies, in `doppel watch`'s log and in the list of minimized windows).
 
-## Layout
+### Layout
 
 ```
 crates/doppel         MCP server (stdio) + CLI       -> doppel.exe
@@ -223,54 +333,7 @@ scripts/soak.py          N mixed actions, watching for leaks
 scripts/install_test.ps1 install.ps1: its PATH editing, and an install from a release's doppel.exe (nothing of yours touched)
 ```
 
-## Install
-
-In PowerShell, as yourself (no administrator rights):
-
-```
-irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1 | iex
-```
-
-It downloads the latest release's `doppel.exe` and its `.sha256` from GitHub, stops if the two do not agree, copies
-it to `%LOCALAPPDATA%\Programs\doppeldesk` and adds that folder to your PATH. To also register it with Claude Code or
-Codex and install the agent skill, run it with switches:
-
-```
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Y-Seungmin/doppeldesk/main/install.ps1))) -Claude -Codex -Skill
-```
-
-`-Version <version>` picks a release (one up to 0.2.1 is a zip: download it from its release page and unpack it),
-`-Exe <file>` installs a `doppel.exe` already downloaded (its `.sha256` beside it), and
-`-Uninstall` removes the folder and the PATH entry (an agent registration is removed with `claude mcp remove -s user
-doppeldesk`, and `-s local` in a project's folder where it was registered for that project, or `codex mcp remove
-doppeldesk`). `-Skill` puts the skill where Claude Code reads it
-(`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
-that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
-once restarted. doppeldesk's tray and window viewers that run from the folder are closed first, as by their own Quit
-or close button (the tray is started again after an install); one that does not close within 5 seconds stops the run
-before the folder is touched. `-Uninstall` closes nothing and removes nothing while an agent's MCP server runs from the
-folder: close the agents that use doppeldesk first. Over 0.2.1, whose helper was a file of its own beside it (`doppel-guest.exe`, moved aside and then
-removed, with its other files), an agent still running 0.2.1 starts no new session until it is restarted.
-
-Or run the release's `doppel.exe` from wherever you keep it, with no install: double-click it for the tray and the
-viewer. In PowerShell in its folder (not on PATH: with `.\`), `.\doppel.exe register` prints the commands that
-register it with Claude Code where it is; run them. For Codex: `codex mcp add doppeldesk -- "<the full path of
-doppel.exe>" mcp`. Keep doppel.exe in a folder whose path has no `&`, `%` or `^`: an agent's command installed with
-npm (claude or codex) is a .cmd, which reads the path it is given again. An agent names the exe by its path: after
-moving it, register it again. `.\doppel.exe
-licenses` prints the licences of what is built into it (the release has THIRD-PARTY-NOTICES.txt beside it too).
-
-The folder is used only when it is new, empty, or an install of doppeldesk holding nothing else: a folder with other
-files in it, or a link (junction, symbolic link) in it, is not touched. The install leaves an empty file `.doppeldesk`
-in the folder, its mark that the folder is doppeldesk's (the release does not have it); `-Uninstall` removes it
-last, so an uninstall that stops part way, a doppel still running, is finished by running it again. A folder where
-an earlier release's zip was unpacked by hand has no mark: put an empty `.doppeldesk` in it (`New-Item
-<folder>\.doppeldesk`), or empty it, before running the script for it. A folder you keep a downloaded `doppel.exe` in
-(with its `.sha256`) is not one to install into: install to another folder (the default one), or run that
-`doppel.exe` from where it is, as above. These rules guard against mistakes such as a wrong
-`-Dir`. It does not guard against another program running as you that changes the folder while the script runs.
-
-## Build
+### Build
 
 Needs Rust (stable, MSVC target) and Visual Studio Build Tools.
 
@@ -368,6 +431,8 @@ python scripts/package.py
 GitHub Actions (`.github/workflows/build.yml`) runs clippy, the unit tests and the same packaging on every push and
 pull request and keeps them as an artifact. Pushing a tag `v<version>` that matches `Cargo.toml` publishes a GitHub
 release with doppel.exe, its `.sha256` and THIRD-PARTY-NOTICES.txt.
+
+</details>
 
 ## License
 
