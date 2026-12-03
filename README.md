@@ -19,7 +19,7 @@ English · [한국어](https://github.com/Y-Seungmin/doppeldesk/blob/main/README
 <td width="33%" valign="top">
 <img src=".github/readme/card2-own.jpg" width="100%" alt="">
 <h3>Its own desktop</h3>
-Agents open and drive real Windows apps on a hidden desktop. Nothing moves on yours: no stolen cursor, no windows popping up.
+Agents open and drive real Windows apps on a hidden desktop. Nothing moves on yours: no stolen cursor. Browsers and Electron apps run with a profile of their own.
 </td>
 <td width="33%" valign="top">
 <img src=".github/readme/card2-control.jpg" width="100%" alt="">
@@ -29,7 +29,7 @@ Watch it live and press <kbd>Ctrl</kbd>+<kbd>]</kbd> to drive it yourself. The a
 <td width="33%" valign="top">
 <img src=".github/readme/card2-asks.jpg" width="100%" alt="">
 <h3>Asks before secrets</h3>
-At a password box the agent stops and hands that step to you. Password boxes are never read back to it.
+At a password box the agent (told by doppeldesk's skill) stops and hands that step to you. A password box's value is never read back to it.
 </td>
 </tr>
 </table>

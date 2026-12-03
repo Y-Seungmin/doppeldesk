@@ -19,7 +19,7 @@
 <td width="33%" valign="top">
 <img src=".github/readme/card2-own.jpg" width="100%" alt="">
 <h3>자기만의 데스크탑</h3>
-에이전트는 숨은 데스크탑에서 실제 Windows 앱을 열고 조작합니다. 사용자의 데스크탑에서는 아무것도 움직이지 않습니다: 커서를 뺏지 않고, 창이 튀어나오지 않습니다.
+에이전트는 숨은 데스크탑에서 실제 Windows 앱을 열고 조작합니다. 사용자의 데스크탑에서는 아무것도 움직이지 않습니다: 커서를 뺏지 않습니다. 브라우저와 Electron 앱은 따로 자기 프로필로 돕니다.
 </td>
 <td width="33%" valign="top">
 <img src=".github/readme/card2-control.jpg" width="100%" alt="">
@@ -29,7 +29,7 @@
 <td width="33%" valign="top">
 <img src=".github/readme/card2-asks.jpg" width="100%" alt="">
 <h3>암호 앞에서는 묻기</h3>
-암호 칸에서 에이전트는 멈추고 그 단계를 사용자에게 넘깁니다. 암호 칸의 값은 에이전트에게 절대 알리지 않습니다.
+암호 칸에서 에이전트는 (doppeldesk 스킬이 시키는 대로) 멈추고 그 단계를 사용자에게 넘깁니다. 암호 칸의 값은 에이전트에게 절대 알리지 않습니다.
 </td>
 </tr>
 </table>
