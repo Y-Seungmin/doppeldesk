@@ -119,7 +119,7 @@ PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 �
 | Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel.exe`에 들어 있는 게스트)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
 | Home (또는 `backend: "hidden"`) | 숨은 데스크탑 | 사용자 세션 안의 두 번째 데스크탑 객체(`CreateDesktop`)로, 약 0.1초면 준비됩니다. 스크린샷은 `PrintWindow`로 합성하고, 입력은 창 메시지로 들어가며 실제 마우스나 키보드는 쓰지 않습니다. 클릭은 웹/Electron과 표준 Win32 컨트롤에서 동작하고, 실제 커서를 읽는 앱(Tk, 게임)에서는 동작하지 않습니다. 층(layered) 오버레이 창의 비치는 부분도 거기서는 클릭을 받습니다. 주 모니터만 됩니다. 보안 경계가 아닙니다: 프로그램은 사용자 권한으로 돕니다. 사용자 데스크탑에 이미 열려 있는 프로그램(같은 프로필의 브라우저)은 창을 거기에 열 수 있습니다. 그 위에서 시작한 것은 모두 job object에 들어가서 세션과 함께 끝납니다. |
 
-상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro와 Windows 10 Education 22H2에서 시험했습니다. Windows Home이 쓰는 숨은 데스크탑은 Sandbox를 끈 Windows 10에서 확인했습니다. S 모드에서는 돌지 않습니다.
+상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro에서 시험했습니다. Windows 10 Education 22H2(19045)에서는 Windows Sandbox를 끈 숨은 데스크탑(Windows Home이 쓰는 백엔드)에서 Edge, 스크린샷, UI 트리, `doppel watch`, 트레이 메뉴와 끝내기, Ctrl+], Microsoft 한국어 IME의 한글 조합과 한자 변환, 돌려주기, 화면 배율 100%와 125%, SmartScreen 경고를 확인했습니다. Windows Home 자체에서는 아직 안 해 봤고, S 모드에서는 돌지 않습니다.
 
 ### 숨은 데스크탑에서 앱 실행하기
 
@@ -174,19 +174,25 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
   스킬 파일뿐입니다. Windows Sandbox는 Windows 기능으로 한 번 켜야 하고 그때 관리자가 필요합니다. 숨은 데스크탑은
   아무것도 필요 없습니다.
 - **보안 경계가 아님.** 숨은 데스크탑에서 에이전트의 프로그램은 사용자의 파일과 네트워크를 가진 사용자 권한으로 돕니다.
-  Windows Sandbox는 별도의 기계이고 쓰고 나면 버려집니다.
+  Windows Sandbox는 별도의 기계이고 쓰고 나면 버려집니다. `launch`는 cmd와 PowerShell도 인자에 명령을 넣어 띄웁니다:
+  에이전트에서 doppeldesk 도구를 통째로 허용하면 에이전트의 셸 명령 승인을 거치지 않고 명령을 돌릴 수 있으니,
+  `launch`를 허용하는 것은 셸을 허용하는 것과 같습니다. 처음에는 도구를 하나씩 승인하거나, 숨은 데스크탑 대신
+  Windows Sandbox를 쓰세요. 암호 칸 앞에서 멈추고 사용자에게 넘기는 것은 doppeldesk 스킬이 에이전트에게 시키는
+  일이고, 도구가 강제하지는 않습니다. 암호 칸의 값은 그 프로그램이 암호 칸이라고 알릴 때만(UI Automation의
+  IsPassword, 또는 Win32 입력칸의 ES_PASSWORD 스타일) 숨겨집니다(v1 도구 참고).
 - **서명 안 됨.** `doppel.exe`를 처음 실행할 때 Windows SmartScreen이 경고할 수 있습니다("Windows의 PC 보호": 추가
   정보, 실행). 받은 파일을 확인하려면 그 해시를 릴리스의 `.sha256` 파일 첫 칸과 비교하세요(소문자로 되어 있고,
   PowerShell의 `-eq`는 대소문자를 가리지 않음). exe 경로가 `$z`에 있으면
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]`이 맞는 파일에서
-  `True`를 냅니다(`install.ps1`은 이것을 스스로 확인합니다). 이 저장소가 공개된 동안 만든 릴리스에는 GitHub 빌드 출처
-  증명(attestation)도 붙어서, doppel.exe가 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
+  `True`를 냅니다(`install.ps1`은 이것을 스스로 확인합니다). 0.3.0부터의 릴리스(이 저장소가 공개된 동안 만든 것)에는
+  GitHub 빌드 출처 증명(attestation)도 붙어서, doppel.exe가 이 저장소의 워크플로로 만들어졌음을 알려 줍니다:
   `gh attestation verify <doppel.exe> -R Y-Seungmin/doppeldesk`.
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스나 키보드를 읽는 프로그램(게임, Tk, 일부 직접 그리는 프로그램)은
   에이전트의 클릭과 키를 무시할 수 있고, OpenGL로 그리는 게임은 스크린샷에 검게 나올 수 있습니다(하나에서 봄). 한
   창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
-  PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro와 Windows 10 Education
-  22H2에서 해 봤고, Windows Home이 쓰는 숨은 데스크탑은 Sandbox를 끈 Windows 10에서 확인했습니다. S 모드에서는 돌지 않습니다.
+  PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서 해 봤고, Windows 10
+  Education 22H2에서는 백엔드의 상태 문단에 적은 것만 확인했습니다. Windows Home 자체에서는 아직 안 해 봤고, S 모드에서는
+  돌지 않습니다.
 
 </details>
 

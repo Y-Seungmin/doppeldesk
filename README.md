@@ -123,7 +123,7 @@ For other MCP clients see [Other clients](#other-clients) (under **Tools**, **Bu
 | Pro / Enterprise / Education | Windows Sandbox | Throwaway VM. A helper (the guest, built into `doppel.exe`) runs inside it and talks to the host through a mapped folder. |
 | Home (or `backend: "hidden"`) | Hidden desktop | A second desktop object (`CreateDesktop`) in your session, ready in about 0.1 s. Screenshots are composed from `PrintWindow`; input is window messages, never the real mouse or keyboard. Clicks work for web/Electron and standard Win32 controls, not for apps that read the real cursor (Tk, games); a see-through part of a layered overlay window still takes clicks there. Primary monitor only. Not a security boundary: programs run as you. A program already open on your desktop (a browser with the same profile) may open its window there. Everything started on it is in a job object and dies with the session. |
 
-Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on Windows 11 Pro and Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; it does not run in S mode.
+Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`), the two clipboard tools only as far as their refusal there (they would share your clipboard, see below); on Windows Sandbox the first ten were (`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), and the rest have not all been run there. Tested on Windows 11 Pro. On Windows 10 Education 22H2 (19045), on the hidden desktop with Windows Sandbox off (the backend Windows Home gets), these were checked: Edge, screenshots, the UI tree, `doppel watch`, the tray's menu and Quit, Ctrl+], Microsoft's Korean IME with Hanja, handing back, 100 % and 125 % display scaling, and SmartScreen's warning. Windows Home itself has not been tried yet; it does not run in S mode.
 
 ### Launching apps on the hidden desktop
 
@@ -179,19 +179,25 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
   `doppel skill install`, the skill file in your agent's skills folder. Windows Sandbox has to be turned on once as
   a Windows feature, which needs an administrator; the hidden desktop needs nothing.
 - **Not a security boundary.** On the hidden desktop the agent's programs run as you, with your files and your
-  network. Windows Sandbox is a separate machine that is thrown away.
+  network. Windows Sandbox is a separate machine that is thrown away. `launch` starts cmd and PowerShell too, with
+  a command in their arguments: allowing all of doppeldesk's tools in your agent lets it run commands without your
+  agent's approval of shell commands, so allowing `launch` is allowing a shell. At first approve its tools one at a
+  time, or use Windows Sandbox rather than the hidden desktop. Stopping at a password box to hand it to you is
+  what doppeldesk's skill tells the agent to do; no tool enforces it. A password box's value is hidden only when
+  its program says it is one (UI Automation's IsPassword, or a Win32 edit box's ES_PASSWORD style; see v1 tools).
 - **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More
   info, Run anyway). To check what you downloaded, compare its hash with the first field of the release's
   `.sha256` file (it is in lower case; PowerShell's `-eq` does not mind). With the exe's path in `$z`,
   `(Get-FileHash -LiteralPath $z).Hash -eq (Get-Content -LiteralPath "$z.sha256").Split(' ')[0]` says `True` for
-  the right file (`install.ps1` checks this itself). Releases made while this repository is public also carry a
-  GitHub build provenance attestation, which says doppel.exe was built by this repository's workflow:
+  the right file (`install.ps1` checks this itself). Releases from 0.3.0 on (made while this repository is public)
+  also carry a GitHub build provenance attestation, which says doppel.exe was built by this repository's workflow:
   `gh attestation verify <doppel.exe> -R Y-Seungmin/doppeldesk`.
 - **What does not work on the hidden desktop:** programs that read the real mouse or keyboard (games, Tk, some
   custom-drawn programs) may ignore the agent's clicks and keys, and a game that draws with OpenGL may come out
   black in screenshots (seen with one); dragging something from one window into another (OLE drag and drop);
-  Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro and
-  Windows 10 Education 22H2; the hidden desktop that Windows Home uses was checked on Windows 10 with Sandbox off; it does not run in S mode.
+  Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro, and
+  on Windows 10 Education 22H2 for what the Status paragraph under Backends lists; not yet on Windows Home itself.
+  It does not run in S mode.
 
 </details>
 
