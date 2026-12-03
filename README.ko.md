@@ -119,7 +119,7 @@ PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 �
 | Pro / Enterprise / Education | Windows Sandbox | 쓰고 버리는 VM. 그 안에서 도우미(`doppel.exe`에 들어 있는 게스트)가 돌고, 연결된 폴더로 호스트와 주고받습니다. |
 | Home (또는 `backend: "hidden"`) | 숨은 데스크탑 | 사용자 세션 안의 두 번째 데스크탑 객체(`CreateDesktop`)로, 약 0.1초면 준비됩니다. 스크린샷은 `PrintWindow`로 합성하고, 입력은 창 메시지로 들어가며 실제 마우스나 키보드는 쓰지 않습니다. 클릭은 웹/Electron과 표준 Win32 컨트롤에서 동작하고, 실제 커서를 읽는 앱(Tk, 게임)에서는 동작하지 않습니다. 층(layered) 오버레이 창의 비치는 부분도 거기서는 클릭을 받습니다. 주 모니터만 됩니다. 보안 경계가 아닙니다: 프로그램은 사용자 권한으로 돕니다. 사용자 데스크탑에 이미 열려 있는 프로그램(같은 프로필의 브라우저)은 창을 거기에 열 수 있습니다. 그 위에서 시작한 것은 모두 job object에 들어가서 세션과 함께 끝납니다. |
 
-상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro에서 시험했습니다. Windows 10 Education 22H2(19045)에서는 Windows Sandbox를 끈 숨은 데스크탑(Windows Home이 쓰는 백엔드)에서 Edge, 스크린샷, UI 트리, `doppel watch`, 트레이 메뉴와 끝내기, Ctrl+], Microsoft 한국어 IME의 한글 조합과 한자 변환, 돌려주기, 화면 배율 100%와 125%, SmartScreen 경고를 확인했습니다. Windows Home 자체에서는 아직 안 해 봤고, S 모드에서는 돌지 않습니다.
+상태: **초기**. 숨은 데스크탑에서 v1 도구 18개를 처음부터 끝까지 돌려 봅니다(`scripts/mcp_tools.py hidden`, `scripts/mcp_batch.py`, `scripts/handoff.py`). 클립보드 도구 둘은 거기서 거절되는 데까지만 봅니다(사용자의 클립보드를 같이 쓰게 되므로, 아래 참고). Windows Sandbox에서는 처음 열 개를 돌려 봤고(`scripts/mcp_sandbox.py`, `scripts/mcp_tools.py`), 나머지는 거기서 다 돌려 보지는 않았습니다. Windows 11 Pro에서 시험했습니다. Windows 10 Education 22H2(19045)에서는 Windows Sandbox를 끈 숨은 데스크탑(Windows Home이 쓰는 백엔드)에서 Edge, 스크린샷, UI 트리, `doppel watch`, 트레이 메뉴와 끝내기, Ctrl+], Microsoft 한국어 IME의 한글 조합과 한자 변환, 돌려주기, 화면 배율 100%와 125%, SmartScreen 경고를 확인했습니다. Windows 11 Home 25H2(26200, ARM64 프로세서)에서는 x64 doppel.exe가 Windows의 x64 에뮬레이션으로 돌고, Home에는 Windows Sandbox가 없어 숨은 데스크탑에서 세션 시작과 끝내기(남는 것 없음), Edge, 창 기다리기, 스크린샷, 창 목록, UI 트리, Ctrl+]로 넘겨받기, Microsoft 한국어 IME의 한글 입력, 돌려주기, 화면 배율 125%를 확인했습니다. S 모드에서는 돌지 않습니다.
 
 ### 숨은 데스크탑에서 앱 실행하기
 
@@ -191,8 +191,8 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
   에이전트의 클릭과 키를 무시할 수 있고, OpenGL로 그리는 게임은 스크린샷에 검게 나올 수 있습니다(하나에서 봄). 한
   창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
   PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서 해 봤고, Windows 10
-  Education 22H2에서는 백엔드의 상태 문단에 적은 것만 확인했습니다. Windows Home 자체에서는 아직 안 해 봤고, S 모드에서는
-  돌지 않습니다.
+  Education 22H2와 Windows 11 Home 25H2(ARM64)에서는 백엔드의 상태 문단에 적은 것만 확인했습니다. S 모드에서는 돌지
+  않습니다.
 
 </details>
 
