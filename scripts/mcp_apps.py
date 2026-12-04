@@ -168,18 +168,23 @@ def session_dir(c):
     return os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid))
 
 
+def holding(text):
+    """A PowerShell -like pattern for "has `text` in it", `text` taken as it is (a [ ] or * in a path is no wildcard)."""
+    return "('*' + [WildcardPattern]::Escape('%s') + '*')" % text.replace("'", "''")
+
+
 def leftovers(c):
     """Processes still running from either throwaway profile: VS Code's, or one in the session's folder."""
-    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.CommandLine -like '*%s*' -or "
-          "$_.CommandLine -like '*%s*') } | Select-Object -ExpandProperty ProcessId" % (WORK, session_dir(c)))
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.CommandLine -like %s -or "
+          "$_.CommandLine -like %s) } | Select-Object -ExpandProperty ProcessId" % (holding(WORK), holding(session_dir(c))))
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="mbcs", errors="replace").stdout
     return [l for l in out.split() if l.isdigit()]
 
 
 def command_lines(needle):
     """The command lines of the processes whose command line has `needle` in it (Edge's own, not its helpers')."""
-    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*%s*' -and "
-          "$_.CommandLine -notlike '*--type=*' } | Select-Object -ExpandProperty CommandLine" % needle)
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like %s -and "
+          "$_.CommandLine -notlike '*--type=*' } | Select-Object -ExpandProperty CommandLine" % holding(needle))
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="mbcs", errors="replace").stdout
     return [l for l in out.splitlines() if l.strip()]
 

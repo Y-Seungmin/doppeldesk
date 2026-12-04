@@ -57,14 +57,16 @@ def changed_share(a, b, w):
 
 
 def titles_on_my_desktop():
-    """Window titles on the desktop this script runs on (the user's own one)."""
-    user32, out = ctypes.windll.user32, []
+    """Window titles on the desktop this script runs on (the user's own one). Raises when they could not be listed:
+    an empty list would read as "nothing leaked"."""
+    user32, out = ctypes.WinDLL("user32", use_last_error=True), []
     def cb(h, _):
         n = user32.GetWindowTextLengthW(h)
         if n:
             buf = ctypes.create_unicode_buffer(n + 1); user32.GetWindowTextW(h, buf, n + 1); out.append(buf.value)
         return True
-    user32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0)
+    if not user32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(cb), 0):
+        raise ctypes.WinError(ctypes.get_last_error())
     return out
 
 
@@ -180,15 +182,17 @@ def main():
             print("copy/paste keys refused, ctrl+end works:", bool(blocked)); ok &= bool(blocked)
             # A server as the user has it by default (this one allows shells for the form) refuses them there.
             d = Client("no-shells", shells=False)
-            d.call("session_start", backend="hidden", network=False)
-            r, _ = d.call("launch", command="cmd.exe", args=["/k", "title dd refused"])
-            refused = r.get("isError") and "DOPPEL_ALLOW_SHELL=1" in r["content"][0]["text"]
-            # Looked for while the session is still there (session_stop would close a window it had started).
-            time.sleep(1)
-            listed = windows(d, strict=True)
-            started = ["(list_windows failed)"] if listed is None else [w["title"] for w in listed if "dd refused" in w["title"]]
-            leaked = [t for t in titles_on_my_desktop() if "dd refused" in t]
-            d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
+            try:
+                d.call("session_start", backend="hidden", network=False)
+                r, _ = d.call("launch", command="cmd.exe", args=["/k", "title dd refused"])
+                refused = r.get("isError") and "DOPPEL_ALLOW_SHELL=1" in r["content"][0]["text"]
+                # Looked for while the session is still there (session_stop would close a window it had started).
+                time.sleep(1)
+                listed = windows(d, strict=True)
+                started = ["(list_windows failed)"] if listed is None else [w["title"] for w in listed if "dd refused" in w["title"]]
+                leaked = [t for t in titles_on_my_desktop() if "dd refused" in t]
+            finally:
+                d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
             print("launch refuses a shell unless allowed:", bool(refused), started, leaked); ok &= bool(refused) and not started and not leaked
         # Refs from ui_tree: set_value writes the text box without keys, a click by ref invokes the button, and a ref
         # from a snapshot more than 4 ui_tree calls old is refused.

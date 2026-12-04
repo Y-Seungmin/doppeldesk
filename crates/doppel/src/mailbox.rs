@@ -234,10 +234,32 @@ pub fn write_in_place(path: &Path, raw: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// A test's folder in %TEMP%, removed when the test ends, also when it fails (a panic unwinds through it).
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("doppel-{name}-{}", std::process::id())))
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn replies_must_match_the_request_and_preserve_guest_errors() {
-        let dir = std::env::temp_dir().join(format!("doppel-reply-seq-{}", std::process::id()));
-        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let dir = TempDir::new("reply-seq");
+        let mut mb = Mailbox::create(dir.to_path_buf()).unwrap();
         for (seq, raw, expected) in [
             (1, r#"{"seq":2,"ok":true}"#, "reply 2 does not match request 1"),
             (2, r#"{"seq":1,"ok":true}"#, "reply 1 does not match request 2"),
@@ -250,19 +272,17 @@ mod tests {
             assert_eq!(result.unwrap_err(), expected);
             assert!(!path.exists(), "consumed reply {seq}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn an_expired_deadline_leaves_the_inbox_untouched() {
-        let dir = std::env::temp_dir().join(format!("doppel-expired-{}", std::process::id()));
-        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let dir = TempDir::new("expired");
+        let mut mb = Mailbox::create(dir.to_path_buf()).unwrap();
         let inbox = dir.join(INBOX_NAME);
         let before = std::fs::read(&inbox).unwrap();
         let result = mb.request(Action::TypeText { text: "too late".into() }, Instant::now()).await;
         assert!(result.unwrap_err().contains("before the request was sent"));
         assert_eq!(std::fs::read(inbox).unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -305,8 +325,8 @@ mod tests {
     #[test]
     fn a_mailbox_that_is_gone_blanks_nothing_any_more() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("doppel-gone-{}", std::process::id()));
-        let old = Mailbox::create(dir.clone()).unwrap();
+        let dir = TempDir::new("gone");
+        let old = Mailbox::create(dir.to_path_buf()).unwrap();
         let inbox = dir.join(INBOX_NAME);
         *old.current.lock().unwrap() = 3;
         let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&inbox).unwrap();
@@ -317,15 +337,14 @@ mod tests {
         std::fs::write(&inbox, &first).unwrap();
         tries.unwrap().join().unwrap();
         assert!(std::fs::read_to_string(&inbox).unwrap().contains("ctrl+end"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a request carried is out of the inbox also when its reply is not one. Not when none came in time:
     /// the guest may not have read it yet (see `request`).
     #[tokio::test]
     async fn a_request_with_a_bad_reply_is_blanked_too() {
-        let dir = std::env::temp_dir().join(format!("doppel-noreply-{}", std::process::id()));
-        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let dir = TempDir::new("noreply");
+        let mut mb = Mailbox::create(dir.to_path_buf()).unwrap();
         let secret = || Action::SetValue { target: "@1.1".into(), value: "hunter2".into() };
         let inbox = || std::fs::read_to_string(dir.join(INBOX_NAME)).unwrap();
         std::fs::write(dir.join(response_name(1)), "not a reply").unwrap();
@@ -336,15 +355,14 @@ mod tests {
         assert!(e.starts_with("no reply"), "{e}");
         assert!(inbox().contains(r#""seq":2"#) && inbox().contains(r#""action":"set_value""#), "{}", inbox());
         // No take_notes here: the notes are the whole process's, and another test counts its own.
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// No guest: a click times out, its reply shows up afterwards, and the next request turns it into a note.
     #[tokio::test]
     async fn a_late_reply_becomes_a_note_on_the_next_call() {
         let _notes = NOTE_TEST_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("doppel-late-{}", std::process::id()));
-        let mut mb = Mailbox::create(dir.clone()).unwrap();
+        let dir = TempDir::new("late");
+        let mut mb = Mailbox::create(dir.to_path_buf()).unwrap();
         let click = Action::Click { x: 1, y: 2, button: doppel_proto::Button::Left, double: false, second: false };
         let e = mb.request(click, Instant::now() + Duration::from_millis(30)).await.unwrap_err();
         assert!(e.starts_with("no reply") && e.contains("click may still happen"), "{e}");
@@ -363,6 +381,5 @@ mod tests {
         std::fs::write(dir.join(response_name(4)), r#"{"seq":4,"ok":true}"#).unwrap();
         let _ = mb.request(Action::ListWindows, Instant::now() + Duration::from_millis(30)).await;
         assert!(take_notes().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -186,6 +186,11 @@ fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, St
     let given = |args: &[String], switch: &str| args.iter().any(|a| switch_name(a).as_deref() == Some(switch));
     let (mut added, mut wrong) = (Added::default(), Vec::new());
     if name == "firefox" {
+        // With -osint the whole line must be `-osint [flags] -url <url>`, else Firefox ends at once (exit 127, Mozilla's
+        // EnsureCommandlineSafe): no -profile can go with it, and the pid would say it started.
+        if given(args, "osint") {
+            return Err(format!("{name} is not started on the hidden desktop as it is asked: -osint (how Windows hands {name} a link) allows no other argument, and here {name} needs one, -profile with a folder of its own, so it would end at once. Give the address alone instead ([\"<url>\"])."));
+        }
         // Firefox takes no lone `--` (Mozilla's CheckArg reads every argument): a profile switch anywhere is given, and judged.
         if !given(args, "profile") {
             let folder = profiles.join(name);
@@ -219,8 +224,10 @@ fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, St
     if wrong.is_empty() {
         return Ok(added);
     }
+    // Firefox's switch and its folder are two arguments, and Firefox has no lone `--`.
+    let how = if name == "firefox" { "as these two arguments" } else { "as one argument before any lone --" };
     Err(format!(
-        "{name} is not started on the hidden desktop as it is asked: {} is given in a spelling, more than once, empty or with a quote, and programs differ in which of those they take. Leave it out to have a profile folder of this session's own (new and empty, removed when the session ends), or give it once, written exactly so, as one argument before any lone -- (a new, empty folder as a full path; no quotes; %TEMP% and other variables are not expanded). Without a profile folder of its own {name} would run with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends)",
+        "{name} is not started on the hidden desktop as it is asked: {} is given in a spelling, more than once, empty or with a quote, and programs differ in which of those they take. Leave it out to have a profile folder of this session's own (new and empty, removed when the session ends), or give it once, written exactly so, {how} (a new, empty folder as a full path; no quotes; %TEMP% and other variables are not expanded). Without a profile folder of its own {name} would run with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends)",
         wrong.join(" and ")
     ))
 }
@@ -761,8 +768,16 @@ mod tests {
             &["-profile", "", "-profile", r"C:\t\p"], &["-profile", "/private-window"], &["/profile", r"C:\t\p"], &["-profile", r"C:\t\a", "-profile", r"C:\t\b"],
             &["-profile", r"C:\t\a", "--", "-profile", r"C:\t\b"]]
         {
-            assert!(on_hidden("firefox", &s(bad)).unwrap_err().contains("\"-profile\", \"<folder>\""), "{bad:?}");
+            let e = on_hidden("firefox", &s(bad)).unwrap_err();
+            assert!(e.contains("\"-profile\", \"<folder>\"") && e.contains("as these two arguments") && !e.contains("lone --"), "{bad:?}: {e}");
         }
+        assert!(on_hidden("chrome", &s(&["--user-data-dir="])).unwrap_err().contains("as one argument before any lone --"));
+        // Windows' form for a link (-osint -url <url>) takes no -profile: Firefox would end at once, so it is refused,
+        // also with a -profile given.
+        for osint in [&["-osint", "-url", "https://example.com"][..], &["-profile", r"C:\t\p", "-osint", "-url", "https://example.com"], &["/OSINT", "-url", "x"]] {
+            assert!(on_hidden("firefox", &s(osint)).unwrap_err().contains("Give the address alone"), "{osint:?}");
+        }
+        assert_eq!(on_hidden_adds("firefox", &s(&["https://example.com"])), Ok(vec!["-profile".into(), home("firefox")]));
         // VS Code Insiders' command-line wrapper.
         let insiders = on_hidden_adds(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).unwrap();
         assert_eq!(insiders[0], format!("--user-data-dir={}", home("code-insiders")));

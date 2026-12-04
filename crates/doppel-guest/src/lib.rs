@@ -570,10 +570,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
             // guest runs for one session. Numbered: a folder an earlier session of this server left (a program still
             // held a file in it when it ended) is not used again.
             static PROFILES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-            let profiles = PROFILES.get_or_init(|| {
-                let all = dir.parent().unwrap_or(dir).join("profiles");
-                (1u32..).map(|n| all.join(n.to_string())).find(|p| !p.exists()).unwrap_or(all)
-            });
+            let profiles = PROFILES.get_or_init(|| profiles_dir(dir.parent().unwrap_or(dir)));
             launch::launch(&command, &args, !hidden, profiles).map(|(pid, added)| {
                 res.data.insert("pid".into(), pid.into());
                 if !added.args.is_empty() {
@@ -647,6 +644,13 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         }
     }
     res
+}
+
+/// The folder for the profiles `launch` makes in the session's folder `session`: `profiles\<n>`, the first number
+/// that is not there yet.
+fn profiles_dir(session: &Path) -> std::path::PathBuf {
+    let all = session.join("profiles");
+    (1u32..).map(|n| all.join(n.to_string())).find(|p| !p.exists()).unwrap_or(all)
 }
 
 /// The host keeps the file open for writing, so open with full sharing.
@@ -731,6 +735,27 @@ mod viewer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_go_into_the_first_numbered_folder_not_there_yet() {
+        /// Removed when the test ends, also when it fails.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let session = Gone(std::env::temp_dir().join(format!("doppel-profiles-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&session.0);
+        let n = |k: &str| session.0.join("profiles").join(k);
+        assert_eq!(profiles_dir(&session.0), n("1"), "none there yet");
+        for k in ["1", "2"] {
+            std::fs::create_dir_all(n(k)).unwrap();
+        }
+        assert_eq!(profiles_dir(&session.0), n("3"), "left by earlier sessions of this server");
+        std::fs::remove_dir_all(n("1")).unwrap();
+        assert_eq!(profiles_dir(&session.0), n("1"), "a number that is free again");
+    }
 
     #[test]
     fn only_a_viewers_click_can_be_a_second_press() {
