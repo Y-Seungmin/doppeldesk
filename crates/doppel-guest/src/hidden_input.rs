@@ -28,6 +28,7 @@ const WM_MOUSEMOVE: u32 = 0x200;
 const WM_MOUSEWHEEL: u32 = 0x20A;
 const BM_CLICK: u32 = 0xF5;
 const WM_GETDLGCODE: u32 = 0x87;
+const WM_GETTEXT: u32 = 0x0D;
 const WM_GETTEXTLENGTH: u32 = 0x0E;
 const DLGC_WANTTAB: usize = 0x2;
 const DLGC_WANTALLKEYS: usize = 0x4;
@@ -230,17 +231,44 @@ fn wants_tab(h: HWND) -> bool {
     r.0 != 0 && code & (DLGC_WANTTAB | DLGC_WANTALLKEYS) != 0
 }
 
-/// The length of the box's text (WM_GETTEXTLENGTH); None when it does not answer at once.
-fn text_length(h: HWND) -> Option<usize> {
+/// A mark of the box's text, its length and a hash, only to tell whether it changed: the text itself (a password,
+/// perhaps) is not kept, shown or written anywhere. A password box gives no text to another program, so it never
+/// changes here. None when the box does not answer at once.
+fn text_mark(h: HWND) -> Option<(usize, u64)> {
+    use std::hash::{Hash, Hasher};
     let mut n = 0usize;
     let r = unsafe { SendMessageTimeoutW(h, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut n)) };
-    (r.0 != 0).then_some(n)
+    if r.0 == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; n + 1];
+    let mut got = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(h, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize), SMTO_ABORTIFHUNG, 200, Some(&mut got))
+    };
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    buf[..got.min(n)].hash(&mut hash);
+    buf.fill(0);
+    (r.0 != 0).then_some((got, hash.finish()))
 }
 
-/// The window with the keyboard focus in the thread of `h`, on this desktop; None when it has none (no last click
-/// or front window in its place, as focus_target takes).
-fn focus_of(h: HWND) -> Option<HWND> {
-    let tid = unsafe { GetWindowThreadProcessId(h, None) };
+/// The box a Tab is posted to, as it was just before: once the Tab is handled it may be gone or busy. Its thread,
+/// and a mark of its text (`text_mark`) when it says it takes Tab (`wants_tab`), else None.
+struct TabFrom {
+    h: HWND,
+    tid: u32,
+    text: Option<(usize, u64)>,
+}
+
+impl TabFrom {
+    fn of(h: HWND) -> Self {
+        TabFrom { h, tid: unsafe { GetWindowThreadProcessId(h, None) }, text: if wants_tab(h) { text_mark(h) } else { None } }
+    }
+}
+
+/// The window with the keyboard focus in thread `tid`, on this desktop; None when it has none (no last click or
+/// front window in its place, as focus_target takes).
+fn focus_in(tid: u32) -> Option<HWND> {
     let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     let ok = tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok();
     (ok && !gti.hwndFocus.is_invalid() && on_this_desktop(gti.hwndFocus)).then_some(gti.hwndFocus)
@@ -250,25 +278,24 @@ fn focus_of(h: HWND) -> Option<HWND> {
 /// the box as it is left moves the focus only after that (300 ms in the check).
 const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
-/// Where the text after a Tab posted to `from` goes: the box the focus moved to, or `from` when the Tab went into it
-/// as text (a box that says it takes Tab, one character longer than the `length` it had). Neither within TAB_WAIT
-/// (the window kept the focus there, a check it failed, or is still busy): an error, and the rest is not typed. It
-/// would go into the box before the Tab, a password into the user box.
-fn after_tab(from: HWND, length: Option<usize>) -> Result<HWND, String> {
-    let keeps = wants_tab(from);
+/// Where the text after a Tab posted to the box `b` goes: the box the focus moved to, or the same box when the Tab
+/// went into it (a box that says it takes Tab, whose text changed). Neither within TAB_WAIT: an error, and the rest
+/// is not typed, since it could go into the box before the Tab, a password into the user box.
+fn after_tab(b: &TabFrom) -> Result<HWND, String> {
     let start = std::time::Instant::now();
     loop {
-        if let Some(now) = focus_of(from).filter(|&f| f != from) {
+        if let Some(now) = focus_in(b.tid).filter(|&f| f != b.h) {
             return Ok(now);
         }
-        if keeps && length.is_some_and(|n| text_length(from) == Some(n + 1)) {
-            return Ok(from);
+        if b.text.is_some() && text_mark(b.h).is_some_and(|m| Some(m) != b.text) {
+            return Ok(b.h);
         }
         if start.elapsed() >= TAB_WAIT {
-            return Err("stopped at a Tab that did not move the focus out of its box within 2 s (the window may have \
-                        kept it there, or a check of the box failed): the text before the Tab was typed, the text \
-                        after it was not, since it would have gone into the same box. Look (screenshot) before typing \
-                        the rest where it belongs"
+            return Err("stopped at a Tab: in 2 s the focus did not leave the box, and the box did not show that it \
+                        took the Tab. The Tab may have gone into the box all the same (a box or grid that keeps it), or \
+                        the window kept the focus there (a check of the box failed). The text before the Tab was \
+                        typed; the text after it was not, since it could have gone into the same box. Look \
+                        (screenshot), then go on with key tab or type_text where the rest belongs"
                 .into());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -579,11 +606,11 @@ pub fn type_text(text: &str) -> Result<(), String> {
             // WinForms login window). Posted, it goes through that loop like a real key, and the text after it goes
             // where the Tab sent it (after_tab).
             '\t' if in_form(target) => {
-                let length = text_length(target);
+                let from = TabFrom::of(target);
                 let k = Key { vk: 0x09, extended: false };
                 post(target, WM_KEYDOWN, 0x09, key_lparam(k, false, false))?;
                 post(target, WM_KEYUP, 0x09, key_lparam(k, true, false))?;
-                target = after_tab(target, length)?;
+                target = after_tab(&from)?;
             }
             // In a dialog, Enter sent straight to the edit control skips the dialog manager and presses nothing; posted,
             // it goes through the dialog's message loop like a real key. Wait for it before typing on.

@@ -6,7 +6,8 @@
 4. In a login window of two boxes (WinForms), "user<Tab>password" typed in one type_text puts the password in the
    password box, also when the window checks the first box for 300 ms as it is left, and from a one-line box with
    AcceptsTab; a window that keeps the focus in the first box (its check fails) gets an error and nothing after the
-   Tab; a box that takes Tab as text gets it without a wait. The password is a dummy.
+   Tab; a box that takes Tab as text gets it without a wait, also in place of selected text. The password is a
+   dummy.
 Each save is checked on disk. Run after `cargo build --release`: python scripts/mcp_dialog.py"""
 import os, re, sys, time
 
@@ -117,6 +118,10 @@ try:
     got, ms, _ = login("keeps", "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30", "a\tb")
     check("a box that takes Tab as text gets it, without the wait for the focus to move",
           got == "user=[a\tb] pass=[]" and ms < 900, "%r, %.0f ms" % (got, ms))
+    selected = "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30; $u.Text = 'abc'; $u.Add_GotFocus({ $u.SelectAll() })"
+    got, ms, _ = login("selected", selected, "\tb")
+    check("... also when the Tab takes the place of selected text (the box is not one longer)",
+          got == "user=[\tb] pass=[]" and ms < 900, "%r, %.0f ms" % (got, ms))
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 for p in paths:
