@@ -333,7 +333,7 @@ impl Doppel {
         match self.ask_until(action, deadline.min(Instant::now() + left + Duration::from_secs(1))).await {
             Ok((r, _)) if r.data.get("painted").and_then(|p| p.as_bool()) == Some(false) => {
                 let ms = r.data.get("waited_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                format!("; it was still all one colour {:.1} s later (it may not have drawn itself yet: look again before acting on it)", ms as f64 / 1000.0)
+                format!("; it had still not drawn itself {:.1} s later (all one colour, or not answering): look again before acting on it", ms as f64 / 1000.0)
             }
             _ => String::new(),
         }

@@ -101,8 +101,9 @@ fn judged_part(rect: [i32; 4], frame: [i32; 4]) -> Option<[i32; 4]> {
 }
 
 /// Wait until the window whose title contains `window` (the one found first, followed by its handle: its title may
-/// change meanwhile) is more than one colour in a picture of the agent desktop (where it is: a window in front of it
-/// counts as its picture), at most `timeout`. (painted, ms waited): None when the window is not there (gone,
+/// change meanwhile) has a picture of its own that is more than one colour in a picture of the agent desktop (where
+/// it is: a window in front of it counts as its picture; not the grey box of one that does not answer, nor what
+/// shows where one that came out all black was left out), at most `timeout`. (painted, ms waited): None when the window is not there (gone,
 /// minimized, hidden, off the screen), false when the time ran out.
 pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bool>, u64) {
     use windows::Win32::Foundation::RECT;
@@ -122,7 +123,9 @@ pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bo
         let Some(part) = part else { return (None, ms()) };
         let Ok((pw, ph, px)) = crate::capture::grab_screen(hidden) else { return (None, ms()) };
         let Some(on_screen) = doppel_proto::clamp_rect(part, [0, 0, pw as i32, ph as i32]) else { return (None, ms()) };
-        let painted = !one_colour(&crate::capture::cut(&px, pw, on_screen));
+        // A grey box or a window left out as black is not its picture (on the hidden desktop: `no_picture_of`).
+        let own = !hidden || !crate::capture::no_picture_of(h.0 as usize);
+        let painted = own && !one_colour(&crate::capture::cut(&px, pw, on_screen));
         if painted || t0.elapsed() >= timeout {
             return (Some(painted), ms());
         }

@@ -73,7 +73,7 @@ fn grab() -> windows::core::Result<(u32, u32, Vec<u8>)> {
 fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
     // Nothing here is shared with another thread: a window that hangs in PrintWindow holds up this picture only.
-    KEPT.with_borrow_mut(|Kept { canvas, scratch, blank, silent }| unsafe {
+    KEPT.with_borrow_mut(|Kept { canvas, scratch, blank, silent, unpictured }| unsafe {
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let system_dpi = GetDpiForSystem();
         let no_surface = || windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("no drawing surface of {w}x{h}"));
@@ -81,6 +81,7 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
         let windows = crate::windows_list::visible(false);
         blank.retain(|b| windows.iter().any(|h| h.0 as usize == b.0));
         silent.retain(|s| windows.iter().any(|h| h.0 as usize == s.0));
+        unpictured.clear();
         // What will be drawn, front to back: the window, its rectangle, the visible frame inside it (the window
         // rect includes the invisible resize border; only the frame is copied), and whether it hides what is
         // behind it (a layered window may be see-through).
@@ -164,6 +165,9 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
                         DrawTextW(canvas.dc, &mut words, &mut at, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
                     drawn[i] = filled; // the box is what covers the windows behind
+                    if !unpictured.contains(&id) {
+                        unpictured.push(id);
+                    }
                     let_down |= hides && !filled;
                     continue;
                 }
@@ -172,6 +176,9 @@ fn grab_windows(for_viewers: bool) -> windows::core::Result<Pictured> {
                 let black = win.all_black(ww, wh);
                 black_now[i] = !printed;
                 blank.retain(|b| b.0 != id);
+                if !printed || black {
+                    unpictured.push(id);
+                }
                 if printed && black {
                     black_now[i] = true;
                     if for_viewers {
@@ -341,6 +348,9 @@ struct Kept {
     blank: Vec<(usize, [i32; 4], Instant)>,
     /// Windows whose program did not answer when last asked, and when that was.
     silent: Vec<(usize, Instant)>,
+    /// The windows of the last picture that have no picture of their own in it: drawn as a grey box (their program
+    /// did not answer) or left out as all black (`no_picture_of`).
+    unpictured: Vec<usize>,
 }
 
 thread_local! {
@@ -488,6 +498,12 @@ unsafe fn read_bitmap(dc: HDC, bmp: HBITMAP, w: i32, h: i32) -> windows::core::R
 /// The whole agent desktop as top-down BGRA. `hidden`: composed from PrintWindow instead of copied from the screen.
 pub fn grab_screen(hidden: bool) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     if hidden { grab_windows(false).map(|(w, h, px, _)| (w, h, px)) } else { grab() }
+}
+
+/// Whether window `hwnd` (its handle as a number) has no picture of its own in the last picture of the hidden
+/// desktop taken on this thread: it was drawn as a grey box (its program did not answer) or left out as all black.
+pub fn no_picture_of(hwnd: usize) -> bool {
+    KEPT.with_borrow(|k| k.unpictured.contains(&hwnd))
 }
 
 /// `grab_screen` for the viewer loop's stream of pictures (see `grab_windows`).

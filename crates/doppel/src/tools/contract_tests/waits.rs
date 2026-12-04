@@ -52,7 +52,7 @@ async fn a_title_wait_waits_for_the_windows_first_picture_and_says_when_there_is
         let (result, ()) = tokio::join!(f.server.wait_for(args(json!({"title":"docs"}))), guest);
         let text = result_text(&result, false);
         assert!(text.starts_with("window \"Docs - Edge\" after "), "{text}");
-        assert_eq!(text.contains("still all one colour 3.0 s later"), note, "{text}");
+        assert_eq!(text.contains("had still not drawn itself 3.0 s later"), note, "{text}");
     }
 }
 
