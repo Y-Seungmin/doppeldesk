@@ -280,20 +280,23 @@ fn focus_in(tid: u32) -> Option<HWND> {
 const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Where the text after a Tab posted to the box `b` goes: the box the focus moved to, or the same box when the Tab
-/// went into it (a box that says it takes Tab, with one more tab character in it). Neither within TAB_WAIT: an
-/// error, and the rest is not typed, since it could go into the box before the Tab, a password into the user box.
+/// went into it (a box that says it takes Tab, with one more tab character in it, and the focus in it). Neither
+/// within TAB_WAIT: an error, and the rest is not typed, since it could go into the box before the Tab, a password
+/// into the user box.
 fn after_tab(b: &TabFrom) -> Result<HWND, String> {
     let start = std::time::Instant::now();
     loop {
         if let Some(now) = focus_in(b.tid).filter(|&f| f != b.h) {
             return Ok(now);
         }
+        // The Tab went into the box (one more tab character): the text goes where the focus is now, which the app
+        // may have moved on as it took the Tab, since the look above. With no focus (taken away, to be given later)
+        // it waits as for a Tab that moved it: the box is never taken for the focus unseen.
         if let Some(before) = b.tabs
             && tabs_in(b.h).is_some_and(|t| t > before)
+            && let Some(now) = focus_in(b.tid)
         {
-            // The read comes back once the app has handled the Tab: a form that rewrote the box as it was left may
-            // have moved the focus on since the look above.
-            return Ok(focus_in(b.tid).filter(|&f| f != b.h).unwrap_or(b.h));
+            return Ok(now);
         }
         if start.elapsed() >= TAB_WAIT {
             return Err("stopped at a Tab: in 2 s the focus did not leave the box, and the box did not show that it \

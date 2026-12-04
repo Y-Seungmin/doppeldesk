@@ -7,8 +7,8 @@
    password box, also when the window checks the first box for 300 ms as it is left, and from a one-line box with
    AcceptsTab; a window that keeps the focus in the first box (its check fails) gets an error and nothing after the
    Tab; a box that takes Tab as text gets it without a wait, also in place of selected text; a window that rewrites
-   the first box as it is left still gets the password in the password box. The password is a
-   dummy.
+   the first box as it is left still gets the password in the password box; when a box takes the Tab as text and
+   its form takes the focus away and gives it on later, the rest goes where it is given. The password is a dummy.
 Each save is checked on disk. Run after `cargo build --release`: python scripts/mcp_dialog.py"""
 import os, re, sys, time
 
@@ -128,6 +128,16 @@ try:
     got, ms, _ = login("rewrite", rewrite, "dd-user\tdd-secret-123")
     check("... also when the window rewrites the first box as it is left", got == "user=[DD-USER] pass=[dd-secret-123]",
           "%r, %.0f ms" % (got, ms))
+    # A box that takes the Tab as text, whose form then takes the focus away (SetFocus(NULL)) and gives it to the
+    # password box 300 ms later: the rest waits for the focus and goes there, not back into the first box.
+    away = ("Add-Type -Name F -Namespace Dd -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr SetFocus(IntPtr h);'\n"
+            "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30; $global:away = $false\n"
+            "$u.Add_TextChanged({ if (-not $global:away -and $u.Text.Contains(\"`t\")) { $global:away = $true\n"
+            "  [void][Dd.F]::SetFocus([IntPtr]::Zero); $global:tm = New-Object Windows.Forms.Timer; $global:tm.Interval = 300\n"
+            "  $global:tm.Add_Tick({ $global:tm.Stop(); [void]$p.Focus() }); $global:tm.Start() } })")
+    got, ms, _ = login("away", away, "a\tb")
+    check("... and when the form takes the focus away after the Tab and gives it on later, the rest goes there",
+          got == "user=[a\t] pass=[b]", "%r, %.0f ms" % (got, ms))
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 for p in paths:
