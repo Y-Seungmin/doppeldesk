@@ -11,7 +11,7 @@ pub const SKILL_MD: &str = include_str!("../../../skills/doppeldesk/SKILL.md");
 pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => {
-            print!("{SKILL_MD}");
+            crate::print_all(SKILL_MD);
             Ok(())
         }
         Some("install") => {

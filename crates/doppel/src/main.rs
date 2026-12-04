@@ -49,6 +49,15 @@ fn record_panics() {
     }));
 }
 
+/// Writes a long text (the licences, the skill) to standard output. A reader that stops early (`| more` and q,
+/// `| Select-Object -First 5`) closes the pipe: not an error of ours, and print! panicked on it, with a line in the
+/// crash log.
+fn print_all(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+}
+
 /// Whether this process is alone on its console: Windows made the console for it (started from Explorer), no shell
 /// shares it.
 fn console_alone() -> bool {
@@ -124,7 +133,7 @@ async fn commands() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // The licences of what is built in: as the release ships them beside it, also in the exe itself.
-        Some("licenses") => print!("{}\n{}", include_str!("../../../LICENSE"), include_str!("../../../THIRD-PARTY-NOTICES.txt")),
+        Some("licenses") => print_all(&format!("{}\n{}", include_str!("../../../LICENSE"), include_str!("../../../THIRD-PARTY-NOTICES.txt"))),
         Some("--version") | Some("-V") => println!("doppel {}", env!("CARGO_PKG_VERSION")),
         // Opened by itself (a double click in Explorer: the console is this process's alone): the tray and the
         // viewer, with no console. Typed in a terminal (the console is the shell's too): the usage, as before.
