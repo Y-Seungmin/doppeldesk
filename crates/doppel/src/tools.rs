@@ -988,7 +988,9 @@ Off on the hidden desktop unless the user allowed it, because that clipboard is 
     #[tool(
         description = "Start a program on the agent desktop (path, or a name: one found in Windows' own folder or on the PATH, or a registered program such as msedge). Hidden desktop only: \
 notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing would go into their documents); \
-a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
+so are shells, script hosts and batch files (cmd, powershell, pwsh, conhost, wt, wsl, bash, sh, wscript, cscript, mshta, \
+.bat, .cmd) unless the user set DOPPEL_ALLOW_SHELL=1: run commands and write files with your own tools, it is the same \
+computer; a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
 screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
 --user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance; Edge also \
 --inprivate, or it signs the fresh profile in with the user's Microsoft account and syncs their data (Firefox: \

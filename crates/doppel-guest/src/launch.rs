@@ -15,10 +15,11 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 /// Process id, or None when the shell handed the request to an already running process.
 /// The child inherits this process's desktop, so on the hidden desktop it opens there.
 /// allow_shell is the Sandbox (not the hidden desktop); there console programs also get a console of their own.
-/// On the hidden desktop the shells get theirs from conhost (`launch_hidden`), and Notepad is refused.
+/// On the hidden desktop the shells get theirs from conhost (`launch_hidden`), Notepad is refused, and so are
+/// programs that run commands unless the user allowed them (`ALLOW_SHELL`).
 pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Option<u32>, String> {
     if !allow_shell {
-        return launch_hidden(command, args).map(Some);
+        return launch_hidden(command, args, std::env::var(ALLOW_SHELL).as_deref() == Ok("1")).map(Some);
     }
     let started = new_console(command, args);
     match started {
@@ -52,21 +53,49 @@ fn names_notepad(arg: &str) -> bool {
 }
 
 const NO_NOTEPAD: &str = "notepad is not started on the hidden desktop: Windows 11 Notepad reopens the user's own tabs there, so what \
-is typed goes into their documents, and its process stays behind after the session. To write a text file, launch powershell.exe with \
-args [\"-NoProfile\", \"-Command\", \"Set-Content -Encoding UTF8 -Path <file> -Value @('line 1','line 2')\"]; to edit one, use an editor \
-with a profile folder of its own (VS Code with --user-data-dir and --extensions-dir), or the Sandbox backend";
+is typed goes into their documents, and its process stays behind after the session. To write a text file, use your own tools (this \
+desktop is on the same computer, with the same files); to edit one, use an editor with a profile folder of its own (VS Code with \
+--user-data-dir and --extensions-dir), or the Sandbox backend";
+
+/// Set to `1` by the user in the MCP server's environment to let `launch` start programs that run commands
+/// (`RUNS_COMMANDS`) on the hidden desktop. Its helper is started by the server, with the server's environment.
+const ALLOW_SHELL: &str = "DOPPEL_ALLOW_SHELL";
+
+/// Programs that run the commands they are given, in their arguments or typed in: Windows' shells and script
+/// hosts, the console host and the terminal that start one, WSL, and bash and sh (Git's, WSL's). Judged by name, as
+/// Notepad is: another program that runs what it is given (Python, Node, Explorer opening a file) is not one.
+const RUNS_COMMANDS: [&str; 12] = ["cmd", "powershell", "pwsh", "powershell_ise", "conhost", "wt", "wsl", "bash", "sh", "wscript", "cscript", "mshta"];
+
+/// Whether a command runs commands: its program is one of `RUNS_COMMANDS`, or it is a batch file, which Windows
+/// runs with cmd (`run.bat`, not `run.bat.exe`).
+fn runs_commands(command: &str) -> bool {
+    let file = file_name(command);
+    RUNS_COMMANDS.contains(&program(command).as_str()) || file.ends_with(".bat") || file.ends_with(".cmd")
+}
+
+/// The refusal of a program that runs commands, while the user has not allowed them.
+fn no_shell(name: &str) -> String {
+    format!(
+        "{name} is not started on the hidden desktop: it runs the commands it is given, as the user and past the approval of shell commands your client asks the user for, and the user has not allowed that. Run commands and write files with your own tools (this desktop is on the same computer, with the same files). The user can allow shells, script hosts and batch files here by setting {ALLOW_SHELL}=1 in this MCP server's environment; in the Windows Sandbox backend they always start"
+    )
+}
 
 /// On the hidden desktop (found 2026-11-27 in real use): Err for Notepad, else whether the program is a shell,
 /// which gets a console of its own (`launch_hidden`).
 /// - Notepad is refused, under any spelling or folder, also as the program a shell is asked to run: the Windows 11
 ///   one restores the user's saved tabs, and typing lands in their documents.
+/// - A program that runs commands (`runs_commands`) is refused unless `shells` (the user allowed them): the agent's
+///   client asks the user before it runs a shell command, and a shell started here would run one without asking.
 /// - cmd, powershell and pwsh started plainly get this process's standard handles, which are no console, and no
 ///   window: `launch` answered with a pid and nothing to type into.
-fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
+fn on_hidden(command: &str, args: &[String], shells: bool) -> Result<bool, String> {
     let name = program(command);
     let shell = matches!(name.as_str(), "cmd" | "powershell" | "pwsh");
     if name == "notepad" || ((shell || name == "conhost") && args.iter().any(|a| names_notepad(a))) {
         return Err(NO_NOTEPAD.into());
+    }
+    if !shells && runs_commands(command) {
+        return Err(no_shell(&name));
     }
     own_profile(&name, args)?;
     Ok(shell)
@@ -156,8 +185,8 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 ///   would arrive changed. It expands once: the line it finds in the variable is used as it is.
 /// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first, and
 ///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
-fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
-    let named_shell = on_hidden(command, args)?;
+fn launch_hidden(command: &str, args: &[String], shells: bool) -> Result<u32, String> {
+    let named_shell = on_hidden(command, args, shells)?;
     // Every program is looked for the same way and started by the whole path that was found: left to
     // CreateProcess (or std's own search), a bare name is also looked for in the PATH's relative folders, which
     // are the current folder's, and a file put there would be started in place of the registered program.
@@ -165,7 +194,7 @@ fn launch_hidden(command: &str, args: &[String]) -> Result<u32, String> {
         return Err(format!("{command}: program not found"));
     };
     // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
-    let shell = on_hidden(&path, args)? || named_shell;
+    let shell = on_hidden(&path, args, shells)? || named_shell;
     // The program the console window is listed under is conhost's child: that is the one to name.
     let before = if shell || program(&path) == "conhost" { processes() } else { None };
     let child = if shell {
@@ -363,10 +392,43 @@ mod tests {
     #[test]
     fn a_program_found_under_another_name_is_judged_as_what_it_is() {
         // A name registered for Notepad, or a path that ends in it, is Notepad: refused on the hidden desktop.
-        assert!(super::on_hidden("editor-alias", &[]).is_ok());
-        assert!(super::on_hidden(r"C:\Windows\System32\notepad.exe", &[]).is_err());
-        // ... and one registered for a shell is a shell (it gets a console).
-        assert_eq!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
+        assert!(on_hidden("editor-alias", &[]).is_ok());
+        assert!(on_hidden(r"C:\Windows\System32\notepad.exe", &[]).is_err());
+        // ... and one registered for a shell is a shell (it gets a console, or is refused when shells are not allowed).
+        assert_eq!(on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
+        assert!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[], false).is_err());
+    }
+
+    /// `on_hidden` as it judges a program once the user allowed shells: the other tests are about what is judged then.
+    fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
+        super::on_hidden(command, args, true)
+    }
+
+    #[test]
+    fn programs_that_run_commands_are_refused_on_the_hidden_desktop_unless_the_user_allowed_them() {
+        let args = s(&["/c", "echo hi"]);
+        for command in ["cmd", "CMD.EXE", r"C:\Windows\System32\cmd.exe", "cmd.exe.", "powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "pwsh.exe", r"C:\Program Files\PowerShell\7\pwsh.exe", "powershell_ise", "conhost.exe", "wt", "wsl.exe", "bash", r"C:\Program Files\Git\bin\sh.exe",
+            "wscript", "cscript.exe", "mshta",
+            // Batch files: Windows runs them with cmd.
+            r"C:\work\run.bat", "build.CMD", "x.bat.", r#""C:\work\a b\run.cmd""#]
+        {
+            let e = super::on_hidden(command, &args, false).unwrap_err();
+            assert!(e.contains("DOPPEL_ALLOW_SHELL=1") && e.contains("your own tools") && e.contains("Sandbox"), "{command}: {e}");
+            // Allowed by the user: judged as before.
+            assert!(super::on_hidden(command, &args, true).is_ok(), "{command}");
+        }
+        // VS Code's command-line wrapper is a batch file too; Code.exe itself is no shell.
+        assert!(super::on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd", &[], false).unwrap_err().contains("DOPPEL_ALLOW_SHELL"));
+        let code = s(&[r"--user-data-dir=C:\t\p", r"--extensions-dir=C:\t\e"]);
+        assert_eq!(super::on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe", &code, false), Ok(false));
+        // Notepad keeps its own reason, shells allowed or not.
+        assert!(super::on_hidden("cmd", &s(&["/c", "notepad"]), false).unwrap_err().contains("user's own tabs"));
+        assert!(super::on_hidden("notepad", &[], false).unwrap_err().contains("user's own tabs"));
+        // Judged by name: other programs, those with a shell's name in theirs, and (known) other interpreters start.
+        for command in ["mspaint", "cmdkey.exe", "bashful.exe", "shell.exe", "wtf", "python.exe", "node", r"C:\tools\cmd\app.exe", "run.bat.exe"] {
+            assert_eq!(super::on_hidden(command, &args, false), Ok(false), "{command}");
+        }
     }
 
     #[test]
@@ -387,7 +449,7 @@ mod tests {
         }
     }
 
-    use super::{client_of, command_line, found, new_child, on_hidden, quote, search_dirs};
+    use super::{client_of, command_line, found, new_child, quote, search_dirs};
 
     #[test]
     fn a_bare_name_is_never_looked_for_in_the_current_folder() {
@@ -463,7 +525,7 @@ mod tests {
             "C:notepad.exe", "c:Notepad", "C:notepad.exe."]
         {
             let e = on_hidden(command, &s(&["a.txt"])).unwrap_err();
-            assert!(e.contains("user's own tabs") && e.contains("Set-Content"), "{command}: {e}");
+            assert!(e.contains("user's own tabs") && e.contains("your own tools"), "{command}: {e}");
         }
         // As the program a shell is asked to run.
         assert!(on_hidden("cmd.exe", &s(&["/c", "notepad.exe"])).is_err());

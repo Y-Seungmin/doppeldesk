@@ -179,10 +179,14 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
   `doppel skill install`, the skill file in your agent's skills folder. Windows Sandbox has to be turned on once as
   a Windows feature, which needs an administrator; the hidden desktop needs nothing.
 - **Not a security boundary.** On the hidden desktop the agent's programs run as you, with your files and your
-  network. Windows Sandbox is a separate machine that is thrown away. `launch` starts cmd and PowerShell too, with
-  a command in their arguments: allowing all of doppeldesk's tools in your agent lets it run commands without your
-  agent's approval of shell commands, so allowing `launch` is allowing a shell. At first approve its tools one at a
-  time, or use Windows Sandbox rather than the hidden desktop. Stopping at a password box to hand it to you is
+  network. Windows Sandbox is a separate machine that is thrown away. On the hidden desktop `launch` refuses
+  programs that run the commands they are given (cmd, PowerShell, pwsh, conhost, Windows Terminal, WSL, bash, sh,
+  wscript, cscript, mshta, and .bat and .cmd files), which would run them as you without your agent's approval of
+  shell commands, unless you set `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment (as `DOPPEL_SHARED_CLIPBOARD`
+  under Backends); with it set, allowing `launch` is allowing a shell. It goes by the program's name: other programs
+  that run what they are given (Python, Node, Explorer opening a file) still start, so allowing `launch` lets the
+  agent start any program as you. At first approve its tools one at a time, or use Windows Sandbox, where shells
+  always start. Stopping at a password box to hand it to you is
   what doppeldesk's skill tells the agent to do; no tool enforces it. A password box's value is hidden only when
   its program says it is one (UI Automation's IsPassword, or a Win32 edit box's ES_PASSWORD style; see v1 tools).
 - **Not signed.** Windows SmartScreen may warn the first time `doppel.exe` runs ("Windows protected your PC": More

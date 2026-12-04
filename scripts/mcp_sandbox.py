@@ -37,8 +37,13 @@ def sandbox_running():
 
 
 class Client:
-    def __init__(self, name="e2e"):
-        self.p = subprocess.Popen([DOPPEL, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    def __init__(self, name="e2e", shells=True):
+        # The tests draw their forms with PowerShell, which launch refuses on the hidden desktop unless the user
+        # allowed shells: shells=False is the server as a user has it by default.
+        env = {k: v for k, v in os.environ.items() if k.upper() != "DOPPEL_ALLOW_SHELL"}
+        if shells:
+            env["DOPPEL_ALLOW_SHELL"] = "1"
+        self.p = subprocess.Popen([DOPPEL, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env)
         self.id = 0
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "0"}})
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})

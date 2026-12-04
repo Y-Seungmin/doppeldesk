@@ -85,7 +85,14 @@ text in a `cmd` window, or give PowerShell its job as arguments: `command: "powe
 with the file path) and read it back with `ui_tree` before saying it is saved. Console text is not in `ui_tree`;
 read it from a `screenshot`.
 
-Console programs (hidden desktop): `launch` starts `cmd`, `powershell` and `pwsh` inside `conhost.exe`, which
+**No shells on the hidden desktop unless the user allowed them**: there `launch` refuses programs that run the
+commands they are given (cmd, PowerShell, pwsh, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta,
+and `.bat` and `.cmd` files), because they would run commands as the user without the approval your client asks for
+shell commands. The hidden desktop is on the user's own computer: run commands and write files with your own tools.
+The user can allow them with `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment; do not get around the refusal
+another way.
+
+Console programs (hidden desktop, when allowed): `launch` starts `cmd`, `powershell` and `pwsh` inside `conhost.exe`, which
 gives them a console window on the agent desktop (started plainly they get none, or one in the user's own
 terminal); the reply names the shell's own process. Typing and keys work as above. Their replies say `unverified: nothing visible changed` every time,
 because a console's text is not a value that can be read back: that is expected there, so check with a
@@ -93,7 +100,7 @@ because a console's text is not a value that can be read back: that is expected 
 
 **No Notepad on the hidden desktop**: `launch` refuses it. Windows 11 Notepad reopens the user's own saved tabs,
 so what you type would go into their documents, and its process stays behind after `session_stop`. Do not reach
-it another way (a shell's `start`, a file association). Write text files with PowerShell as above; to edit one,
+it another way (a shell's `start`, a file association). Write text files with your own tools; to edit one,
 use an editor with a profile folder of its own (VS Code, below) or the Sandbox backend.
 
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they

@@ -177,6 +177,14 @@ def main():
             blocked = all(r.get("isError") and "DOPPEL_SHARED_CLIPBOARD" in r["content"][0]["text"] for r in keys)
             r, _ = c.call("key", keys="ctrl+end"); blocked &= not r.get("isError")
             print("copy/paste keys refused, ctrl+end works:", bool(blocked)); ok &= bool(blocked)
+            # A server as the user has it by default (this one allows shells for the form) refuses them there.
+            d = Client("no-shells", shells=False)
+            d.call("session_start", backend="hidden", network=False)
+            r, _ = d.call("launch", command="cmd.exe", args=["/k", "title dd refused"])
+            refused = r.get("isError") and "DOPPEL_ALLOW_SHELL=1" in r["content"][0]["text"]
+            d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
+            leaked = [t for t in titles_on_my_desktop() if "dd refused" in t]
+            print("launch refuses a shell unless allowed:", bool(refused), leaked); ok &= bool(refused) and not leaked
         # Refs from ui_tree: set_value writes the text box without keys, a click by ref invokes the button, and a ref
         # from a snapshot more than 4 ui_tree calls old is refused.
         tree = c.call("ui_tree", window="dragged")[0]["content"][0]["text"]
