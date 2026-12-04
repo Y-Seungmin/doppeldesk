@@ -1,5 +1,6 @@
 """Real apps on the hidden desktop: Microsoft Edge (Chromium) and VS Code (Electron), each with its own throwaway
-profile so it starts a new instance instead of handing the window to one already open on the user's desktop.
+profile so it starts a new instance instead of handing the window to one already open on the user's desktop: Edge with
+the one launch adds (a folder of the session's own, gone after session_stop), VS Code with one given in its args.
   Edge:    scripts/apps/page.html reports every action in its title (clicks, double click, right click, typed text,
            ctrl+k, scroll), read back through list_windows; element rectangles come from ui_tree.
   VS Code: type into a new file, ctrl+s, compare the file on disk.
@@ -162,22 +163,31 @@ def shot(c, name):
         open(os.path.join(OUT, "apps-%s.jpg" % name), "wb").write(img[0])
 
 
-def leftovers():
-    """Processes still running from either throwaway profile."""
-    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*%s*' } | "
-          "Select-Object -ExpandProperty ProcessId" % WORK)
+def session_dir(c):
+    """The session's folder of the server `c` talks to (its profiles are in it)."""
+    return os.path.join(os.environ["LOCALAPPDATA"], "doppeldesk", "hidden", str(c.p.pid))
+
+
+def leftovers(c):
+    """Processes still running from either throwaway profile: VS Code's, or one in the session's folder."""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.CommandLine -like '*%s*' -or "
+          "$_.CommandLine -like '*%s*') } | Select-Object -ExpandProperty ProcessId" % (WORK, session_dir(c)))
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="mbcs", errors="replace").stdout
     return [l for l in out.split() if l.isdigit()]
 
 
 def edge(c):
-    # InPrivate: a fresh Edge profile otherwise signs itself in with the user's Microsoft account and syncs into it.
-    args = ["--inprivate", "--user-data-dir=" + os.path.join(WORK, "edge"), "--no-first-run", "--no-default-browser-check",
-            "--disable-sync", "--window-position=80,60", "--window-size=1300,950", "--new-window", PAGE]
+    # No profile given: launch adds a folder of the session's own, and --inprivate (a fresh Edge profile otherwise
+    # signs itself in with the user's Microsoft account and syncs into it).
+    args = ["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-position=80,60", "--window-size=1300,950", "--new-window", PAGE]
     # By its registered name (App Paths): Edge is in no folder of PATH.
     r, _ = c.call("launch", command="msedge", args=args)
-    if not check("edge: launch by its registered name (msedge)", not r.get("isError"), " ".join(x["text"] for x in r["content"])[:120]):
+    said = " ".join(x["text"] for x in r["content"])
+    if not check("edge: launch by its registered name (msedge)", not r.get("isError"), said[:120]):
         return
+    folder = os.path.join(session_dir(c), "profiles", "msedge")
+    check("edge: started with a profile folder of the session's own, and --inprivate", " --inprivate added" in said
+          and "--user-data-dir=" + folder in said and os.path.isdir(folder), said[:300])
     check("edge: window on the hidden desktop", wait(lambda: page_state(c) is not None, 30))
     time.sleep(2)
     shot(c, "edge-1-start")
@@ -289,6 +299,12 @@ def edge(c):
     c.call("window", window="dd in front", action="restore")
     c.call("window", window="dd in front", action="close")
     wait(lambda: find_window(c, "dd in front") is None, 5)
+    # Edge again in the same session: the same folder, so the running instance opens the window, here.
+    r, _ = c.call("launch", command="msedge", args=["--new-window", "data:text/html,<title>dd-test second</title>second"])
+    said = " ".join(x["text"] for x in r["content"])
+    again = wait(lambda: find_window(c, "dd-test second"), 15)
+    check("edge: launched again, the same folder, and its window on the hidden desktop", not r.get("isError") and again
+          and "--user-data-dir=" + folder in said, said[:200])
 
 
 def vscode(c):
@@ -338,9 +354,12 @@ def main():
             leaked = [t for t in titles_on_my_desktop() if "dd-test" in t or "dd-code" in t]
             check("%s: nothing on the user's desktop" % name, not leaked, str(leaked))
             c.call("session_stop")
+            # The session's folder, with the profile launch made in it, goes when the session ends.
+            gone = wait(lambda: not os.path.exists(session_dir(c)), 3, 0.1)
+            check("%s: the session's folder is gone after session_stop" % name, gone, session_dir(c))
             c.p.stdin.close(); c.p.wait(10)
             time.sleep(2)
-            left = leftovers()
+            left = leftovers(c)
             check("%s: no process left after session_stop" % name, not left, str(left))
     failed = [n for n, ok, _ in results if not ok]
     # The throwaway profiles can hold data the browser synced from the user's account; do not leave them behind.

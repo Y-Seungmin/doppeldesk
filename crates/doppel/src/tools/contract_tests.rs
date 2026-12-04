@@ -238,3 +238,24 @@ async fn hand_off_filters_the_reason_before_deciding_whether_to_cancel() {
     assert_eq!(action, Action::HandOff { reason: None, cancel: true, stop: false });
     assert_eq!(result_text(&cancelled, false), "request taken back: it is your turn");
 }
+
+#[tokio::test]
+async fn launch_says_what_was_added_to_the_programs_args() {
+    let f = Fixture::new().await;
+    let added = json!({"ok":true,"data":{"pid":42,"added":["--user-data-dir=C:/s/profiles/msedge","--inprivate"],"profile":["C:/s/profiles/msedge"]}});
+    for (seq, data, said) in [
+        (1, added, Some("with --user-data-dir=C:/s/profiles/msedge --inprivate added in front of its args (a profile folder of this session's own")),
+        // Edge given its own folder: only --inprivate, no folder of the session's.
+        (2, json!({"ok":true,"data":{"pid":43,"added":["--inprivate"],"profile":[]}}), Some("with --inprivate added in front of its args\n")),
+        (3, json!({"ok":true,"data":{"pid":44}}), None),
+    ] {
+        let (result, action) = tokio::join!(f.server.launch(args(json!({"command":"msedge","args":["about:blank"]}))), f.reply(seq, data));
+        assert!(matches!(action, Action::Launch { ref command, ref args } if command == "msedge" && args == &["about:blank"]), "sent as asked");
+        let text = format!("{}\n", result_text(&result, false));
+        match said {
+            Some(said) => assert!(text.contains(said), "{text}"),
+            None => assert!(!text.contains("added"), "{text}"),
+        }
+        assert!(text.starts_with(&format!("launched msedge (pid {})", 41 + seq)), "{text}");
+    }
+}

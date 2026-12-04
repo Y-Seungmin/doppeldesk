@@ -4,6 +4,7 @@
 //! browser, Explorer), and the window would open on the user's screen.
 
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, GetProcessId, PROCESS_INFORMATION, STARTUPINFOW};
@@ -12,19 +13,23 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SH
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-/// Process id, or None when the shell handed the request to an already running process.
+/// Process id, or None when the shell handed the request to an already running process, and the arguments added
+/// (`own_profile`) with the folders made for them.
 /// The child inherits this process's desktop, so on the hidden desktop it opens there.
 /// allow_shell is the Sandbox (not the hidden desktop); there console programs also get a console of their own.
 /// On the hidden desktop the shells get theirs from conhost (`launch_hidden`), Notepad is refused, and so are
-/// programs that run commands unless the user allowed them (`ALLOW_SHELL`).
-pub fn launch(command: &str, args: &[String], allow_shell: bool) -> Result<Option<u32>, String> {
+/// programs that run commands unless the user allowed them (`ALLOW_SHELL`); browsers and Electron apps get a
+/// profile folder of the session's own in `profiles` unless they are given one (`own_profile`).
+pub fn launch(command: &str, args: &[String], allow_shell: bool, profiles: &Path) -> Result<(Option<u32>, Added), String> {
     if !allow_shell {
-        return launch_hidden(command, args, std::env::var(ALLOW_SHELL).as_deref() == Ok("1")).map(Some);
+        return launch_hidden(command, args, std::env::var(ALLOW_SHELL).as_deref() == Ok("1"), profiles).map(|(pid, added)| (Some(pid), added));
     }
     let started = new_console(command, args);
-    match started {
-        Ok(pid) => Ok(Some(pid)),
-        Err(e) if e.kind() == ErrorKind::NotFound && allow_shell => shell_execute(command, args).map_err(|se| format!("{command}: {e}; shell: {se}")),
+    match started.map(|pid| (Some(pid), Added::default())) {
+        Ok(started) => Ok(started),
+        Err(e) if e.kind() == ErrorKind::NotFound && allow_shell => {
+            shell_execute(command, args).map(|pid| (pid, Added::default())).map_err(|se| format!("{command}: {e}; shell: {se}"))
+        }
         Err(e) => Err(format!("{command}: {e}")),
     }
 }
@@ -54,8 +59,8 @@ fn names_notepad(arg: &str) -> bool {
 
 const NO_NOTEPAD: &str = "notepad is not started on the hidden desktop: Windows 11 Notepad reopens the user's own tabs there, so what \
 is typed goes into their documents, and its process stays behind after the session. To write a text file, use your own tools (this \
-desktop is on the same computer, with the same files); to edit one, use an editor with a profile folder of its own (VS Code with \
---user-data-dir and --extensions-dir), or the Sandbox backend";
+desktop is on the same computer, with the same files); to edit one, use an editor such as VS Code (it gets a profile folder of the \
+session's own), or the Sandbox backend";
 
 /// Set to `1` by the user in the MCP server's environment to let `launch` start programs that run commands
 /// (`RUNS_COMMANDS`) on the hidden desktop. Its helper is started by the server, with the server's environment.
@@ -83,15 +88,32 @@ fn no_shell(name: &str) -> String {
     )
 }
 
-/// On the hidden desktop (found 2026-11-27 in real use): Err for Notepad, else whether the program is a shell,
-/// which gets a console of its own (`launch_hidden`).
+/// What `own_profile` added to a program's arguments (in front of them), and the folders made for it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Added {
+    pub args: Vec<String>,
+    pub folders: Vec<PathBuf>,
+}
+
+/// How a program is started on the hidden desktop (`on_hidden`).
+#[derive(Debug, PartialEq)]
+struct Start {
+    /// It is a shell: it gets a console of its own (`launch_hidden`).
+    shell: bool,
+    /// Its arguments, what `own_profile` added in front.
+    args: Vec<String>,
+    added: Added,
+}
+
+/// On the hidden desktop (found 2026-11-27 in real use): Err for Notepad, else how the program is started: whether
+/// it is a shell, which gets a console of its own (`launch_hidden`), and its arguments (`own_profile`).
 /// - Notepad is refused, under any spelling or folder, also as the program a shell is asked to run: the Windows 11
 ///   one restores the user's saved tabs, and typing lands in their documents.
 /// - A program that runs commands (`runs_commands`) is refused unless `shells` (the user allowed them): the agent's
 ///   client asks the user before it runs a shell command, and a shell started here would run one without asking.
 /// - cmd, powershell and pwsh started plainly get this process's standard handles, which are no console, and no
 ///   window: `launch` answered with a pid and nothing to type into.
-fn on_hidden(command: &str, args: &[String], shells: bool) -> Result<bool, String> {
+fn on_hidden(command: &str, args: &[String], shells: bool, profiles: &Path) -> Result<Start, String> {
     let name = program(command);
     let shell = matches!(name.as_str(), "cmd" | "powershell" | "pwsh");
     if name == "notepad" || ((shell || name == "conhost") && args.iter().any(|a| names_notepad(a))) {
@@ -100,8 +122,8 @@ fn on_hidden(command: &str, args: &[String], shells: bool) -> Result<bool, Strin
     if !shells && runs_commands(command) {
         return Err(no_shell(&name));
     }
-    own_profile(&name, args)?;
-    Ok(shell)
+    let added = own_profile(&name, args, profiles)?;
+    Ok(Start { shell, args: added.args.iter().chain(args).cloned().collect(), added })
 }
 
 /// Browsers and Electron apps that run as one instance per profile folder. Started on the hidden desktop with the
@@ -142,35 +164,49 @@ fn firefox_profile(args: &[String]) -> bool {
         })
 }
 
-/// On the hidden desktop: Err for a one-instance program (`ONE_INSTANCE`, Firefox) started without a profile folder
-/// of its own, naming what to add. Edge also needs --inprivate (a fresh profile signs in with the user's Microsoft
-/// account and syncs their data), VS Code also --extensions-dir. A program a shell is asked to start is not judged.
-fn own_profile(name: &str, args: &[String]) -> Result<(), String> {
+/// On the hidden desktop a one-instance program (`ONE_INSTANCE`, Firefox) runs with a profile folder of its own:
+/// the one given in `args`, or else one of this session's in `profiles` (named after the program; the session's
+/// folder, with it, is removed when the session ends), added in front of the arguments. Edge also gets --inprivate
+/// when it is not given (a fresh profile signs in with the user's Microsoft account and syncs their data), VS Code
+/// also an --extensions-dir. Err when the switch is given, but not as `has_value` and `firefox_profile` take it
+/// (another spelling, twice, empty, a quote): programs differ in which of those they take. A program a shell is
+/// asked to start is not judged.
+fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, String> {
     let name = name.strip_suffix(".cmd").unwrap_or(name);
     // After a lone `--` no argument is a switch (Chromium, VS Code): only those before it are judged.
-    let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
-    let mut missing = Vec::new();
+    let before = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+    let given = |args: &[String], switch: &str| args.iter().any(|a| switch_name(a).as_deref() == Some(switch));
+    let (mut added, mut wrong) = (Added::default(), Vec::new());
     if name == "firefox" {
-        if !firefox_profile(args) {
-            missing.push("\"-profile\", \"<an empty folder of its own>\"");
+        // Firefox takes no lone `--`: a profile switch anywhere is given.
+        if !given(args, "profile") {
+            let folder = profiles.join(name);
+            added.args.extend(["-profile".to_string(), folder.display().to_string()]);
+            added.folders.push(folder);
+        } else if !firefox_profile(before) {
+            wrong.push("\"-profile\", \"<folder>\"".to_string());
         }
     } else if ONE_INSTANCE.contains(&name) {
-        if !has_value(args, "user-data-dir") {
-            missing.push("\"--user-data-dir=<an empty folder of its own>\"");
+        let switches: &[(&str, &str)] = if name.starts_with("code") { &[("user-data-dir", ""), ("extensions-dir", " extensions")] } else { &[("user-data-dir", "")] };
+        for (switch, suffix) in switches {
+            if !given(before, switch) {
+                let folder = profiles.join(format!("{name}{suffix}"));
+                added.args.push(format!("--{switch}={}", folder.display()));
+                added.folders.push(folder);
+            } else if !has_value(before, switch) {
+                wrong.push(format!("\"--{switch}=<folder>\""));
+            }
         }
-        if name == "msedge" && !args.iter().any(|a| a == "--inprivate") {
-            missing.push("\"--inprivate\"");
-        }
-        if name.starts_with("code") && !has_value(args, "extensions-dir") {
-            missing.push("\"--extensions-dir=<an empty folder of its own>\"");
+        if name == "msedge" && !before.iter().any(|a| a == "--inprivate") {
+            added.args.push("--inprivate".into());
         }
     }
-    if missing.is_empty() {
-        return Ok(());
+    if wrong.is_empty() {
+        return Ok(added);
     }
     Err(format!(
-        "{name} is not started on the hidden desktop as it is asked: give {} in args, each once, as one argument written exactly so, before any lone --, and no other spelling of the same switch (a folder: a new, empty one as a full path, for example in the TEMP folder; no quotes; %TEMP% and other variables are not expanded). Without its own profile folder it runs with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends); Edge without --inprivate signs a new profile in with the user's Microsoft account and syncs their data",
-        missing.join(" and ")
+        "{name} is not started on the hidden desktop as it is asked: {} is given in a spelling, more than once, empty or with a quote, and programs differ in which of those they take. Leave it out to have a profile folder of this session's own (new and empty, removed when the session ends), or give it once, written exactly so, as one argument before any lone -- (a new, empty folder as a full path; no quotes; %TEMP% and other variables are not expanded). Without a profile folder of its own {name} would run with the user's own profile (their sign-ins and data, a window that may open on their screen, their own start of {name} held up until the session ends)",
+        wrong.join(" and ")
     ))
 }
 
@@ -188,8 +224,12 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 ///   would arrive changed. It expands once: the line it finds in the variable is used as it is.
 /// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first, and
 ///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
-fn launch_hidden(command: &str, args: &[String], shells: bool) -> Result<u32, String> {
-    let (path, shell) = judged(command, args, shells)?;
+fn launch_hidden(command: &str, args: &[String], shells: bool, profiles: &Path) -> Result<(u32, Added), String> {
+    let (path, Start { shell, args, added }) = judged(command, args, shells, profiles)?;
+    for folder in &added.folders {
+        std::fs::create_dir_all(folder).map_err(|e| format!("{command}: could not make its profile folder {}: {e}", folder.display()))?;
+    }
+    let args = &args[..];
     // The program the console window is listed under is conhost's child: that is the one to name.
     let before = if shell || program(&path) == "conhost" { processes() } else { None };
     let child = if shell {
@@ -205,18 +245,18 @@ fn launch_hidden(command: &str, args: &[String], shells: bool) -> Result<u32, St
     .map_err(|e| format!("{command}: {e}"))?;
     let mut child = child;
     let pid = child.id();
-    Ok(before.and_then(|b| client_of(pid, &b, || !matches!(child.try_wait(), Ok(None)))).unwrap_or(pid))
+    Ok((before.and_then(|b| client_of(pid, &b, || !matches!(child.try_wait(), Ok(None)))).unwrap_or(pid), added))
 }
 
-/// On the hidden desktop: the whole path of the program `command` starts and whether it is a shell (`on_hidden`),
-/// or why it is not started. Nothing is started here.
-fn judged(command: &str, args: &[String], shells: bool) -> Result<(String, bool), String> {
-    judged_as(command, args, shells, found)
+/// On the hidden desktop: the whole path of the program `command` starts and how (`on_hidden`), or why it is not
+/// started. Nothing is started or made here.
+fn judged(command: &str, args: &[String], shells: bool, profiles: &Path) -> Result<(String, Start), String> {
+    judged_as(command, args, shells, profiles, found)
 }
 
 /// `judged`, with what finds the program (`found`; a test gives where a name is registered).
-fn judged_as(command: &str, args: &[String], shells: bool, found: impl Fn(&str) -> Option<String>) -> Result<(String, bool), String> {
-    let named_shell = on_hidden(command, args, shells)?;
+fn judged_as(command: &str, args: &[String], shells: bool, profiles: &Path, found: impl Fn(&str) -> Option<String>) -> Result<(String, Start), String> {
+    let named = on_hidden(command, args, shells, profiles)?;
     // Every program is looked for the same way and started by the whole path that was found: left to
     // CreateProcess (or std's own search), a bare name is also looked for in the PATH's relative folders, which
     // are the current folder's, and a file put there would be started in place of the registered program.
@@ -224,8 +264,12 @@ fn judged_as(command: &str, args: &[String], shells: bool, found: impl Fn(&str) 
         return Err(format!("{command}: program not found"));
     };
     // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
-    let shell = on_hidden(&path, args, shells)? || named_shell;
-    Ok((path, shell))
+    // Judged with what the name got (a profile folder is not added twice).
+    let mut start = on_hidden(&path, &named.args, shells, profiles)?;
+    start.shell |= named.shell;
+    start.added.args.splice(0..0, named.added.args);
+    start.added.folders.splice(0..0, named.added.folders);
+    Ok((path, start))
 }
 
 /// Windows' system folder, asked of Windows: the SystemRoot variable is whatever this process was started with.
@@ -411,27 +455,47 @@ mod tests {
         assert!(on_hidden(r"C:\Windows\System32\notepad.exe", &[]).is_err());
         // ... and one registered for a shell is a shell (it gets a console, or is refused when shells are not allowed).
         assert_eq!(on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
-        assert!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[], false).is_err());
+        assert!(on_hidden_as(r"C:\Windows\System32\cmd.exe", &[], false).is_err());
     }
 
     /// What `launch` judges is also the program a name is found as (App Paths may register any name for any program).
     #[test]
     fn the_program_a_name_is_found_as_is_judged_too() {
+        fn j(name: &str, shells: bool, found: impl Fn(&str) -> Option<String>) -> Result<(String, bool), String> {
+            super::judged_as(name, &[], shells, std::path::Path::new(HOME), found).map(|(path, start)| (path, start.shell))
+        }
         let (cmd, notepad) = (r"C:\Windows\System32\cmd.exe", r"C:\Windows\System32\notepad.exe");
         let as_ = |path: &'static str| move |_: &str| Some(path.to_string());
         // A name that is no shell, registered for cmd: refused while shells are not allowed, a shell once they are.
-        assert!(super::judged_as("term", &[], false, as_(cmd)).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
-        assert_eq!(super::judged_as("term", &[], true, as_(cmd)), Ok((cmd.to_string(), true)));
+        assert!(j("term", false, as_(cmd)).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
+        assert_eq!(j("term", true, as_(cmd)), Ok((cmd.to_string(), true)));
         // ... registered for Notepad: refused.
-        assert!(super::judged_as("editor-alias", &[], true, as_(notepad)).unwrap_err().contains("notepad is not started"));
+        assert!(j("editor-alias", true, as_(notepad)).unwrap_err().contains("notepad is not started"));
         // A name refused by itself is refused before anything is looked for; nothing found is said so.
-        assert!(super::judged_as("cmd", &[], false, |_: &str| None).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
-        assert_eq!(super::judged_as("nothing-here", &[], true, |_: &str| None), Err("nothing-here: program not found".to_string()));
+        assert!(j("cmd", false, |_: &str| None).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
+        assert_eq!(j("nothing-here", true, |_: &str| None), Err("nothing-here: program not found".to_string()));
     }
 
+    /// The session's folder for profiles in these tests (nothing is made there: judging makes nothing).
+    const HOME: &str = r"C:\s\hidden\profiles";
+
     /// `on_hidden` as it judges a program once the user allowed shells: the other tests are about what is judged then.
+    /// Whether it is a shell; what it adds is in `on_hidden_adds`.
     fn on_hidden(command: &str, args: &[String]) -> Result<bool, String> {
-        super::on_hidden(command, args, true)
+        super::on_hidden(command, args, true, std::path::Path::new(HOME)).map(|s| s.shell)
+    }
+
+    /// `on_hidden` with `shells` as given: whether it is a shell.
+    fn on_hidden_as(command: &str, args: &[String], shells: bool) -> Result<bool, String> {
+        super::on_hidden(command, args, shells, std::path::Path::new(HOME)).map(|s| s.shell)
+    }
+
+    /// The arguments `on_hidden` adds in front for a program (none: as it was asked).
+    fn on_hidden_adds(command: &str, args: &[String]) -> Result<Vec<String>, String> {
+        super::on_hidden(command, args, true, std::path::Path::new(HOME)).map(|s| {
+            assert_eq!(s.args, s.added.args.iter().chain(args).cloned().collect::<Vec<_>>(), "added in front, the rest as given");
+            s.added.args
+        })
     }
 
     #[test]
@@ -444,21 +508,21 @@ mod tests {
             // Batch files: Windows runs them with cmd.
             r"C:\work\run.bat", "build.CMD", "x.bat.", r#""C:\work\a b\run.cmd""#]
         {
-            let e = super::on_hidden(command, &args, false).unwrap_err();
+            let e = on_hidden_as(command, &args, false).unwrap_err();
             assert!(e.contains("DOPPEL_ALLOW_SHELL=1") && e.contains("your own tools") && e.contains("Sandbox"), "{command}: {e}");
             // Allowed by the user: judged as before.
-            assert!(super::on_hidden(command, &args, true).is_ok(), "{command}");
+            assert!(on_hidden_as(command, &args, true).is_ok(), "{command}");
         }
         // VS Code's command-line wrapper is a batch file too; Code.exe itself is no shell.
-        assert!(super::on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd", &[], false).unwrap_err().contains("DOPPEL_ALLOW_SHELL"));
+        assert!(on_hidden_as(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd", &[], false).unwrap_err().contains("DOPPEL_ALLOW_SHELL"));
         let code = s(&[r"--user-data-dir=C:\t\p", r"--extensions-dir=C:\t\e"]);
-        assert_eq!(super::on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe", &code, false), Ok(false));
+        assert_eq!(on_hidden_as(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe", &code, false), Ok(false));
         // Notepad keeps its own reason, shells allowed or not.
-        assert!(super::on_hidden("cmd", &s(&["/c", "notepad"]), false).unwrap_err().contains("user's own tabs"));
-        assert!(super::on_hidden("notepad", &[], false).unwrap_err().contains("user's own tabs"));
+        assert!(on_hidden_as("cmd", &s(&["/c", "notepad"]), false).unwrap_err().contains("user's own tabs"));
+        assert!(on_hidden_as("notepad", &[], false).unwrap_err().contains("user's own tabs"));
         // Judged by name: other programs, those with a shell's name in theirs, and (known) other interpreters start.
         for command in ["mspaint", "cmdkey.exe", "bashful.exe", "shell.exe", "wtf", "python.exe", "node", r"C:\tools\cmd\app.exe", "run.bat.exe"] {
-            assert_eq!(super::on_hidden(command, &args, false), Ok(false), "{command}");
+            assert_eq!(on_hidden_as(command, &args, false), Ok(false), "{command}");
         }
     }
 
@@ -615,64 +679,79 @@ mod tests {
     }
 
     #[test]
-    fn a_one_instance_program_needs_a_profile_folder_of_its_own_on_the_hidden_desktop() {
-        // Refused without one, under any spelling or folder, saying what to add.
-        for command in ["msedge", "MSEDGE.EXE", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "chrome", "brave.exe", "Code.exe", "code.cmd", "Cursor"] {
-            let e = on_hidden(command, &s(&["https://example.com"])).unwrap_err();
-            assert!(e.contains("--user-data-dir=<an empty folder of its own>"), "{command}: {e}");
+    fn a_one_instance_program_gets_a_profile_folder_of_the_sessions_own_on_the_hidden_desktop() {
+        let home = |name: &str| format!(r"{HOME}\{name}");
+        // Without one, under any spelling or folder: a folder of the session's, named after the program, in front.
+        for (command, name) in [("msedge", "msedge"), ("MSEDGE.EXE", "msedge"), (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge"),
+            ("chrome", "chrome"), ("brave.exe", "brave"), ("Cursor", "cursor")]
+        {
+            let added = on_hidden_adds(command, &s(&["https://example.com"])).unwrap();
+            assert_eq!(added[0], format!("--user-data-dir={}", home(name)), "{command}");
         }
-        assert!(on_hidden("firefox", &[]).unwrap_err().contains("-profile"));
-        // Edge also needs --inprivate, VS Code also --extensions-dir.
-        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p"])).unwrap_err().contains("--inprivate"));
-        assert!(!on_hidden("msedge", &s(&["--inprivate"])).unwrap_err().contains("\"--inprivate\""));
-        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\p"])).unwrap_err().contains("--extensions-dir"));
-        // Given in the one spelling asked for: started, a path with a blank in it too (one argument).
-        assert_eq!(on_hidden("msedge", &s(&["--inprivate", r"--user-data-dir=C:\t\p", "about:blank"])), Ok(false));
-        assert_eq!(on_hidden("chrome.exe", &s(&[r"--user-data-dir=C:\t\p q"])), Ok(false));
-        assert_eq!(on_hidden("Cursor.exe", &s(&[r"--user-data-dir=C:\t\p"])), Ok(false));
-        assert_eq!(on_hidden("firefox.exe", &s(&["-profile", r"C:\t\p"])), Ok(false));
-        // Other spellings some programs take are refused (VS Code takes only this one; Chrome the first value).
-        assert!(on_hidden("chrome", &s(&[r"-user-data-dir=C:\t\p"])).is_err());
-        assert!(on_hidden("code", &s(&[r"--User-Data-Dir=C:\t\p", r"--extensions-dir=C:\t\e"])).is_err());
-        assert!(on_hidden("chrome.exe", &s(&[r#"--user-data-dir="C:\t\p q""#])).is_err(), "a quote would reach the program");
-        assert!(on_hidden("chrome", &s(&["--user-data-dir=", r"--user-data-dir=C:\t\p"])).is_err());
-        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p", "--InPrivate"])).is_err());
-        // A switch with no folder is no folder.
-        assert!(on_hidden("chrome", &s(&["--user-data-dir="])).is_err());
-        assert!(on_hidden("chrome", &s(&["--user-data-dir"])).is_err());
-        assert!(on_hidden("chrome", &s(&[r#"--user-data-dir="   ""#])).is_err());
+        // Edge also gets --inprivate, VS Code also an --extensions-dir; Firefox -profile and its folder.
+        assert_eq!(on_hidden_adds("msedge", &s(&["about:blank"])), Ok(vec![format!("--user-data-dir={}", home("msedge")), "--inprivate".into()]));
+        assert_eq!(on_hidden_adds("Code.exe", &s(&["a.txt"])), Ok(vec![format!("--user-data-dir={}", home("code")), format!("--extensions-dir={}", home("code extensions"))]));
+        assert_eq!(on_hidden_adds("firefox", &[]), Ok(vec!["-profile".into(), home("firefox")]));
+        let made = super::on_hidden("code", &[], true, std::path::Path::new(HOME)).unwrap().added.folders;
+        assert_eq!(made, [home("code"), home("code extensions")].map(std::path::PathBuf::from), "the folders to make before it starts");
+        // What is given in the one spelling taken is kept, and only what is missing is added.
+        assert_eq!(on_hidden_adds("msedge", &s(&["--inprivate", r"--user-data-dir=C:\t\p", "about:blank"])), Ok(vec![]));
+        assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p"])), Ok(s(&["--inprivate"])));
+        assert_eq!(on_hidden_adds("msedge", &s(&["--inprivate"])), Ok(vec![format!("--user-data-dir={}", home("msedge"))]));
+        assert_eq!(on_hidden_adds("code", &s(&[r"--user-data-dir=C:\t\p"])), Ok(vec![format!("--extensions-dir={}", home("code extensions"))]));
+        assert_eq!(on_hidden_adds("chrome.exe", &s(&[r"--user-data-dir=C:\t\p q"])), Ok(vec![]));
+        assert_eq!(on_hidden_adds("Cursor.exe", &s(&[r"--user-data-dir=C:\t\p"])), Ok(vec![]));
+        assert_eq!(on_hidden_adds("firefox.exe", &s(&["-profile", r"C:\t\p", "-private-window"])), Ok(vec![]));
+        // --inprivate in another spelling or after a blank: the one Edge is sure to take is added.
+        assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", "--InPrivate"])), Ok(s(&["--inprivate"])));
+        assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", " --inprivate"])), Ok(s(&["--inprivate"])));
+        // After a lone `--` nothing is a switch (Chromium, VS Code): what is only there is added in front.
+        assert_eq!(on_hidden_adds("chrome", &s(&["--", r"--user-data-dir=C:\t\p"])), Ok(vec![format!("--user-data-dir={}", home("chrome"))]));
+        assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", "--", "--inprivate"])), Ok(s(&["--inprivate"])));
+        assert_eq!(on_hidden_adds("chrome", &s(&[r"--user-data-dir=C:\t\p", "--", "--user-data-dir="])), Ok(vec![]), "after -- is data");
         // An argument is judged as the program gets it: a blank or a quote before the dashes makes no switch.
-        assert!(on_hidden("chrome", &s(&[r" --user-data-dir=C:\t\p"])).is_err());
-        assert!(on_hidden("chrome", &s(&[r#""--user-data-dir=C:\t\p""#])).is_err());
-        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p", " --inprivate"])).unwrap_err().contains("--inprivate"));
-        // Firefox: the folder is the next argument; `-profile=` and a lone `-profile` are no folder.
-        assert!(on_hidden("firefox", &s(&[r"-profile=C:\t\p"])).is_err());
-        assert!(on_hidden("firefox", &s(&["-profile"])).is_err());
-        assert!(on_hidden("firefox", &s(&["-profile", ""])).is_err());
-        assert!(on_hidden("firefox", &s(&["-profile", "-private-window"])).is_err(), "a switch is no folder");
-        // Another spelling of the same switch beside the right one is refused too (first or last may count).
-        for extra in ["--user-data-dir", "-user-data-dir=", "--USER-DATA-DIR=", r"/user-data-dir=C:\t\q"] {
+        assert_eq!(on_hidden_adds("chrome", &s(&[r" --user-data-dir=C:\t\p"])).map(|a| a.len()), Ok(1));
+        assert_eq!(on_hidden_adds("chrome", &s(&[r#""--user-data-dir=C:\t\p""#])).map(|a| a.len()), Ok(1));
+        // Given in a spelling programs differ on, empty or with a quote: refused, saying to leave it out or give it so.
+        for args in [&[r"-user-data-dir=C:\t\p"][..], &[r"--User-Data-Dir=C:\t\p"], &[r#"--user-data-dir="C:\t\p q""#], &["--user-data-dir="], &["--user-data-dir"],
+            &[r#"--user-data-dir="   ""#]]
+        {
+            let e = on_hidden("chrome", &s(args)).unwrap_err();
+            assert!(e.contains("\"--user-data-dir=<folder>\"") && e.contains("Leave it out"), "{args:?}: {e}");
+        }
+        assert!(on_hidden("code", &s(&[r"--User-Data-Dir=C:\t\p", r"--extensions-dir=C:\t\e"])).unwrap_err().contains("--user-data-dir"));
+        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\p", "--extensions-dir"])).unwrap_err().contains("--extensions-dir"));
+        // Another spelling of the same switch beside the right one, or the right one twice (first or last may count;
+        // VS Code fails to start on two).
+        for extra in ["--user-data-dir", "-user-data-dir=", "--USER-DATA-DIR=", r"/user-data-dir=C:\t\q", r"--user-data-dir=C:\t\b"] {
             assert!(on_hidden("chrome", &s(&[r"--user-data-dir=C:\t\p", extra])).is_err(), "{extra}");
             assert!(on_hidden("chrome", &s(&[extra, r"--user-data-dir=C:\t\p"])).is_err(), "{extra}");
         }
-        for bad in [&["-profile", "-profile", r"C:\t\p"][..], &["-profile", "", "-profile", r"C:\t\p"], &["-profile", "/private-window"], &["/profile", r"C:\t\p"]] {
-            assert!(on_hidden("firefox", &s(bad)).is_err(), "{bad:?}");
+        // Firefox: the folder is the next argument; `-profile=` and a lone `-profile` are no folder; it takes no lone `--`.
+        for bad in [&[r"-profile=C:\t\p"][..], &["-profile"], &["-profile", ""], &["-profile", "-private-window"], &["-profile", "-profile", r"C:\t\p"],
+            &["-profile", "", "-profile", r"C:\t\p"], &["-profile", "/private-window"], &["/profile", r"C:\t\p"], &["-profile", r"C:\t\a", "-profile", r"C:\t\b"],
+            &["--", "-profile", r"C:\t\p"]]
+        {
+            assert!(on_hidden("firefox", &s(bad)).unwrap_err().contains("\"-profile\", \"<folder>\""), "{bad:?}");
         }
-        assert_eq!(on_hidden("firefox", &s(&["-profile", r"C:\t\p", "-private-window"])), Ok(false));
-        // Once: the same switch twice, even in the right spelling, is refused (VS Code fails to start on two).
-        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\a", r"--user-data-dir=C:\t\b", r"--extensions-dir=C:\t\e"])).is_err());
-        assert!(on_hidden("firefox", &s(&["-profile", r"C:\t\a", "-profile", r"C:\t\b"])).is_err());
-        // After a lone `--` nothing is a switch (Chromium, VS Code): a switch only there is missing.
-        assert!(on_hidden("chrome", &s(&["--", r"--user-data-dir=C:\t\p"])).is_err());
-        assert!(on_hidden("msedge", &s(&[r"--user-data-dir=C:\t\p", "--", "--inprivate"])).unwrap_err().contains("--inprivate"));
-        assert!(on_hidden("code", &s(&[r"--user-data-dir=C:\t\p", "--", r"--extensions-dir=C:\t\e"])).is_err());
-        assert!(on_hidden("firefox", &s(&["--", "-profile", r"C:\t\p"])).is_err());
-        assert_eq!(on_hidden("chrome", &s(&[r"--user-data-dir=C:\t\p", "--", "--user-data-dir="])), Ok(false), "after -- is data");
         // VS Code Insiders' command-line wrapper.
-        assert!(on_hidden(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).is_err());
+        let insiders = on_hidden_adds(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).unwrap();
+        assert_eq!(insiders[0], format!("--user-data-dir={}", home("code-insiders")));
         // Other programs are not judged, nor a shell's argument.
-        assert_eq!(on_hidden("mspaint", &[]), Ok(false));
-        assert_eq!(on_hidden("chromedriver", &[]), Ok(false));
-        assert_eq!(on_hidden("cmd", &s(&["/c", "start", "msedge"])), Ok(true));
+        assert_eq!(on_hidden_adds("mspaint", &[]), Ok(vec![]));
+        assert_eq!(on_hidden_adds("chromedriver", &[]), Ok(vec![]));
+        assert_eq!(on_hidden_adds("cmd", &s(&["/c", "start", "msedge"])), Ok(vec![]));
+    }
+
+    /// The name and the path found for it are both judged: what the name got is not added a second time.
+    #[test]
+    fn a_profile_folder_is_added_once_for_a_name_and_the_program_found_for_it() {
+        // Edge comes with Windows 10 and 11, registered under App Paths.
+        let (path, start) = super::judged("msedge", &s(&["about:blank"]), true, std::path::Path::new(HOME)).unwrap();
+        assert!(path.to_ascii_lowercase().ends_with(r"\msedge.exe"), "{path}");
+        let folder = format!(r"--user-data-dir={HOME}\msedge");
+        assert_eq!(start.args, s(&[&folder, "--inprivate", "about:blank"]));
+        assert_eq!(start.added.args, s(&[&folder, "--inprivate"]));
+        assert_eq!(start.added.folders.len(), 1);
     }
 }

@@ -543,9 +543,17 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
         Action::Drag { from_x, from_y, to_x, to_y, button } => {
             input::drag((from_x, from_y), (to_x, to_y), button).map_err(|e| e.to_string())
         }
-        Action::Launch { command, args } => launch::launch(&command, &args, !hidden).map(|pid| {
-            res.data.insert("pid".into(), pid.into());
-        }),
+        Action::Launch { command, args } => {
+            // In the session's folder (hidden\<pid>, beside the mailbox), which is removed when the session ends.
+            let profiles = dir.parent().unwrap_or(dir).join("profiles");
+            launch::launch(&command, &args, !hidden, &profiles).map(|(pid, added)| {
+                res.data.insert("pid".into(), pid.into());
+                if !added.args.is_empty() {
+                    res.data.insert("added".into(), added.args.into());
+                    res.data.insert("profile".into(), added.folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().into());
+                }
+            })
+        }
         Action::ClipboardGet => clipboard::get().map(|text| clipboard_reply(&mut res, text)),
         Action::ClipboardSet { text, append } => clipboard::set(&text, append),
         Action::ClickRef { target, button, double } => refs::click(&target, button, double, hidden).map(|how| {

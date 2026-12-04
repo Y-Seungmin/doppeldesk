@@ -124,15 +124,21 @@ PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 �
 ### 숨은 데스크탑에서 앱 실행하기
 
 숨은 데스크탑은 사용자 세션을 같이 쓰므로, 사용자 데스크탑에서 이미 돌고 있는 프로그램이 새 창을 가져갑니다: 사용자의
-Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아니라 사용자 화면에 나타납니다. 브라우저와 Electron 앱에는 빈
-프로필 폴더를 따로 주면 별도 인스턴스가 됩니다:
+Edge가 열려 있을 때 Edge를 시작하면 창이 에이전트 화면이 아니라 사용자 화면에 나타납니다. 그래서 `launch`는 브라우저와
+Electron 앱에 세션 전용 프로필 폴더를 붙여 별도 인스턴스로 띄웁니다. 폴더는 새로 만든 빈 폴더이고(로그아웃 상태: 사용자의
+로그인이 하나도 없음) 세션이 끝나면 지워집니다. `launch`가 에이전트의 인자 앞에 붙이는 것:
 
-| 앱 | `launch` 인자 |
+| 앱 | 에이전트가 직접 주지 않으면 붙는 것 |
 |---|---|
-| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (`--inprivate`가 없으면 새 Edge 프로필이 사용자의 Windows Microsoft 계정으로 스스로 로그인하고 사용자 데이터를 동기화해 들여옴) |
-| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
-| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
-| 그 밖의 Electron 앱(Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (로그아웃 상태: 새 프로필에는 사용자의 로그인이 하나도 없음) |
+| Edge | `--user-data-dir=<folder> --inprivate` (`--inprivate`가 없으면 새 Edge 프로필이 사용자의 Windows Microsoft 계정으로 스스로 로그인하고 사용자 데이터를 동기화해 들여옴) |
+| Chrome, Brave, Vivaldi, Opera, Chromium | `--user-data-dir=<folder>` |
+| VS Code(Insiders 포함) | `--user-data-dir=<folder> --extensions-dir=<folder>` |
+| Firefox | `-profile <folder>` |
+| Cursor, Windsurf, Slack, Discord, Obsidian, Notion, Figma | `--user-data-dir=<folder>` |
+
+폴더는 `%LOCALAPPDATA%\doppeldesk\hidden\<서버 프로세스 번호>\profiles` 아래에 생깁니다. 세션 뒤에도 프로필을 남기려면
+에이전트가 직접 폴더를 줄 수 있습니다(`--user-data-dir=<folder>`, 한 번, 정확히 이 철자로). 같은 스위치를 다른 철자로 주면
+프로그램마다 받아들이는 철자가 달라서 거절됩니다.
 
 탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 이것들에는 Sandbox 백엔드를 쓰세요.
 

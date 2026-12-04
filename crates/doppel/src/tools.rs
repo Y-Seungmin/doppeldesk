@@ -230,7 +230,7 @@ impl Doppel {
 
     async fn do_launch(&self, a: LaunchArgs) -> Result<String, String> {
         let (r, _) = self.ask(Action::Launch { command: a.command.clone(), args: a.args }, Duration::from_secs(30)).await?;
-        Ok(format!("launched {} (pid {}){}", a.command, r.data.get("pid").cloned().unwrap_or_default(), changes(&r)))
+        Ok(format!("launched {} (pid {}){}{}", a.command, r.data.get("pid").cloned().unwrap_or_default(), added(&r), changes(&r)))
     }
 
     async fn windows(&self) -> Result<serde_json::Value, String> {
@@ -373,8 +373,8 @@ fn titles(windows: &serde_json::Value) -> String {
 const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in as window messages, so browsers, \
 Electron and standard controls work, but apps that read the real cursor (games, some custom-drawn UIs) may ignore \
 clicks. Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
-(a browser with the same profile) may open its window there instead: launch browsers and Electron apps with their \
-own --user-data-dir (see launch). The clipboard is the user's own, so clipboard_get, clipboard_set and the copy, cut \
+(a browser with the same profile) may open its window there instead: launch gives browsers and Electron apps a \
+profile folder of the session's own (see launch). The clipboard is the user's own, so clipboard_get, clipboard_set and the copy, cut \
 and paste keys (ctrl+c/x/v...) are refused here unless the user allowed them; type text with type_text. An app's own \
 copy and paste (menus, buttons) still reach the user's clipboard: avoid them unless the user asked.";
 
@@ -619,10 +619,9 @@ const SHARED_CLIPBOARD_ENV: &str = "DOPPEL_SHARED_CLIPBOARD";
 pub struct LaunchArgs {
     /// Program path or name on the agent desktop.
     pub command: String,
-    /// Command-line arguments. On the hidden desktop give browsers and Electron apps their own profile here,
-    /// e.g. Edge ["--inprivate", "--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", url] (InPrivate, or Edge signs the
-    /// fresh profile in with the user's Microsoft account and syncs their data), Chrome ["--user-data-dir=...", url],
-    /// VS Code ["--user-data-dir=C:\\Temp\\dd-code", "--extensions-dir=C:\\Temp\\dd-code-ext", file].
+    /// Command-line arguments, e.g. Edge ["--no-first-run", url]. On the hidden desktop browsers and Electron apps get
+    /// a profile folder of the session's own added unless one is given here (--user-data-dir=<folder>; VS Code also
+    /// --extensions-dir=<folder>; Firefox -profile <folder>), and Edge --inprivate.
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -727,6 +726,25 @@ fn done_json(json: String) -> CallToolResult {
         blocks.push(ContentBlock::text(format!("Note: {}.", notes.join("; "))));
     }
     CallToolResult::success(blocks)
+}
+
+/// What launch added to the program's arguments on the hidden desktop (a profile folder of the session's own,
+/// Edge's --inprivate), as the guest reported it.
+fn added(r: &doppel_proto::Response) -> String {
+    let list = |key: &str| -> Vec<String> {
+        let all = r.data.get(key).and_then(|v| v.as_array());
+        all.map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let (args, folders) = (list("added"), list("profile"));
+    if args.is_empty() {
+        return String::new();
+    }
+    let folder = if folders.is_empty() {
+        ""
+    } else {
+        " (a profile folder of this session's own: new and empty, so signed in nowhere, and removed when the session ends)"
+    };
+    format!(" with {} added in front of its args{folder}", args.join(" "))
 }
 
 /// The result text, then what became of earlier calls that timed out (see `Mailbox::collect_late`).
@@ -991,11 +1009,12 @@ notepad is refused (Windows 11 Notepad reopens the user's own tabs, and typing w
 so are shells, script hosts and batch files (cmd, powershell, pwsh, powershell_ise, conhost, wt, WindowsTerminal, OpenConsole, wsl, bash, git-bash, sh, wscript, cscript, mshta, \
 .bat, .cmd) unless the user set DOPPEL_ALLOW_SHELL=1: run commands and write files with your own tools, it is the same \
 computer; a program that is already running on the user's desktop hands new windows to that instance, so they open on the user's \
-screen. Start browsers (Edge, Chrome) and Electron apps (VS Code, Cursor, Slack...) with their own empty profile folder, \
---user-data-dir=<folder> (VS Code also --extensions-dir=<folder>), which makes them a separate instance; Edge also \
---inprivate, or it signs the fresh profile in with the user's Microsoft account and syncs their data (Firefox: \
--profile <folder>). Without these the known ones are refused. Explorer and \
-Office cannot be separated this way; use the Sandbox backend for them. Not needed in Windows Sandbox."
+screen. So browsers (Edge, Chrome, Firefox) and Electron apps (VS Code, Cursor, Slack...) get a profile folder of the \
+session's own, new and empty (signed in nowhere) and removed when the session ends, which makes them a separate instance: \
+--user-data-dir=<folder> (VS Code also --extensions-dir=<folder>; Firefox -profile <folder>) is added in front of the \
+args unless they give one, written exactly so and once (another spelling is refused); Edge also gets --inprivate, or it \
+would sign the fresh profile in with the user's Microsoft account and sync their data. The reply says what was added. \
+Explorer and Office cannot be separated this way; use the Sandbox backend for them. Not needed in Windows Sandbox."
     )]
     async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {
         match self.do_launch(a).await {

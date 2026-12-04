@@ -101,16 +101,17 @@ because a console's text is not a value that can be read back: that is expected 
 **No Notepad on the hidden desktop**: `launch` refuses it. Windows 11 Notepad reopens the user's own saved tabs,
 so what you type would go into their documents, and its process stays behind after `session_stop`. Do not reach
 it another way (a shell's `start`, a file association). Write text files with your own tools; to edit one,
-use an editor with a profile folder of its own (VS Code, below) or the Sandbox backend.
+use an editor such as VS Code (it gets a profile folder of its own, below) or the Sandbox backend.
 
 On the **hidden desktop**, a program that is already open on the user's desktop takes over new windows, so they
-would appear on the user's screen. Give browsers and Electron apps their own empty profile folder:
-
-- Edge: `args: ["--inprivate", "--user-data-dir=C:\\Temp\\dd-edge", "--no-first-run", "<url>"]`. Keep
-  `--inprivate`: a fresh Edge profile otherwise signs itself in with the user's Windows Microsoft account and starts
-  syncing their favourites, history and passwords into it (seen on 2026-11-19).
-- Chrome: `args: ["--user-data-dir=C:\\Temp\\dd-chrome", "--no-first-run", "<url>"]`
-- VS Code / Cursor: `args: ["--user-data-dir=C:\\Temp\\dd-code", "--extensions-dir=C:\\Temp\\dd-code-ext", "<file>"]`
+would appear on the user's screen. So `launch` gives browsers and Electron apps (Edge, Chrome, Firefox, VS Code,
+Cursor, Slack...) a profile folder of the session's own, new and empty, and removes it when the session ends:
+`--user-data-dir=<folder>` (VS Code also `--extensions-dir`, Firefox `-profile <folder>`) is added in front of your
+args, and Edge also gets `--inprivate` (a fresh Edge profile otherwise signs itself in with the user's Windows
+Microsoft account and syncs their favourites, history and passwords into it). The reply says what was added. Just
+launch them: `command: "msedge", args: ["--no-first-run", "<url>"]`. Launching the same program again in the session
+uses the same folder (its open instance takes the new window). Give `--user-data-dir=<folder>` yourself only to keep
+a profile beyond the session, once and written exactly so; another spelling of it is refused.
 
 A fresh profile (or InPrivate window) is signed out of everything. Explorer and Office cannot be separated this way; on the hidden
 desktop, do not open them, and ask for the Sandbox backend if the task needs them.

@@ -128,15 +128,22 @@ Status: **early**. On the hidden desktop the 18 v1 tools are run end to end (`sc
 ### Launching apps on the hidden desktop
 
 The hidden desktop shares your session, so a program that is already running on your desktop takes over new
-windows: start Edge while your own Edge is open and the window appears on your screen, not the agent's. Give
-browsers and Electron apps their own empty profile folder, which makes them a separate instance:
+windows: start Edge while your own Edge is open and the window appears on your screen, not the agent's. So `launch`
+gives browsers and Electron apps a profile folder of the session's own, which makes them a separate instance. It is
+new and empty (signed out: none of your logins) and is removed when the session ends; what `launch` adds in front of
+the agent's args:
 
-| App | `launch` args |
+| App | Added unless the agent gives its own |
 |---|---|
-| Edge | `--inprivate --user-data-dir=C:\Temp\dd-edge --no-first-run <url>` (without `--inprivate` a fresh Edge profile signs itself in with your Windows Microsoft account and syncs your data into it) |
-| Chrome | `--user-data-dir=C:\Temp\dd-chrome --no-first-run <url>` |
-| VS Code, Cursor | `--user-data-dir=C:\Temp\dd-code --extensions-dir=C:\Temp\dd-code-ext <file>` |
-| Other Electron apps (Slack, Discord, Obsidian...) | `--user-data-dir=<folder>` (signed out: the new profile has none of your logins) |
+| Edge | `--user-data-dir=<folder> --inprivate` (without `--inprivate` a fresh Edge profile signs itself in with your Windows Microsoft account and syncs your data into it) |
+| Chrome, Brave, Vivaldi, Opera, Chromium | `--user-data-dir=<folder>` |
+| VS Code (and Insiders) | `--user-data-dir=<folder> --extensions-dir=<folder>` |
+| Firefox | `-profile <folder>` |
+| Cursor, Windsurf, Slack, Discord, Obsidian, Notion, Figma | `--user-data-dir=<folder>` |
+
+The folders are under `%LOCALAPPDATA%\doppeldesk\hidden\<server's process id>\profiles`. An agent may give a folder of
+its own (`--user-data-dir=<folder>`, once and written exactly so) to keep a profile beyond the session; another spelling
+of the switch is refused, as programs differ in which spelling they take.
 
 Explorer and Office cannot be separated this way; use the Sandbox backend for them.
 
