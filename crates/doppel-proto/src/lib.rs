@@ -611,6 +611,10 @@ pub enum Action {
     },
     /// Wait until the screen has not changed for `quiet_ms` (a blinking caret aside), at most `timeout_ms`.
     WaitIdle { quiet_ms: u32, timeout_ms: u32 },
+    /// Wait until the window whose title contains `window` (front-most match) is more than one colour in a picture,
+    /// at most `timeout_ms`: one that has just opened may not have drawn itself yet. Answers `painted` (false when
+    /// the time ran out; left out when the window is not there) and `waited_ms`.
+    WaitPainted { window: String, timeout_ms: u32 },
     /// UI Automation tree. `window`: title substring (default the foreground window); `depth` default 6;
     /// `find`: only the controls whose name or id contains this, searched through the whole window.
     UiTree {

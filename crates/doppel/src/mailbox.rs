@@ -104,6 +104,7 @@ impl Mailbox {
                 | Action::UiTree { .. }
                 | Action::ClipboardGet
                 | Action::WaitIdle { .. }
+                | Action::WaitPainted { .. }
                 | Action::HandOff { reason: None, cancel: false, .. }
         );
         let what = serde_json::to_value(&action).ok().and_then(|v| v.get("action")?.as_str().map(str::to_string)).unwrap_or_default();

@@ -78,6 +78,36 @@ fn changed_pixels(current: &[u8], previous: &[u8]) -> bool {
     current.as_chunks::<4>().0.iter().zip(previous.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count() > CARET_PIXELS
 }
 
+/// Whether a picture (BGRA) is all one colour: at most one pixel in a thousand is more than a little off the first.
+/// A window that has opened but not drawn itself yet comes out so (Chromium: all white, seen 2026-12-03 on a fast PC
+/// in a screenshot taken as soon as wait_for saw Edge's title); a drawn one has its frame, text, controls.
+fn one_colour(px: &[u8]) -> bool {
+    let all = px.as_chunks::<4>().0;
+    let Some(first) = all.first() else { return true };
+    all.iter().filter(|p| (0..3).any(|c| p[c].abs_diff(first[c]) > 16)).count() <= all.len() / 1000
+}
+
+/// Wait until the window whose title contains `window` is more than one colour in a picture of the agent desktop
+/// (where it is: a window in front of it counts as its picture), at most `timeout`. (painted, ms waited): None when
+/// the window is not there (gone, minimized, hidden), false when the time ran out.
+pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bool>, u64) {
+    let t0 = Instant::now();
+    loop {
+        let Ok(Some(crop)) = crate::capture::crop_for(None, Some(window)) else {
+            return (None, t0.elapsed().as_millis() as u64);
+        };
+        let [x, y, cw, ch] = crop.rect;
+        let painted = crate::capture::grab_screen(hidden).is_ok_and(|(w, h, px)| {
+            // The window's part, if the picture still has the screen's size (it may have changed meanwhile).
+            (x + cw) as u32 <= w && (y + ch) as u32 <= h && !one_colour(&crate::capture::cut(&px, w, crop.rect))
+        });
+        if painted || t0.elapsed() >= timeout {
+            return (Some(painted), t0.elapsed().as_millis() as u64);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
 /// Wait until the screen has not changed for `quiet`; Err when it is still changing after `timeout`. Ok(ms waited).
 pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64, String> {
     let t0 = Instant::now();
@@ -108,6 +138,27 @@ pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_not_drawn_yet_is_one_colour_and_a_drawn_one_is_not() {
+        let white = [255, 255, 255, 255].repeat(10_000);
+        assert!(one_colour(&white) && one_colour(&[]));
+        // A few stray pixels (one in a thousand) and small differences (no more than 16) are still one colour.
+        let mut almost = white.clone();
+        for px in almost[4..].as_chunks_mut::<4>().0 {
+            px[1] = 240;
+        }
+        for px in almost[(10_000 - 10) * 4..].as_chunks_mut::<4>().0 {
+            px[..3].fill(0);
+        }
+        assert!(one_colour(&almost));
+        // Text or a frame: more than that differs.
+        let mut drawn = white;
+        for px in drawn[(10_000 - 11) * 4..].as_chunks_mut::<4>().0 {
+            px[2] = 0;
+        }
+        assert!(!one_colour(&drawn));
+    }
 
     #[test]
     fn idle_tolerates_caret_pixels_and_ignores_alpha() {

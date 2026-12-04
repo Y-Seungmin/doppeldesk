@@ -38,6 +38,25 @@ async fn idle_wait_sends_clamped_times_and_reports_the_guests_elapsed_time() {
 }
 
 #[tokio::test]
+async fn a_title_wait_waits_for_the_windows_first_picture_and_says_when_there_is_none() {
+    let f = Fixture::new().await;
+    let windows = json!({"ok":true,"data":{"windows":[{"title":"other"},{"title":"Docs - Edge"}]}});
+    // Drawn; still one colour when the guest's wait ran out; the window gone meanwhile (no answer to judge by).
+    for (seq, data, note) in [(1, json!({"painted":true,"waited_ms":120}), false), (3, json!({"painted":false,"waited_ms":3000}), true), (5, json!({"waited_ms":0}), false)] {
+        let guest = async {
+            assert!(matches!(f.reply(seq, windows.clone()).await, Action::ListWindows));
+            let action = f.reply(seq + 1, json!({"ok":true,"data":data})).await;
+            // The whole title, so the guest finds that window; at most 3 s, well inside the 10 s the caller gave.
+            assert!(matches!(action, Action::WaitPainted { ref window, timeout_ms: 3000 } if window == "Docs - Edge"), "{action:?}");
+        };
+        let (result, ()) = tokio::join!(f.server.wait_for(args(json!({"title":"docs"}))), guest);
+        let text = result_text(&result, false);
+        assert!(text.starts_with("window \"Docs - Edge\" after "), "{text}");
+        assert_eq!(text.contains("still all one colour 3.0 s later"), note, "{text}");
+    }
+}
+
+#[tokio::test]
 async fn control_wait_retries_a_missing_or_busy_window_and_stops_on_other_errors() {
     let f = Fixture::new().await;
     let options = json!({"control":"applyButton","window":"Settings","timeout_ms":5000});

@@ -562,6 +562,14 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                 res.data.insert("waited_ms".into(), ms.into());
             })
         }
+        Action::WaitPainted { window, timeout_ms } => {
+            let (painted, ms) = changes::wait_painted(&window, Duration::from_millis(timeout_ms as u64), hidden);
+            if let Some(painted) = painted {
+                res.data.insert("painted".into(), painted.into());
+            }
+            res.data.insert("waited_ms".into(), ms.into());
+            Ok(())
+        }
         Action::UiTree { window, depth, find, offscreen } => ui_tree::tree(window.as_deref(), depth.unwrap_or(6).clamp(1, 30), find.as_deref(), offscreen).map(|t| {
             res.data.insert("tree".into(), t.text.into());
             if t.too_deep {

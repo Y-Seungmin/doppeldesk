@@ -304,7 +304,7 @@ impl Doppel {
             let met = met.filter(|_| Instant::now() <= deadline);
             if let Some(found) = met {
                 return Ok(match &wait {
-                    Wait::Title(_) => format!("window {found:?} after {secs:.1} s"),
+                    Wait::Title(_) => format!("window {found:?} after {secs:.1} s{}", self.first_paint(&found, deadline).await),
                     Wait::TitleGone(t) => format!("no window title contains {t:?} after {secs:.1} s"),
                     Wait::Control(_) => format!("after {secs:.1} s:\n{}", found.trim_end()),
                 });
@@ -317,7 +317,30 @@ impl Doppel {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+
+    /// After a title wait: until the window has drawn itself (more than one colour), at most `FIRST_PAINT` and
+    /// before `deadline`, so a screenshot taken next shows it. On a fast PC the title came before the first picture
+    /// (2026-12-03: a screenshot taken at once was white where Edge was, one 3 s later right). A note for the reply
+    /// when it has not drawn by then; nothing when it has, or when the guest could not say.
+    async fn first_paint(&self, title: &str, deadline: Instant) -> String {
+        // The guest's own wait ends a little before the deadline, so its answer comes back in time.
+        let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_millis(200)).min(FIRST_PAINT);
+        if left < Duration::from_millis(100) {
+            return String::new();
+        }
+        let action = Action::WaitPainted { window: title.to_string(), timeout_ms: left.as_millis() as u32 };
+        match self.ask_until(action, deadline).await {
+            Ok((r, _)) if r.data.get("painted").and_then(|p| p.as_bool()) == Some(false) => {
+                let ms = r.data.get("waited_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                format!("; it was still all one colour {:.1} s later (it may not have drawn itself yet: look again before acting on it)", ms as f64 / 1000.0)
+            }
+            _ => String::new(),
+        }
+    }
 }
+
+/// How long a title wait goes on waiting for the window's first picture (`first_paint`).
+const FIRST_PAINT: Duration = Duration::from_secs(3);
 
 enum Wait {
     Title(String),
