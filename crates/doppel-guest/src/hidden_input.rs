@@ -42,9 +42,12 @@ const VK_MENU: u16 = 0x12; // alt
 /// character typed right after a click can arrive in the middle of it and get lost (seen in the viewer test).
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// How long a left drag waits before its release: the moves of a drag, one a frame, for an app that takes no more
-/// (`drag`), at 50 frames a second.
-const RELEASE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How many moves a drag makes here. Few: an app that reads its queue at once gets them all, as it gets one merged
+/// move from a real mouse, and one that takes a move a frame (Godot 4.7, see `drag`) must catch up on each.
+const DRAG_MOVES: i32 = 5;
+
+/// How long a left drag waits before its release (`drag`): its moves so far, one a frame, at 20 frames a second.
+const RELEASE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The control the last click went to, so typing right after a click lands there.
 static LAST_CLICK: Mutex<usize> = Mutex::new(0);
@@ -575,10 +578,9 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
     // The moves follow one another with no pause. An app that asks for WM_MOUSELEAVE soon gets one here, where the
     // real cursor is not over it, and Blender answers it with GetCursorPos, which fails on this desktop and puts its
     // pointer at 0,0 (GHOST_SystemWin32.cc, WM_MOUSELEAVE); that message comes after what is in the queue then.
-    let steps = crate::input::DRAG_STEPS;
     let end = make_lparam(to.0.saturating_sub(ox), to.1.saturating_sub(oy));
-    for i in 1..=steps {
-        let (x, y) = (crate::input::along(from.0, to.0, i, steps), crate::input::along(from.1, to.1, i, steps));
+    for i in 1..=DRAG_MOVES {
+        let (x, y) = (crate::input::along(from.0, to.0, i, DRAG_MOVES), crate::input::along(from.1, to.1, i, DRAG_MOVES));
         post(target, WM_MOUSEMOVE, mk, make_lparam(x.saturating_sub(ox), y.saturating_sub(oy)))?;
     }
     // A left drag is released only after a pause, at the end point again. Godot 4.7 takes one WM_MOUSEMOVE a frame
@@ -599,12 +601,14 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
 pub fn scroll(x: i32, y: i32, dy: i32) -> Result<(), String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
     let delta: i16 = if dy > 0 { -120 } else { 120 };
-    // Each turn of the wheel comes after a move to the same point, as with a real mouse: an app that lost track of
-    // the pointer (Blender, after the WM_MOUSELEAVE above) scrolls where it is told, not at 0,0 (found 2026-12-04:
-    // the wheel alone did not zoom Blender's 3D view). A menu window reads screen coordinates, as in `click`.
+    // The wheel comes after a move to the same point, as with a real mouse: an app that lost track of the pointer
+    // (Blender, after the WM_MOUSELEAVE in `drag`) scrolls where it is told, not at 0,0 (found 2026-12-04: the wheel
+    // alone did not zoom Blender's 3D view). One move, queued with all the turns before Blender's next WM_MOUSELEAVE:
+    // more would be frames for Godot to catch up on before a drag. A menu window reads screen coordinates, as in
+    // `click`.
     let at = if is_menu_window(target) { make_lparam(x, y) } else { make_lparam(p.x, p.y) };
+    post(target, WM_MOUSEMOVE, 0, at)?;
     for _ in 0..dy.unsigned_abs().min(100) {
-        post(target, WM_MOUSEMOVE, 0, at)?;
         post(target, WM_MOUSEWHEEL, (delta as u16 as usize) << 16, make_lparam(x, y))?; // wheel lParam is in screen pixels
     }
     Ok(())
