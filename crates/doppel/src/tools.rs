@@ -1185,7 +1185,7 @@ impl ServerHandler for Doppel {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("doppeldesk", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch. For what only the person can do there (a sign-in, a robot check), ask with hand_off. When the task is done, end with session_stop (unless the user wants to keep looking at the result). If the doppeldesk skill is installed, read it before the first session. When a tool fails, do it again only if the error says nothing was done or to try again; otherwise look (screenshot, list_windows) at what happened first.",
+                "Your own Windows desktop, separate from the user's: start it with session_start, look with screenshot, act with click/type_text/key/scroll/launch. For what only the person can do there (a sign-in, a robot check), ask with hand_off. When the task is done, end with session_stop, unless the user wants to keep looking at the result (in the Sandbox, first get out what the user needs: stopping throws it away). If the doppeldesk skill is installed, read it before the first session. When a tool fails, do it again only if the error says nothing was done or to try again; otherwise look (screenshot, list_windows) at what happened first.",
             )
     }
 }
