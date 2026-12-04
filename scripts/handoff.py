@@ -41,7 +41,7 @@ class Viewer:
     def __init__(self, mb, viewer, seq):
         self.mb, self.viewer, self.seq, self.token = mb, viewer, seq, 0
 
-    def send(self, actions=(), hold=False, release=False, expired=False, token=None):
+    def send(self, actions=(), hold=False, release=False, expired=False, token=None, within=None):
         self.seq += 1
         seq = self.seq
         session = read_json(os.path.join(self.mb, "guest-alive.json"))["session"]
@@ -49,6 +49,8 @@ class Viewer:
                  "token": self.token if token is None else token}
         if expired:
             batch["expires_ms"] = int(time.time() * 1000) - 1000  # the viewer gave up on it a second ago
+        if within:
+            batch["expires_ms"] = int(time.time() * 1000) + within * 1000  # as a real viewer: it gives up after that
         body = json.dumps(batch).encode()
         with open(os.path.join(self.mb, "ctl.json"), "r+b") as f:
             f.write(body + b" " * (4096 - len(body)))
@@ -296,6 +298,54 @@ try:
     _, tree = call(c, "ui_tree", window=w["title"])
     typed = re.search(r'Edit "[^"]*".* value="([^"]*)"', tree)
     check("what came after a miss in the same batch was not typed (what was sent later was)", typed and typed.group(1) == "KEPT", tree[:200])
+
+    # --- the person asks for control while the agent's wait_for runs in the guest (a window's first picture, the
+    # screen still): the wait stops and the control is given at once, not when the wait has run out (a real viewer
+    # gives up after 3 s)
+    def waiting(args, then):
+        """Run wait_for with `args` while `then` asks for control; (the time the ask took, its ack, the reply, how long
+        wait_for took)."""
+        got = {}
+        def run():
+            t0 = time.time()
+            got["r"] = call(c, "wait_for", **args)
+            got["s"] = time.time() - t0
+        th = threading.Thread(target=run)
+        th.start()
+        time.sleep(then)
+        t0 = time.time()
+        ack = v.send(hold=True, within=3)
+        took = time.time() - t0
+        th.join(30)
+        return took, ack, got.get("r", (False, "no reply")), got.get("s", -1)
+    def hand_back():
+        v.send(release=True)
+        call(c, "hand_off")
+        call(c, "key", keys="shift")
+    # A window all of one colour (no frame, nothing in it) has not drawn itself: wait_for waits up to 3 s for its
+    # first picture after the title is there.
+    blank = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = 'dd blank'; "
+             "$f.FormBorderStyle = 'None'; $f.BackColor = 'White'; $f.StartPosition = 'Manual'; "
+             "$f.Location = New-Object Drawing.Point(500, 300); $f.Width = 400; $f.Height = 250; [Windows.Forms.Application]::Run($f)")
+    call(c, "launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", blank])
+    wait(lambda: form(c, "dd blank"), 30)
+    took, ack, (err, t), secs = waiting({"title": "dd blank", "timeout_ms": 10000}, 0.7)
+    check("asked for while wait_for waits for a window's first picture, the control is given at once", held(ack) and took < 1, "%.2f s %s" % (took, ack))
+    check("... and wait_for ends then, with the window found", not err and t.startswith('window "dd blank"') and secs < 2, "%.1f s %s" % (secs, t[:100]))
+    hand_back()
+    call(c, "window", window="dd blank", action="close")
+    # A clock that changes 20 times a second: the screen is never still.
+    tick = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = 'dd ticking'; "
+            "$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(500, 300); $f.Width = 500; $f.Height = 250; "
+            "$l = New-Object Windows.Forms.Label; $l.Dock = 'Fill'; $l.Font = New-Object Drawing.Font('Consolas', 36); $f.Controls.Add($l); "
+            "$t = New-Object Windows.Forms.Timer; $t.Interval = 50; $t.Add_Tick({ $l.Text = [DateTime]::Now.ToString('HH:mm:ss.ff') }); $t.Start(); "
+            "[Windows.Forms.Application]::Run($f)")
+    call(c, "launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", tick])
+    call(c, "wait_for", title="dd ticking", timeout_ms=30000)
+    took, ack, (err, t), secs = waiting({"idle": True, "quiet_ms": 500, "timeout_ms": 20000}, 1.5)
+    check("asked for while wait_for waits for a still screen, the control is given at once", held(ack) and took < 1, "%.2f s %s" % (took, ack))
+    check("... and wait_for stops at once with an error that says why", err and "the person asked for control" in t and secs < 3, "%.1f s %s" % (secs, t[:140]))
+    hand_back()
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 print("handoff", "ok" if results and all(results) else "FAILED")

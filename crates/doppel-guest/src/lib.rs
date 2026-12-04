@@ -163,8 +163,6 @@ pub fn run(args: &[String]) {
     let inbox = dir.join(INBOX_NAME);
     let mut done = 0u64;
     let ctl = dir.join(CTL_NAME);
-    // The last batch run of each viewer (its id, its batch number): the numbers are each viewer's own.
-    let mut ctl_done: Vec<(u64, u64)> = Vec::new();
     {
         let dir = dir.clone();
         std::thread::spawn(move || live::run(dir, hidden));
@@ -209,7 +207,7 @@ pub fn run(args: &[String]) {
             unwiped = None;
         }
         // Input from the person at the viewer. Only plain input is run; replies would have nowhere to go.
-        let batch = read_shared(&ctl).and_then(|raw| decode_control(&raw, 0).map(|c| (raw, c))).filter(|(_, c)| new_batch(&ctl_done, c.viewer, c.seq));
+        let batch = read_shared(&ctl).and_then(|raw| decode_control(&raw, 0).map(|c| (raw, c))).filter(|(_, c)| new_batch(&ctl_done(), c.viewer, c.seq));
         if let Some((raw, c)) = batch {
             // What the person typed is in that file as plain text: it is blanked as soon as it was read (the viewer
             // writes its next batch only after the answer to this one).
@@ -281,7 +279,7 @@ pub fn run(args: &[String]) {
                 // Not the error's words: they quote window titles and keys.
                 input_log::line(&dir, &format!("batch of viewer {:x} answered with an error", c.viewer));
             }
-            ran_batch(&mut ctl_done, c.viewer, c.seq);
+            ran_batch(&mut ctl_done(), c.viewer, c.seq);
             let (holder, token) = turns.holder();
             let ack = ControlAck { seq: c.seq, error, viewer: c.viewer, holder, token, held: hidden_input::take_held(), over: hidden_input::take_over(), hovers: true };
             unsent_ack = (!put(&dir, CTL_ACK_NAME, &serde_json::to_value(&ack).unwrap_or_default())).then_some(ack);
@@ -374,6 +372,30 @@ fn run_inputs(actions: Vec<Action>, mut run: impl FnMut(Action) -> Option<String
 /// Whether a viewer's batch is one the guest has not run yet.
 fn new_batch(done: &[(u64, u64)], viewer: u64, seq: u64) -> bool {
     done.iter().find(|d| d.0 == viewer).is_none_or(|d| seq > d.1)
+}
+
+/// The last batch run of each viewer (its id, its batch number): the numbers are each viewer's own. Here and not
+/// in the loop, so that a wait of the agent's can look at it (`control_asked`).
+static CTL_DONE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn ctl_done() -> std::sync::MutexGuard<'static, Vec<(u64, u64)>> {
+    CTL_DONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A person asks for control of this session at a viewer, in a batch the loop has not run yet and its viewer still
+/// waits for. A wait of the agent's (wait_for: the screen still, a window's first picture) stops for it: the loop
+/// takes up the person's batches only between the agent's requests, and a viewer gives up after 3 s.
+pub(crate) fn control_asked(dir: &Path) -> bool {
+    read_shared(&dir.join(CTL_NAME))
+        .is_some_and(|raw| asks_control(&raw, SESSION.load(std::sync::atomic::Ordering::Relaxed), &ctl_done(), doppel_proto::now_ms()))
+}
+
+/// `control_asked`, of `raw` as read from `ctl.json`. Only a hold with no token and no input: any other batch of a
+/// viewer not in control is refused when it is read (`Turns::admit`), and while the agent's request runs nobody is.
+fn asks_control(raw: &[u8], session: u64, done: &[(u64, u64)], now: u64) -> bool {
+    decode_control(raw, 0).is_some_and(|c| {
+        c.hold && c.token == 0 && c.actions.is_empty() && c.session == session && (c.expires_ms == 0 || now <= c.expires_ms) && new_batch(done, c.viewer, c.seq)
+    })
 }
 
 /// How many viewers' batch numbers are remembered (the least recent is forgotten first).
@@ -573,12 +595,12 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
             res.data.insert("windows".into(), w.into());
         }),
         Action::WaitIdle { quiet_ms, timeout_ms } => {
-            changes::wait_idle(Duration::from_millis(quiet_ms as u64), Duration::from_millis(timeout_ms as u64), hidden).map(|ms| {
+            changes::wait_idle(Duration::from_millis(quiet_ms as u64), Duration::from_millis(timeout_ms as u64), hidden, || control_asked(dir)).map(|ms| {
                 res.data.insert("waited_ms".into(), ms.into());
             })
         }
         Action::WaitPainted { window, timeout_ms } => {
-            let (painted, ms) = changes::wait_painted(&window, Duration::from_millis(timeout_ms as u64), hidden);
+            let (painted, ms) = changes::wait_painted(&window, Duration::from_millis(timeout_ms as u64), hidden, || control_asked(dir));
             if let Some(painted) = painted {
                 res.data.insert("painted".into(), painted.into());
             }
@@ -756,5 +778,29 @@ mod tests {
             ran_batch(&mut done, v, 1);
         }
         assert_eq!(done.len(), CTL_VIEWERS);
+    }
+
+    #[test]
+    fn a_wait_stops_only_for_a_viewer_asking_for_control_of_this_session_that_still_waits() {
+        let batch = |over: serde_json::Value| {
+            let mut b = serde_json::json!({"seq": 9, "session": 7, "viewer": 3, "hold": true, "token": 0, "actions": [], "expires_ms": 2_000});
+            b.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
+            serde_json::to_vec(&b).unwrap()
+        };
+        let asks = |raw: &[u8]| asks_control(raw, 7, &[(3, 8)], 1_000);
+        assert!(asks(&batch(serde_json::json!({}))));
+        assert!(asks(&batch(serde_json::json!({"expires_ms": 0}))), "a batch with no time limit");
+        for (why, over) in [
+            ("not a hold", serde_json::json!({"hold": false})),
+            ("the beat of a control (a token)", serde_json::json!({"token": 5})),
+            ("input with it", serde_json::json!({"actions": [{"action": "click", "x": 1, "y": 1}]})),
+            ("another session", serde_json::json!({"session": 8})),
+            ("its viewer gave up on it", serde_json::json!({"expires_ms": 999})),
+            ("run already", serde_json::json!({"seq": 8})),
+        ] {
+            assert!(!asks(&batch(over)), "{why}");
+        }
+        // Blanked after it was read, or nothing there.
+        assert!(!asks(&[b' '; 64]) && !asks(b""));
     }
 }

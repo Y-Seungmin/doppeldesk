@@ -104,8 +104,9 @@ fn judged_part(rect: [i32; 4], frame: [i32; 4]) -> Option<[i32; 4]> {
 /// change meanwhile) has a picture of its own that is more than one colour in a picture of the agent desktop (where
 /// it is: a window in front of it counts as its picture; not the grey box of one that does not answer, nor what
 /// shows where one that came out all black was left out), at most `timeout`. (painted, ms waited): None when the window is not there (gone,
-/// minimized, hidden, off the screen), false when the time ran out.
-pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bool>, u64) {
+/// minimized, hidden, off the screen) or `stop` said to stop (a person asks for control: `control_asked`), false
+/// when the time ran out.
+pub fn wait_painted(window: &str, timeout: Duration, hidden: bool, stop: impl Fn() -> bool) -> (Option<bool>, u64) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
@@ -113,6 +114,9 @@ pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bo
     let ms = || t0.elapsed().as_millis() as u64;
     let Ok(h) = crate::windows_list::find(window) else { return (None, ms()) };
     loop {
+        if stop() {
+            return (None, ms());
+        }
         let part = unsafe {
             let (mut r, mut f) = (RECT::default(), RECT::default());
             let shown = IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool();
@@ -133,12 +137,19 @@ pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bo
     }
 }
 
-/// Wait until the screen has not changed for `quiet`; Err when it is still changing after `timeout`. Ok(ms waited).
-pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool) -> Result<u64, String> {
+/// Wait until the screen has not changed for `quiet`; Err when it is still changing after `timeout`, or when `stop`
+/// says to stop (a person asks for control: `control_asked`). Ok(ms waited).
+pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool, stop: impl Fn() -> bool) -> Result<u64, String> {
     let t0 = Instant::now();
     let mut last: Option<(u32, u32, Vec<u8>)> = None;
     let mut still_since = t0;
     loop {
+        if stop() {
+            return Err(format!(
+                "stopped waiting after {:.1} s: the person asked for control of the agent desktop at a viewer. Wait for them to hand it back: hand_off with wait_s waits",
+                t0.elapsed().as_secs_f64()
+            ));
+        }
         let (w, h, px) = crate::capture::grab_screen(hidden).map_err(|e| e.to_string())?;
         let changed = match &last {
             Some((lw, lh, lpx)) if (*lw, *lh) == (w, h) => {
