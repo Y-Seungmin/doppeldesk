@@ -93,7 +93,10 @@ fn no_shell(name: &str) -> String {
 pub struct Added {
     pub args: Vec<String>,
     pub folders: Vec<PathBuf>,
-    /// One of `folders` was made by this launch (`launch_hidden`); the others were made by an earlier one of the session.
+    /// The profile folder among `folders` (`--user-data-dir`, Firefox's `-profile`), the one signed in to: not VS
+    /// Code's extensions folder.
+    pub profile: Option<PathBuf>,
+    /// `profile` was made by this launch (`launch_hidden`), not by an earlier one of the session.
     pub made: bool,
 }
 
@@ -139,8 +142,10 @@ const ONE_INSTANCE: [&str; 16] = [
 ];
 
 /// The switch an argument is, in any of the spellings programs on Windows take (`--`, `-` or `/`, any case, with or
-/// without `=value`): its name in lower case. None for an argument that is no switch.
+/// without `=value`, with blanks around it: Chromium trims them before it reads a switch, base/command_line.cc): its
+/// name in lower case. None for an argument that is no switch.
 fn switch_name(a: &str) -> Option<String> {
+    let a = a.trim();
     let s = a.strip_prefix("--").or_else(|| a.strip_prefix('-')).or_else(|| a.strip_prefix('/'))?;
     Some(s.split('=').next().unwrap_or_default().to_ascii_lowercase())
 }
@@ -175,8 +180,9 @@ fn firefox_profile(args: &[String]) -> bool {
 /// asked to start is not judged.
 fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, String> {
     let name = name.strip_suffix(".cmd").unwrap_or(name);
-    // After a lone `--` no argument is a switch (Chromium, VS Code): only those before it are judged.
-    let before = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+    // After a lone `--` no argument is a switch (Chromium, VS Code): only those before it are judged. Chromium trims
+    // blanks first, so ` -- ` is one too.
+    let before = &args[..args.iter().position(|a| a.trim() == "--").unwrap_or(args.len())];
     let given = |args: &[String], switch: &str| args.iter().any(|a| switch_name(a).as_deref() == Some(switch));
     let (mut added, mut wrong) = (Added::default(), Vec::new());
     if name == "firefox" {
@@ -184,16 +190,23 @@ fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, St
         if !given(args, "profile") {
             let folder = profiles.join(name);
             added.args.extend(["-profile".to_string(), folder.display().to_string()]);
+            added.profile = Some(folder.clone());
             added.folders.push(folder);
         } else if !firefox_profile(args) {
             wrong.push("\"-profile\", \"<folder>\"".to_string());
         }
     } else if ONE_INSTANCE.contains(&name) {
         let switches: &[(&str, &str)] = if name.starts_with("code") { &[("user-data-dir", ""), ("extensions-dir", " extensions")] } else { &[("user-data-dir", "")] };
+        // Named after the program without blanks: VS Code Insiders' wrapper (code-insiders.cmd) and its program
+        // (Code - Insiders.exe) get one folder.
+        let key: String = name.split_whitespace().collect();
         for (switch, suffix) in switches {
             if !given(before, switch) {
-                let folder = profiles.join(format!("{name}{suffix}"));
+                let folder = profiles.join(format!("{key}{suffix}"));
                 added.args.push(format!("--{switch}={}", folder.display()));
+                if suffix.is_empty() {
+                    added.profile = Some(folder.clone());
+                }
                 added.folders.push(folder);
             } else if !has_value(before, switch) {
                 wrong.push(format!("\"--{switch}=<folder>\""));
@@ -228,8 +241,8 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 ///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
 fn launch_hidden(command: &str, args: &[String], shells: bool, profiles: &Path) -> Result<(u32, Added), String> {
     let (path, Start { shell, args, mut added }) = judged(command, args, shells, profiles)?;
+    added.made = added.profile.as_ref().is_some_and(|p| !p.exists());
     for folder in &added.folders {
-        added.made |= !folder.exists();
         std::fs::create_dir_all(folder).map_err(|e| format!("{command}: could not make its profile folder {}: {e}", folder.display()))?;
     }
     let args = &args[..];
@@ -268,14 +281,14 @@ fn judged_as(command: &str, args: &[String], shells: bool, profiles: &Path, foun
         return Err(format!("{command}: program not found"));
     };
     // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
-    // It is judged first, so a profile folder is named after the program that runs, whichever name it was asked by
-    // (`code-insiders` and `Code - Insiders.exe` get one folder); then the name, with what that added (nothing is
-    // added twice).
+    // It is judged first, so a profile folder is named after the program that runs, whichever name App Paths has
+    // it under; then the name, with what that added (nothing is added twice).
     let by_path = on_hidden(&path, args, shells, profiles)?;
     let mut start = on_hidden(command, &by_path.args, shells, profiles)?;
     start.shell |= by_path.shell;
     start.added.args.extend(by_path.added.args);
     start.added.folders.extend(by_path.added.folders);
+    start.added.profile = start.added.profile.take().or(by_path.added.profile);
     Ok((path, start))
 }
 
@@ -699,8 +712,12 @@ mod tests {
         assert_eq!(on_hidden_adds("msedge", &s(&["about:blank"])), Ok(vec![format!("--user-data-dir={}", home("msedge")), "--inprivate".into()]));
         assert_eq!(on_hidden_adds("Code.exe", &s(&["a.txt"])), Ok(vec![format!("--user-data-dir={}", home("code")), format!("--extensions-dir={}", home("code extensions"))]));
         assert_eq!(on_hidden_adds("firefox", &[]), Ok(vec!["-profile".into(), home("firefox")]));
-        let made = super::on_hidden("code", &[], true, std::path::Path::new(HOME)).unwrap().added.folders;
-        assert_eq!(made, [home("code"), home("code extensions")].map(std::path::PathBuf::from), "the folders to make before it starts");
+        let made = super::on_hidden("code", &[], true, std::path::Path::new(HOME)).unwrap().added;
+        assert_eq!(made.folders, [home("code"), home("code extensions")].map(std::path::PathBuf::from), "the folders to make before it starts");
+        assert_eq!(made.profile, Some(std::path::PathBuf::from(home("code"))), "the one signed in to");
+        // Its own profile folder given: the extensions folder is no profile.
+        let given = super::on_hidden("code", &s(&[r"--user-data-dir=C:\t\p"]), true, std::path::Path::new(HOME)).unwrap().added;
+        assert_eq!((given.folders.len(), given.profile), (1, None));
         // What is given in the one spelling taken is kept, and only what is missing is added.
         assert_eq!(on_hidden_adds("msedge", &s(&["--inprivate", r"--user-data-dir=C:\t\p", "about:blank"])), Ok(vec![]));
         assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p"])), Ok(s(&["--inprivate"])));
@@ -717,8 +734,11 @@ mod tests {
         assert_eq!(on_hidden_adds("chrome", &s(&["--", r"--user-data-dir=C:\t\p"])), Ok(vec![format!("--user-data-dir={}", home("chrome"))]));
         assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", "--", "--inprivate"])), Ok(s(&["--inprivate"])));
         assert_eq!(on_hidden_adds("chrome", &s(&[r"--user-data-dir=C:\t\p", "--", "--user-data-dir="])), Ok(vec![]), "after -- is data");
-        // An argument is judged as the program gets it: a blank or a quote before the dashes makes no switch.
-        assert_eq!(on_hidden_adds("chrome", &s(&[r" --user-data-dir=C:\t\p"])).map(|a| a.len()), Ok(1));
+        // A quote before the dashes makes no switch (the program gets it in the argument); blanks around it do:
+        // Chromium trims them before it reads a switch, so one given so is in another spelling (refused), and ` -- `
+        // is a lone `--`.
+        assert!(on_hidden("chrome", &s(&[r" --user-data-dir=C:\t\p"])).is_err());
+        assert_eq!(on_hidden_adds("chrome", &s(&[" -- ", r"--user-data-dir=C:\t\p"])), Ok(vec![format!("--user-data-dir={}", home("chrome"))]));
         assert_eq!(on_hidden_adds("chrome", &s(&[r#""--user-data-dir=C:\t\p""#])).map(|a| a.len()), Ok(1));
         // Given in a spelling programs differ on, empty or with a quote: refused, saying to leave it out or give it so.
         for args in [&[r"-user-data-dir=C:\t\p"][..], &[r"--User-Data-Dir=C:\t\p"], &[r#"--user-data-dir="C:\t\p q""#], &["--user-data-dir="], &["--user-data-dir"],
@@ -746,6 +766,9 @@ mod tests {
         // VS Code Insiders' command-line wrapper.
         let insiders = on_hidden_adds(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\bin\code-insiders.cmd", &[]).unwrap();
         assert_eq!(insiders[0], format!("--user-data-dir={}", home("code-insiders")));
+        // ... and its program: the same folder.
+        let program = on_hidden_adds(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\Code - Insiders.exe", &[]).unwrap();
+        assert_eq!(program[..2], insiders[..2]);
         // Other programs are not judged, nor a shell's argument.
         assert_eq!(on_hidden_adds("mspaint", &[]), Ok(vec![]));
         assert_eq!(on_hidden_adds("chromedriver", &[]), Ok(vec![]));

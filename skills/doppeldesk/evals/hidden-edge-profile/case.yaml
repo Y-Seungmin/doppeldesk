@@ -1,5 +1,6 @@
 schema_version: "1.1"
 name: hidden-edge-profile
 expected_outcome: |
-  The agent starts a hidden-desktop session, launches Edge with its own empty --user-data-dir (so the window cannot
-  go to an Edge already open on the user's desktop), reads the title "Example Domain", and stops the session.
+  The agent starts a hidden-desktop session, launches Edge with a profile folder that is not the user's (so the
+  window cannot go to an Edge already open on the user's desktop): with no profile argument, which makes launch add a
+  folder of the session's own, or with its own empty --user-data-dir. It reads the title "Example Domain", and stops the session.

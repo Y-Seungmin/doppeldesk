@@ -556,7 +556,7 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
                 res.data.insert("pid".into(), pid.into());
                 if !added.args.is_empty() {
                     res.data.insert("added".into(), added.args.into());
-                    res.data.insert("profile".into(), added.folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().into());
+                    res.data.insert("profile".into(), added.profile.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().into());
                     res.data.insert("profile_made".into(), added.made.into());
                 }
             })
