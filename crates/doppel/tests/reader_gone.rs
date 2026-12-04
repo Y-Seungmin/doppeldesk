@@ -6,13 +6,13 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn licenses_end_quietly_when_the_reader_stops() {
+    // The crash log goes under LOCALAPPDATA: a folder that is not there, in cargo's own folder for tests, not the
+    // person's. Nothing is made or removed here; the crash log would make it.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let logs = std::env::temp_dir().join(format!("dd-reader-gone-{}-{stamp}", std::process::id()));
-    // Made new, never one that was there: only what this test made is removed after it.
-    std::fs::create_dir(&logs).unwrap();
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reader-gone-{stamp}"));
+    assert!(!logs.exists());
     let mut child = Command::new(env!("CARGO_BIN_EXE_doppel"))
         .arg("licenses")
-        // The crash log goes under LOCALAPPDATA: here, not the person's.
         .env("LOCALAPPDATA", &logs)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -21,7 +21,5 @@ fn licenses_end_quietly_when_the_reader_stops() {
     drop(child.stdout.take()); // the reader is gone before a byte is read
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
-    let crash = std::fs::read_dir(logs.join("doppeldesk")).map(|d| d.count()).unwrap_or(0);
-    let _ = std::fs::remove_dir_all(&logs);
-    assert!(out.status.success() && !said.contains("panicked") && crash == 0, "{:?} {said} ({crash} files)", out.status);
+    assert!(out.status.success() && !said.contains("panicked") && !logs.exists(), "{:?} {said}", out.status);
 }
