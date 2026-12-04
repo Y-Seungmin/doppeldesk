@@ -208,6 +208,11 @@ fn launch_hidden(command: &str, args: &[String], shells: bool) -> Result<u32, St
 /// On the hidden desktop: the whole path of the program `command` starts and whether it is a shell (`on_hidden`),
 /// or why it is not started. Nothing is started here.
 fn judged(command: &str, args: &[String], shells: bool) -> Result<(String, bool), String> {
+    judged_as(command, args, shells, found)
+}
+
+/// `judged`, with what finds the program (`found`; a test gives where a name is registered).
+fn judged_as(command: &str, args: &[String], shells: bool, found: impl Fn(&str) -> Option<String>) -> Result<(String, bool), String> {
     let named_shell = on_hidden(command, args, shells)?;
     // Every program is looked for the same way and started by the whole path that was found: left to
     // CreateProcess (or std's own search), a bare name is also looked for in the PATH's relative folders, which
@@ -404,6 +409,21 @@ mod tests {
         // ... and one registered for a shell is a shell (it gets a console, or is refused when shells are not allowed).
         assert_eq!(on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
         assert!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[], false).is_err());
+    }
+
+    /// What `launch` judges is also the program a name is found as (App Paths may register any name for any program).
+    #[test]
+    fn the_program_a_name_is_found_as_is_judged_too() {
+        let (cmd, notepad) = (r"C:\Windows\System32\cmd.exe", r"C:\Windows\System32\notepad.exe");
+        let as_ = |path: &'static str| move |_: &str| Some(path.to_string());
+        // A name that is no shell, registered for cmd: refused while shells are not allowed, a shell once they are.
+        assert!(super::judged_as("term", &[], false, as_(cmd)).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
+        assert_eq!(super::judged_as("term", &[], true, as_(cmd)), Ok((cmd.to_string(), true)));
+        // ... registered for Notepad: refused.
+        assert!(super::judged_as("editor-alias", &[], true, as_(notepad)).unwrap_err().contains("notepad is not started"));
+        // A name refused by itself is refused before anything is looked for; nothing found is said so.
+        assert!(super::judged_as("cmd", &[], false, |_: &str| None).unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"));
+        assert_eq!(super::judged_as("nothing-here", &[], true, |_: &str| None), Err("nothing-here: program not found".to_string()));
     }
 
     /// `on_hidden` as it judges a program once the user allowed shells: the other tests are about what is judged then.
