@@ -220,26 +220,32 @@ try:
     nt = ctypes.windll.ntdll
     nt.NtSuspendProcess.argtypes = nt.NtResumeProcess.argtypes = [w.HANDLE]
     first = windows_of("DoppeldeskWatch")
-    pids = [pid_of(h) for h in first]
-    mine = bool(pids) and all(parent_of(p) == tray_p.pid for p in pids)
-    check("the viewer to be held is this test's tray's child", mine, "viewers %s, parents %s, tray %d" % (pids, [parent_of(p) for p in pids], tray_p.pid))
-    # PROCESS_SUSPEND_RESUME | SYNCHRONIZE | PROCESS_TERMINATE
-    procs = [(p, k32.OpenProcess(0x0800 | 0x100000 | 0x0001, False, p)) for p in pids] if mine else []
+    # PROCESS_SUSPEND_RESUME | SYNCHRONIZE | PROCESS_TERMINATE. Opened before its parent is read: while a handle to it
+    # is open, its id is given to no other process, so the parent read is this process's.
+    procs = [(pid, k32.OpenProcess(0x0800 | 0x100000 | 0x0001, False, pid)) for pid in map(pid_of, first)]
+    parents = [parent_of(pid) if p else 0 for pid, p in procs]
+    mine = bool(procs) and all(parent == tray_p.pid for parent in parents)
+    check("the viewer to be held is this test's tray's child", mine, "viewers %s, parents %s, tray %d" % ([pid for pid, _ in procs], parents, tray_p.pid))
+    if not mine:
+        for _, p in procs:
+            if p:
+                k32.CloseHandle(p)
+        procs = []
     for h in first:
         u.PostMessageW(h, WM_CLOSE, 0, 0)
     # Gone before the click: a window still there would be counted as the one the click opened.
     gone = wait(lambda: not any(u.IsWindow(h) for h in first) or None, 10, step=0.001)
-    for _, p in procs:
-        nt.NtSuspendProcess(p)
     try:
+        held = [nt.NtSuspendProcess(p) == 0 for _, p in procs]
         check("the first viewer closes", gone and not windows_of("DoppeldeskWatch"))
-        running = sum(k32.WaitForSingleObject(p, 0) == 0x102 for _, p in procs)  # WAIT_TIMEOUT: still running
-        print("     (its process still ending at the click: %s)" % ("yes" if running else "no, it had ended"), flush=True)
+        running = [k32.WaitForSingleObject(p, 0) == 0x102 for _, p in procs]  # WAIT_TIMEOUT: still running
+        # Else the case is not tried: the click would come with nothing ending.
+        check("its process is held while still ending", procs and all(held) and all(running), "held %s, still running %s" % (held, running))
         u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
         check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
     finally:
         for pid, p in procs:
-            nt.NtResumeProcess(p)
+            nt.NtResumeProcess(p)  # also one whose suspension failed or was not reached: nothing to resume then
             if k32.WaitForSingleObject(p, 5000) == 0x102:  # still there 5 s after it was let go: this one is ended
                 k32.TerminateProcess(p, 1)
                 print("     (the held viewer %d did not end by itself; ended)" % pid, flush=True)
