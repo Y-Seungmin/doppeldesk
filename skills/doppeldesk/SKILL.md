@@ -90,7 +90,7 @@ commands they are given (cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows
 and `.bat` and `.cmd` files), because they would run commands as the user without the approval your client asks for
 shell commands. The hidden desktop is on the user's own computer: run commands and write files with your own tools.
 The user can allow them with `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment; do not get around the refusal
-another way.
+another way (a copy or link under another name, a short 8.3 name, another program that runs commands).
 
 Console programs (hidden desktop, when allowed): `launch` starts `cmd`, `powershell` and `pwsh` inside `conhost.exe`, which
 gives them a console window on the agent desktop (started plainly they get none, or one in the user's own

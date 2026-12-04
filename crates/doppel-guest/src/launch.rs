@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, GetProcessId, PROCESS_INFORMATION, STARTUPINFOW};
-use windows::Win32::Storage::FileSystem::{GetLongPathNameW, SearchPathW};
+use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -215,18 +215,9 @@ fn judged(command: &str, args: &[String], shells: bool) -> Result<(String, bool)
     let Some(path) = found(command) else {
         return Err(format!("{command}: program not found"));
     };
-    // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell),
-    // or be a short 8.3 name (`POWERS~1.EXE`), which `found` gives in its long form.
+    // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
     let shell = on_hidden(&path, args, shells)? || named_shell;
     Ok((path, shell))
-}
-
-/// The path with each part's long name: a short 8.3 name (`C:\PROGRA~1`, `POWERS~1.EXE`) as what it stands for.
-/// As it is when Windows cannot say (no such file).
-fn long_path(path: &str) -> String {
-    let mut buf = vec![0u16; 32_768];
-    let n = unsafe { GetLongPathNameW(&HSTRING::from(path), Some(&mut buf)) } as usize;
-    if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { path.to_string() }
 }
 
 /// Windows' system folder, asked of Windows: the SystemRoot variable is whatever this process was started with.
@@ -299,9 +290,7 @@ fn found(command: &str) -> Option<String> {
     let dirs = dirs.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
     let mut path = vec![0u16; 32_768];
     let n = unsafe { SearchPathW(dirs, &name, windows::core::w!(".exe"), Some(&mut path), None) } as usize;
-    let found = (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n])).or_else(|| bare.then(|| registered(command)).flatten());
-    // SearchPathW gives a short 8.3 name back as it was asked for: the long one is judged by name (`on_hidden`).
-    found.map(|p| long_path(&p))
+    (n > 0 && n < path.len()).then(|| String::from_utf16_lossy(&path[..n])).or_else(|| bare.then(|| registered(command)).flatten())
 }
 
 /// Every process now, as (pid, parent's pid); None when they cannot be listed.
@@ -415,38 +404,6 @@ mod tests {
         // ... and one registered for a shell is a shell (it gets a console, or is refused when shells are not allowed).
         assert_eq!(on_hidden(r"C:\Windows\System32\cmd.exe", &[]), Ok(true));
         assert!(super::on_hidden(r"C:\Windows\System32\cmd.exe", &[], false).is_err());
-    }
-
-    /// What `launch` judges is the path a command is found at, too: a short 8.3 name is not a shell's name, but the
-    /// program it stands for is (judged without starting anything).
-    #[test]
-    fn a_short_8_3_name_is_judged_as_the_program_it_stands_for() {
-        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
-        // A file of that name, not a program: nothing is started. Windows' own powershell.exe may have no short
-        // name (none on the PC this was written on); a new file gets one where the volume makes them.
-        let dir = std::env::temp_dir().join(format!("doppel-8dot3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let long = dir.join("powershell.exe");
-        std::fs::write(&long, b"not a program").unwrap();
-        let long = long.to_string_lossy().to_string();
-        let mut buf = vec![0u16; 32_768];
-        let n = unsafe { GetShortPathNameW(&windows::core::HSTRING::from(long.as_str()), Some(&mut buf)) } as usize;
-        let short = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-        let checked = (n > 0 && super::program(&short) != "powershell").then(|| {
-            let by_name = super::on_hidden(&short, &[], false);
-            let refused = super::judged(&short, &[], false);
-            let allowed = super::judged(&short, &[], true);
-            (by_name, refused, allowed)
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-        let Some((by_name, refused, allowed)) = checked else {
-            eprintln!("no 8.3 name for {long} ({short:?}): this volume makes none, nothing to judge");
-            return;
-        };
-        assert!(by_name.is_ok(), "{short} is no shell by its own name");
-        assert!(refused.unwrap_err().contains("DOPPEL_ALLOW_SHELL=1"), "{short}");
-        let (path, shell) = allowed.unwrap();
-        assert!(path.eq_ignore_ascii_case(&long) && shell, "{short}: {path}");
     }
 
     /// `on_hidden` as it judges a program once the user allowed shells: the other tests are about what is judged then.

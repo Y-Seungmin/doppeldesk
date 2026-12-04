@@ -178,9 +178,11 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
   프로그램(cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta, 그리고 .bat과
   .cmd 파일)을 거절합니다. 이것들은 에이전트의 셸 명령 승인 없이 사용자 권한으로 명령을 돌리기 때문입니다. MCP 서버
   환경에 `DOPPEL_ALLOW_SHELL=1`을 넣으면(백엔드의 `DOPPEL_SHARED_CLIPBOARD`와 같은 방법) 띄우고, 그때 `launch`를
-  허용하는 것은 셸을 허용하는 것과 같습니다. 프로그램 이름으로 판단하므로, 받은 것을 실행하는 다른 프로그램(Python,
-  Node, 파일을 여는 Explorer)은 그대로 뜹니다: `launch`를 허용하면 에이전트가 어떤 프로그램이든 사용자 권한으로
-  띄울 수 있습니다. 처음에는 도구를 하나씩 승인하거나, 셸이 늘 뜨는 Windows Sandbox를 쓰세요. 암호 칸 앞에서 멈추고 사용자에게 넘기는 것은 doppeldesk 스킬이 에이전트에게 시키는
+  허용하는 것은 셸을 허용하는 것과 같습니다. 프로그램 이름으로만 판단합니다: 에이전트가 실수로 사용자의 셸 명령 승인을
+  건너뛰는 것을 막는 장치이고, 일부러 돌아가는 것은 막지 못합니다. 다른 이름의 셸(이름을 바꾼 복사본, 링크, 8.3 짧은 이름,
+  뒤에 `::$DATA`를 붙인 이름)과 받은 것을 실행하는 다른 프로그램(Python, Node, 파일을 여는 Explorer)은 그대로 뜹니다:
+  `launch`를 허용하면 에이전트가 어떤 프로그램이든 사용자 권한으로 띄울 수 있습니다. doppeldesk 스킬은 에이전트에게 이
+  거절을 돌아가지 말라고 합니다. 처음에는 도구를 하나씩 승인하거나, 셸이 늘 뜨는 Windows Sandbox를 쓰세요. 암호 칸 앞에서 멈추고 사용자에게 넘기는 것은 doppeldesk 스킬이 에이전트에게 시키는
   일이고, 도구가 강제하지는 않습니다. 암호 칸의 값은 그 프로그램이 암호 칸이라고 알릴 때만(UI Automation의
   IsPassword, 또는 Win32 입력칸의 ES_PASSWORD 스타일) 숨겨집니다(v1 도구 참고).
 - **서명 안 됨.** `doppel.exe`를 처음 실행할 때 Windows SmartScreen이 경고할 수 있습니다("Windows의 PC 보호": 추가

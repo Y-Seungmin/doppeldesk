@@ -183,9 +183,11 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
   programs that run the commands they are given (cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows Terminal, WSL, bash, sh,
   wscript, cscript, mshta, and .bat and .cmd files), which would run them as you without your agent's approval of
   shell commands, unless you set `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment (as `DOPPEL_SHARED_CLIPBOARD`
-  under Backends); with it set, allowing `launch` is allowing a shell. It goes by the program's name: other programs
-  that run what they are given (Python, Node, Explorer opening a file) still start, so allowing `launch` lets the
-  agent start any program as you. At first approve its tools one at a time, or use Windows Sandbox, where shells
+  under Backends); with it set, allowing `launch` is allowing a shell. It goes by the program's name only: it keeps an
+  agent from skipping your approval of shell commands by mistake, and does not stop one that works around it. A shell
+  under another name (a renamed copy, a link, a short 8.3 name, a name with `::$DATA` after it) and other programs that
+  run what they are given (Python, Node, Explorer opening a file) still start, so allowing `launch` lets the agent
+  start any program as you; doppeldesk's skill tells the agent not to work around the refusal. At first approve its tools one at a time, or use Windows Sandbox, where shells
   always start. Stopping at a password box to hand it to you is
   what doppeldesk's skill tells the agent to do; no tool enforces it. A password box's value is hidden only when
   its program says it is one (UI Automation's IsPassword, or a Win32 edit box's ES_PASSWORD style; see v1 tools).

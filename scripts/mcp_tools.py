@@ -36,9 +36,10 @@ $f.Add_KeyDown({ if ($_.Control -and $_.KeyCode -eq 'S') {
 TEXT = "doppeldesk 타자 테스트 ✓ 😀\n" + "\n".join("line %02d tab\there" % i for i in range(80))
 
 
-def windows(c):
+def windows(c, strict=False):
+    """The agent desktop's windows; [] when list_windows fails, or None with `strict` (nothing was seen)."""
     r, _ = c.call("list_windows")
-    return json.loads(r["content"][0]["text"]) if not r.get("isError") else []
+    return json.loads(r["content"][0]["text"]) if not r.get("isError") else (None if strict else [])
 
 
 def form(c, title=TITLE):
@@ -184,7 +185,8 @@ def main():
             refused = r.get("isError") and "DOPPEL_ALLOW_SHELL=1" in r["content"][0]["text"]
             # Looked for while the session is still there (session_stop would close a window it had started).
             time.sleep(1)
-            started = [w["title"] for w in windows(d) if "dd refused" in w["title"]]
+            listed = windows(d, strict=True)
+            started = ["(list_windows failed)"] if listed is None else [w["title"] for w in listed if "dd refused" in w["title"]]
             leaked = [t for t in titles_on_my_desktop() if "dd refused" in t]
             d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
             print("launch refuses a shell unless allowed:", bool(refused), started, leaked); ok &= bool(refused) and not started and not leaked
