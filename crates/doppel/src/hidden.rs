@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use doppel_proto::READY_NAME;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
@@ -256,10 +256,14 @@ fn remove_stale(all: &std::path::Path) {
 }
 
 /// Not by its exit code: a process that ended with 259 would read as still running (GetExitCodeProcess's
-/// documentation). A process that has ended is signalled.
+/// documentation). A process that has ended is signalled. One this process may not open (access denied: a service's,
+/// another user's) still runs: its folder is not removed (`remove_stale`); no other failure is of a running process.
 pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let h = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => h,
+            Err(e) => return e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        };
         let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
         let _ = CloseHandle(h);
         alive
@@ -305,6 +309,8 @@ mod tests {
             assert_eq!(child.wait().unwrap().code(), code.parse().ok());
             assert!(!process_alive(child.id()), "ended with {code}");
         }
+        // The System process (4): one a process that is not elevated may not open, and it runs.
+        assert!(process_alive(4));
     }
 
     #[test]
