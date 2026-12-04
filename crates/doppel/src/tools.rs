@@ -371,9 +371,10 @@ fn titles(windows: &serde_json::Value) -> String {
 }
 
 const HIDDEN_LIMITS: &str = "hidden desktop (no Windows Sandbox): input goes in as window messages, so browsers, \
-Electron, standard controls and Godot 4 work, but apps that read the real mouse button ignore clicks and drags (Tk: \
-use tab and type_text there), a game may not see a drag or where the pointer is, and some programs ignore keys too \
-(Blender). Not a security boundary: programs run as the user. A program that is already open on the user's desktop \
+Electron and standard controls work and Godot 4 takes clicks, but apps that take the mouse button's state from the \
+real mouse miss what they use it for (Tk: clicks and drags, use tab and type_text there; Godot 4: part of a drag), \
+a game may not see where the pointer is, and some programs ignore keys too (Blender). Not a security boundary: \
+programs run as the user. A program that is already open on the user's desktop \
 (a browser with the same profile) may open its window there instead: launch gives browsers and Electron apps a \
 profile folder of the session's own (see launch). The clipboard is the user's own, so clipboard_get, clipboard_set and the copy, cut \
 and paste keys (ctrl+c/x/v...) are refused here unless the user allowed them; type text with type_text. An app's own \
@@ -954,7 +955,9 @@ or focus. Use type_text when keystrokes matter (autocomplete, key handlers, a te
 
     #[tool(
         description = "Drag with a mouse button held: press at from, move there in small steps, release at to. On the hidden desktop \
-this works for drags inside a window (sliders, canvases, text selection, resizing panes) but not for drag and drop between windows or apps."
+this works for drags inside a window (sliders, canvases, text selection, resizing panes) in browsers, Electron and standard \
+controls, only partly or not at all in apps that take the button's state from the real mouse (Godot 4, Tk), and not for drag \
+and drop between windows or apps."
     )]
     async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> CallToolResult {
         match self.do_drag(a).await {
