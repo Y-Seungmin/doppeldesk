@@ -97,7 +97,8 @@ Or run the release's `doppel.exe` from wherever you keep it, with no install: do
 viewer. In PowerShell in its folder (not on PATH: with `.\`), `.\doppel.exe register` prints the commands that
 register it with Claude Code where it is; run them. For Codex: `codex mcp add doppeldesk -- "<the full path of
 doppel.exe>" mcp`. Keep doppel.exe in a folder whose path has no `&`, `%` or `^`: an agent's command installed with
-npm (claude or codex) is a .cmd, which reads the path it is given again. An agent names the exe by its path: after
+npm (claude or codex) is a .cmd, which reads the path it is given again. In PowerShell, a `$` or a backtick in a path
+in double quotes is read as a variable or an escape: put such a path in single quotes (as `register` prints it). An agent names the exe by its path: after
 moving it, register it again. `.\doppel.exe
 licenses` prints the licences of what is built into it (the release has THIRD-PARTY-NOTICES.txt beside it too).
 
@@ -151,7 +152,8 @@ To make the hidden desktop the default where Windows Sandbox is available too (s
 programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:
 `claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, with the full path of the
 doppel.exe you use; registered already, as `install.ps1 -Claude` does, run `claude mcp remove -s user doppeldesk`
-first). `sandbox` and `auto` (the default) also work;
+first; one registered for a single project, by `claude mcp add` without `-s user`, comes first in that project, so
+remove it there too, with `-s local` in its folder). `sandbox` and `auto` (the default) also work;
 an explicit `backend` in `session_start` wins. The hidden desktop is not a security boundary: what the agent does there
 happens to your real files.
 
@@ -160,7 +162,7 @@ copied is replaced, and when it pastes, your clipboard goes into its app. For th
 `clipboard_set` and the copy, cut and paste keys (`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`, sent
 with `key`) refuse to work on the hidden desktop unless you set `DOPPEL_SHARED_CLIPBOARD=1` in the MCP server's
 environment (for Claude Code: `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, after
-`claude mcp remove -s user doppeldesk` when it is registered already; to set both, give each `-e`). Windows
+`claude mcp remove -s user doppeldesk` when it is registered already, and `-s local` as above; to set both, give each `-e`). Windows
 Sandbox has its own clipboard (doppeldesk turns clipboard sharing off), so there they always work. An app's own copy
 and paste (its menus or buttons) cannot be stopped this way; use the Sandbox when that matters. Input you send
 yourself from `doppel view` is not filtered: it is your clipboard. A fresh profile may go online
