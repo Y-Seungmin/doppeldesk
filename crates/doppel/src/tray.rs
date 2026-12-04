@@ -540,6 +540,16 @@ pub(crate) fn open_watch() {
     }
     unsafe {
         if let Ok(h) = FindWindowW(w!("DoppeldeskWatch"), PCWSTR::null()) {
+            // The viewer started here has its window: it is not starting any more. Kept so, a click right after
+            // that window was closed, while its process was still ending, was taken for a click during its start
+            // and dropped (tray.py, 2026-12-01).
+            let mut pid = 0;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid));
+            STARTED.with_borrow_mut(|s| {
+                if s.as_ref().is_some_and(|(_, child)| child.id() == pid) {
+                    *s = None;
+                }
+            });
             if IsIconic(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE); // a hung viewer must not hang the tray
             }

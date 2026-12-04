@@ -122,6 +122,32 @@ def program_of(pid):
         k.CloseHandle(h)
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", w.DWORD), ("cntThreads", w.DWORD), ("th32ParentProcessID", w.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", w.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+def parent_of(pid):
+    """The id of the process that started `pid` (Toolhelp32); 0 when it is not found."""
+    k = ctypes.windll.kernel32
+    k.CreateToolhelp32Snapshot.restype = w.HANDLE
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    e = PROCESSENTRY32W()
+    e.dwSize = ctypes.sizeof(e)
+    try:
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ProcessID == pid:
+                return e.th32ParentProcessID
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+        return 0
+    finally:
+        k.CloseHandle(snap)
+
+
 def menu_items(tray, again=True, choose=""):
     """Open the tray's menu, read its items as a screen reader gets them (name, enabled, checked), choose the
     item whose name starts with `choose` if given, else close the menu. Only the tray's own menu window counts. When
@@ -184,13 +210,40 @@ try:
     _, again = menu_items(tray, choose="tray-test, ")
     time.sleep(1.5)
     check("chosen again with the viewer open: still one viewer", again and len(windows_of("DoppeldeskWatch")) == 1)
-    for h in windows_of("DoppeldeskWatch"):
+    # Its process is held (suspended) the moment its window is gone, so the click below comes while it is still
+    # ending, as a quick click of a person's can (2026-12-01: that click was taken for one during its start, dropped).
+    # Only a viewer this test's tray started is held; resumed after, and ended if it is still there then.
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = w.HANDLE
+    k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    k32.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+    nt = ctypes.windll.ntdll
+    nt.NtSuspendProcess.argtypes = nt.NtResumeProcess.argtypes = [w.HANDLE]
+    first = windows_of("DoppeldeskWatch")
+    pids = [pid_of(h) for h in first]
+    mine = bool(pids) and all(parent_of(p) == tray_p.pid for p in pids)
+    check("the viewer to be held is this test's tray's child", mine, "viewers %s, parents %s, tray %d" % (pids, [parent_of(p) for p in pids], tray_p.pid))
+    # PROCESS_SUSPEND_RESUME | SYNCHRONIZE | PROCESS_TERMINATE
+    procs = [(p, k32.OpenProcess(0x0800 | 0x100000 | 0x0001, False, p)) for p in pids] if mine else []
+    for h in first:
         u.PostMessageW(h, WM_CLOSE, 0, 0)
     # Gone before the click: a window still there would be counted as the one the click opened.
-    check("the first viewer closes", wait(lambda: not windows_of("DoppeldeskWatch") or None, 10))
-
-    u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
-    check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
+    gone = wait(lambda: not any(u.IsWindow(h) for h in first) or None, 10, step=0.001)
+    for _, p in procs:
+        nt.NtSuspendProcess(p)
+    try:
+        check("the first viewer closes", gone and not windows_of("DoppeldeskWatch"))
+        running = sum(k32.WaitForSingleObject(p, 0) == 0x102 for _, p in procs)  # WAIT_TIMEOUT: still running
+        print("     (its process still ending at the click: %s)" % ("yes" if running else "no, it had ended"), flush=True)
+        u.PostMessageW(tray, WM_APP + 1, 0, NIN_SELECT)  # a click on the icon
+        check("a click opens the window viewer", wait(lambda: windows_of("DoppeldeskWatch") or None, 10))
+    finally:
+        for pid, p in procs:
+            nt.NtResumeProcess(p)
+            if k32.WaitForSingleObject(p, 5000) == 0x102:  # still there 5 s after it was let go: this one is ended
+                k32.TerminateProcess(p, 1)
+                print("     (the held viewer %d did not end by itself; ended)" % pid, flush=True)
+            k32.CloseHandle(p)
     # This test's viewer, told by its program (the build under test; a viewer the person opens is another program's):
     # Quit must close it, and only it is cleaned up after.
     ours = [h for h in windows_of("DoppeldeskWatch") if program_of(pid_of(h)) == os.path.normcase(os.path.abspath(DOPPEL))]
