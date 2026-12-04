@@ -62,9 +62,12 @@ desktop is on the same computer, with the same files); to edit one, use an edito
 const ALLOW_SHELL: &str = "DOPPEL_ALLOW_SHELL";
 
 /// Programs that run the commands they are given, in their arguments or typed in: Windows' shells and script
-/// hosts, the console host and the terminal that start one, WSL, and bash and sh (Git's, WSL's). Judged by name, as
-/// Notepad is: another program that runs what it is given (Python, Node, Explorer opening a file) is not one.
-const RUNS_COMMANDS: [&str; 12] = ["cmd", "powershell", "pwsh", "powershell_ise", "conhost", "wt", "wsl", "bash", "sh", "wscript", "cscript", "mshta"];
+/// hosts, the console host and the terminal that start one (also by their own file names: Windows Terminal's
+/// WindowsTerminal.exe and OpenConsole.exe), WSL, and bash and sh (Git's, with git-bash.exe, and WSL's). Judged by
+/// name, as Notepad is: another program that runs what it is given (Python, Node, Explorer opening a file) is not one.
+const RUNS_COMMANDS: [&str; 15] = [
+    "cmd", "powershell", "pwsh", "powershell_ise", "conhost", "wt", "windowsterminal", "openconsole", "wsl", "bash", "git-bash", "sh", "wscript", "cscript", "mshta",
+];
 
 /// Whether a command runs commands: its program is one of `RUNS_COMMANDS`, or it is a batch file, which Windows
 /// runs with cmd (`run.bat`, not `run.bat.exe`).
@@ -437,6 +440,7 @@ mod tests {
         for command in ["cmd", "CMD.EXE", r"C:\Windows\System32\cmd.exe", "cmd.exe.", "powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
             "pwsh.exe", r"C:\Program Files\PowerShell\7\pwsh.exe", "powershell_ise", "conhost.exe", "wt", "wsl.exe", "bash", r"C:\Program Files\Git\bin\sh.exe",
             "wscript", "cscript.exe", "mshta",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.21.0.0_x64\WindowsTerminal.exe", "OpenConsole.exe", r"C:\Program Files\Git\git-bash.exe",
             // Batch files: Windows runs them with cmd.
             r"C:\work\run.bat", "build.CMD", "x.bat.", r#""C:\work\a b\run.cmd""#]
         {
