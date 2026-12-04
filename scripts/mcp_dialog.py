@@ -3,6 +3,9 @@
    (UI Automation's Invoke used to wait until the dialog closed and block every UI Automation call meanwhile);
 2. a path typed with a trailing newline saves (Enter has to reach the dialog's own message loop);
 3. set_value on the file name box and a click by ref on Save save too.
+4. In a login window of two boxes (WinForms), "user<Tab>password" typed in one type_text puts the password in the
+   password box, also when the window checks the first box for 300 ms as it is left; a box that takes Tab as text
+   gets it without that wait. The password is a dummy.
 Each save is checked on disk. Run after `cargo build --release`: python scripts/mcp_dialog.py"""
 import os, re, sys, time
 
@@ -22,6 +25,16 @@ $b.Add_Click({
   else { $f.Text = 'cancelled' }
 })
 $f.Controls.Add($b)
+[void]$f.ShowDialog()"""
+LOGIN = r"""Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = '%(title)s'; $f.Width = 420; $f.Height = 220
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(80, 80)
+$u = New-Object Windows.Forms.TextBox; $u.Left = 20; $u.Top = 20; $u.Width = 300; $u.TabIndex = 0
+$p = New-Object Windows.Forms.TextBox; $p.Left = 20; $p.Top = 60; $p.Width = 300; $p.TabIndex = 1; $p.UseSystemPasswordChar = $true
+$f.Controls.Add($u); $f.Controls.Add($p)
+%(extra)s
+$f.Add_FormClosing({ [IO.File]::WriteAllText('%(out)s', 'user=[' + $u.Text + '] pass=[' + $p.Text + ']') })
+$f.Add_Shown({ [void]$u.Focus() })
 [void]$f.ShowDialog()"""
 results = []
 
@@ -71,6 +84,30 @@ try:
         c.call("click", ref=save.group(1))
         got = wait(lambda: os.path.exists(paths[1]) and open(paths[1]).read() or None, 8)
         check("set_value + a click by ref on Save saves", got == "saved through the common dialog", repr(got))
+
+    def login(name, extra, typed):
+        out = os.path.join(OUT, "dd-login-%s.txt" % name)
+        paths.append(out)
+        if os.path.exists(out):
+            os.remove(out)
+        title = "dd login " + name
+        c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                                                         LOGIN % {"title": title, "extra": extra, "out": out}])
+        c.call("wait_for", title=title, timeout_ms=30000)
+        time.sleep(0.5)
+        t0 = time.time()
+        c.call("type_text", text=typed)
+        ms = (time.time() - t0) * 1000
+        c.call("window", window=title, action="close")
+        return wait(lambda: os.path.exists(out) and open(out).read() or None, 8), ms
+    right = "user=[dd-user] pass=[dd-secret-123]"
+    got, ms = login("plain", "", "dd-user\tdd-secret-123")
+    check("user<Tab>password in a login window: the password goes in the password box", got == right, "%r, %.0f ms" % (got, ms))
+    got, ms = login("late", "$u.Add_Validating({ Start-Sleep -Milliseconds 300 })", "dd-user\tdd-secret-123")
+    check("... also when the window checks the first box for 300 ms as it is left", got == right, "%r, %.0f ms" % (got, ms))
+    got, ms = login("keeps", "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30", "a\tb")
+    check("a box that takes Tab as text gets it, without the wait for the focus to move",
+          got == "user=[a\tb] pass=[]" and ms < 900, "%r, %.0f ms" % (got, ms))
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)
 for p in paths:

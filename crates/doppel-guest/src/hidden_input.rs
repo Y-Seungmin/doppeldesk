@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_FLAGS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
-    GWL_EXSTYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    PostMessageW, WS_EX_TRANSPARENT,
+    CWP_FLAGS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumChildWindows, GA_ROOT, GUITHREADINFO,
+    GetAncestor, GetClassNameW, GWL_EXSTYLE, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, WS_EX_TRANSPARENT, WS_TABSTOP,
     SMTO_ABORTIFHUNG, SendMessageTimeoutW,
 };
 
@@ -27,6 +27,9 @@ const WM_SYSKEYUP: u32 = 0x105;
 const WM_MOUSEMOVE: u32 = 0x200;
 const WM_MOUSEWHEEL: u32 = 0x20A;
 const BM_CLICK: u32 = 0xF5;
+const WM_GETDLGCODE: u32 = 0x87;
+const DLGC_WANTTAB: usize = 0x2;
+const DLGC_WANTALLKEYS: usize = 0x4;
 const VK_CONTROL: u16 = 0x11;
 const VK_MENU: u16 = 0x12; // alt
 
@@ -195,6 +198,52 @@ pub fn post_button_click(h: HWND) -> Result<(), String> {
 /// through the dialog's own message loop to press its default button.
 fn in_dialog(h: HWND) -> bool {
     class_name(unsafe { GetAncestor(h, GA_ROOT) }) == "#32770"
+}
+
+/// Whether `h` is one control of several that Tab moves between: another visible child of its top-level window
+/// is a tab stop (WS_TABSTOP: dialog boxes, WinForms, MFC). A browser, a console or a WPF window takes its keys in
+/// one window, and what Tab does there is its own.
+fn in_form(h: HWND) -> bool {
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.is_invalid() || root == h {
+        return false;
+    }
+    unsafe extern "system" fn other_stop(c: HWND, l: LPARAM) -> windows::core::BOOL {
+        let (me, found) = unsafe { &mut *(l.0 as *mut (HWND, bool)) };
+        let stop = unsafe { GetWindowLongW(c, GWL_STYLE) } as u32 & WS_TABSTOP.0 != 0;
+        *found = c != *me && stop && unsafe { IsWindowVisible(c) }.as_bool();
+        (!*found).into()
+    }
+    let mut seen = (h, false);
+    unsafe {
+        let _ = EnumChildWindows(Some(root), Some(other_stop), LPARAM(&mut seen as *mut _ as isize));
+    }
+    seen.1
+}
+
+/// Whether the box takes Tab as its own key, as a box of several lines or an editor does (WM_GETDLGCODE:
+/// DLGC_WANTTAB or DLGC_WANTALLKEYS), so a form does not move the focus on it.
+fn wants_tab(h: HWND) -> bool {
+    let mut code = 0usize;
+    let r = unsafe { SendMessageTimeoutW(h, WM_GETDLGCODE, WPARAM(0x09), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut code)) };
+    r.0 != 0 && code & (DLGC_WANTTAB | DLGC_WANTALLKEYS) != 0
+}
+
+/// How long text after a Tab posted in a form waits for the focus to leave the box (`moved_on`). A form that checks
+/// the box as it is left can take a while (300 ms in the check); a Tab that moves nothing (a grid moving between its
+/// cells) costs this wait.
+const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Where keys go once the focus has left `from`, after a Tab posted to it; where they go after TAB_WAIT if it has not.
+fn moved_on(from: HWND) -> Result<HWND, String> {
+    let start = std::time::Instant::now();
+    loop {
+        let now = focus_target()?;
+        if now != from || start.elapsed() >= TAB_WAIT {
+            return Ok(now);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn class_name(h: HWND) -> String {
@@ -487,13 +536,25 @@ fn key_lparam(k: Key, up: bool, alt: bool) -> isize {
     l as i32 as isize
 }
 
-/// Typed text goes in as WM_CHAR (one per UTF-16 unit); Enter and Tab as the key down / char / up a real key makes.
+/// Typed text goes in as WM_CHAR (one per UTF-16 unit); Enter and Tab as the key down / char / up a real key makes,
+/// sent, except Enter in a dialog and Tab in a form, which are posted (below).
 pub fn type_text(text: &str) -> Result<(), String> {
-    let target = focus_target()?;
+    let mut target = focus_target()?;
     std::thread::sleep(owed(KEYED.lock().unwrap().take().map(|at| at.elapsed())));
     for c in text.chars() {
         match c {
             '\r' => {}
+            // In a form of several controls (a dialog box, WinForms, MFC) the message loop moves the focus on Tab
+            // (IsDialogMessage and the like), unless the box takes Tab itself. Sent straight to the box, the Tab was
+            // dropped there and all the text after it went into that box: a password typed after a user name, in
+            // plain sight (found 2026-12-04, a WinForms login window). Posted, it goes through that loop like a real
+            // key, and the text after it goes where the focus went.
+            '\t' if in_form(target) && !wants_tab(target) => {
+                let k = Key { vk: 0x09, extended: false };
+                post(target, WM_KEYDOWN, 0x09, key_lparam(k, false, false))?;
+                post(target, WM_KEYUP, 0x09, key_lparam(k, true, false))?;
+                target = moved_on(target)?;
+            }
             // In a dialog, Enter sent straight to the edit control skips the dialog manager and presses nothing; posted,
             // it goes through the dialog's message loop like a real key. Wait for it before typing on.
             '\n' if in_dialog(target) => {
@@ -507,6 +568,10 @@ pub fn type_text(text: &str) -> Result<(), String> {
                 send(target, WM_KEYDOWN, k.vk as usize, key_lparam(k, false, false))?;
                 send(target, WM_CHAR, if c == '\n' { 0x0D } else { 0x09 }, key_lparam(k, false, false))?;
                 send(target, WM_KEYUP, k.vk as usize, key_lparam(k, true, false))?;
+                // A box that takes Tab itself may move the focus on it there and then (an app's own handler).
+                if c == '\t' {
+                    target = focus_target()?;
+                }
             }
             _ => {
                 let mut units = [0u16; 2];
