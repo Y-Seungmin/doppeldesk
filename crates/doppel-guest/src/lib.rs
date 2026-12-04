@@ -738,15 +738,17 @@ mod tests {
 
     #[test]
     fn profiles_go_into_the_first_numbered_folder_not_there_yet() {
-        /// Removed when the test ends, also when it fails.
+        /// The test's own folder, made by it (create_dir fails on one already there), removed when the test ends, also
+        /// when it fails.
         struct Gone(std::path::PathBuf);
         impl Drop for Gone {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let session = Gone(std::env::temp_dir().join(format!("doppel-profiles-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&session.0);
+        let dir = std::env::temp_dir().join(format!("doppel-profiles-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a folder of the test's own, not one there already");
+        let session = Gone(dir);
         let n = |k: &str| session.0.join("profiles").join(k);
         assert_eq!(profiles_dir(&session.0), n("1"), "none there yet");
         for k in ["1", "2"] {

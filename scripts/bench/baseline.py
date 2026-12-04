@@ -676,7 +676,10 @@ def main():
             b.done(False, None, "harness error: %r" % e)
         print("harness error:", error, flush=True)
     finally:
-        leaked = [t for t in titles_on_my_desktop() if "dd-bench" in t or "dd bench" in t]
+        try:
+            leaked = [t for t in titles_on_my_desktop() if "dd-bench" in t or "dd bench" in t]
+        except OSError as e:  # recorded as a leak, and the session is still stopped and its profiles removed
+            leaked = ["(the windows on your desktop could not be listed: %s)" % e]
         b.c.call("session_stop")
         b.c.p.stdin.close(); b.c.p.wait(10)
     json.dump({"when": time.strftime("%Y-%m-%d %H:%M"), "leaked_to_user_desktop": leaked, "harness_error": error,
