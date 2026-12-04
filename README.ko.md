@@ -96,6 +96,7 @@ doppeldesk 트레이와 보기 창은 먼저 닫힙니다(각자의 끝내기·�
 PowerShell에서(PATH에 없으니 `.\`를 붙여) `.\doppel.exe register`가 그 자리 그대로 Claude Code에 등록하는 명령을
 출력합니다. 그 명령을 실행하세요. Codex는 `codex mcp add doppeldesk -- "<doppel.exe 전체 경로>" mcp`. doppel.exe는 경로에
 `&`, `%`, `^`가 없는 폴더에 두세요: npm으로 깐 에이전트 명령(claude든 codex든)은 .cmd라 받은 경로를 다시 읽습니다.
+PowerShell에서는 큰따옴표 안 경로의 `$`나 백틱(`` ` ``)을 변수나 이스케이프로 읽으니, 그런 경로는 작은따옴표로 감싸세요(`register`가 출력하는 대로).
 에이전트는 exe를 경로로 기억하니 옮긴 뒤에는 다시 등록하세요. `.\doppel.exe licenses`는 안에 든 것들의 라이선스를 출력합니다(릴리스에는 THIRD-PARTY-NOTICES.txt도 따로 있음).
 
 폴더는 새것이거나, 비어 있거나, 다른 것 없이 doppeldesk만 설치된 경우에만 씁니다: 다른 파일이 있거나 링크(정션,
@@ -145,7 +146,8 @@ Electron 앱에 세션 전용 프로필 폴더를 붙여 별도 인스턴스로 
 Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
 MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
 `claude mcp add -s user doppeldesk -e DOPPEL_BACKEND=hidden -- "C:\path\to\doppel.exe" mcp`, 쓰는 doppel.exe의 전체 경로로;
-`install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저 `claude mcp remove -s user doppeldesk`). `sandbox`와 `auto`(기본값)도 됩니다.
+`install.ps1 -Claude`처럼 이미 등록돼 있으면 먼저 `claude mcp remove -s user doppeldesk`; `-s user` 없이 `claude mcp add`로
+한 프로젝트에만 등록한 것은 그 프로젝트에서 먼저 쓰이니 그 폴더에서 `-s local`로도 지우세요). `sandbox`와 `auto`(기본값)도 됩니다.
 `session_start`에 `backend`를 직접 주면 그것이 이깁니다. 숨은 데스크탑은 보안 경계가 아닙니다: 에이전트가 거기서 하는 일은
 사용자의 실제 파일에 일어납니다.
 
@@ -154,7 +156,7 @@ MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:
 붙여넣기 키(`ctrl+c/x/v`, `ctrl+insert`, `shift+insert`, `shift+delete`를 `key`로 보낼 때)는 MCP 서버 환경에
 `DOPPEL_SHARED_CLIPBOARD=1`을 넣지 않는 한 숨은 데스크탑에서 거절됩니다(Claude Code:
 `claude mcp add -s user doppeldesk -e DOPPEL_SHARED_CLIPBOARD=1 -- "C:\path\to\doppel.exe" mcp`, 이미 등록돼 있으면 먼저 `claude mcp remove -s user
-doppeldesk`; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
+doppeldesk`, 위처럼 `-s local`도; 둘 다 넣으려면 `-e`를 둘 줌). Windows Sandbox에는 자기 클립보드가 있어서
 (doppeldesk가 클립보드 공유를 끔) 거기서는 늘 됩니다. 앱 자체의 복사·붙여넣기(메뉴나 버튼)는 이렇게 막을 수 없습니다. 그게
 중요하면 Sandbox를 쓰세요. `doppel view`에서 사용자가 직접 보내는 입력은 거르지 않습니다: 사용자의 클립보드이니까요. 새
 프로필은 처음 시작할 때 온라인에 접속할 수 있습니다(VS Code는 채팅 확장을 설치함). 이 중 어느 것도 별도의 기계인 Windows
