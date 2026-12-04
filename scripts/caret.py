@@ -164,11 +164,15 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Name W -Namespace Caret -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr h);
 [DllImport("user32.dll")] public static extern bool CreateCaret(IntPtr h, IntPtr b, int w, int hh);
 [DllImport("user32.dll")] public static extern bool SetCaretPos(int x, int y);
-[DllImport("user32.dll")] public static extern bool ShowCaret(IntPtr h);'
+[DllImport("user32.dll")] public static extern bool ShowCaret(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr GetFocus();'
 $f = New-Object Windows.Forms.Form; $f.Text = 'caret two boxes'; $f.StartPosition = 'Manual'; $f.Location = '200,150'; $f.Size = '600,320'
 $a = New-Object Windows.Forms.TextBox; $a.AccessibleName = 'box a'; $a.Location = '20,20'; $a.Width = 520; $a.Font = New-Object Drawing.Font('Consolas', 16); $f.Controls.Add($a)
 $b = New-Object Windows.Forms.TextBox; $b.AccessibleName = 'box b'; $b.Location = '20,160'; $b.Width = 520; $b.Font = New-Object Drawing.Font('Consolas', 16); $f.Controls.Add($b)
-$none = { [void][Caret.W]::SetFocus([IntPtr]::Zero); [void][Caret.W]::CreateCaret($a.Handle, [IntPtr]::Zero, 2, 22); [void][Caret.W]::SetCaretPos(6, 3); [void][Caret.W]::ShowCaret($a.Handle) }
+# The title says whether it worked: the thread has no focus, and the caret was made and shown in box a.
+$none = { [void][Caret.W]::SetFocus([IntPtr]::Zero)
+  $made = [Caret.W]::CreateCaret($a.Handle, [IntPtr]::Zero, 2, 22) -and [Caret.W]::SetCaretPos(6, 3) -and [Caret.W]::ShowCaret($a.Handle)
+  $f.Text = if ($made -and [Caret.W]::GetFocus() -eq [IntPtr]::Zero) { 'caret two boxes: no focus, caret in a' } else { 'caret two boxes: not so' } }
 $a.Add_GotFocus({ [void]$f.BeginInvoke([Action]$none) }); $b.Add_GotFocus({ [void]$f.BeginInvoke([Action]$none) })
 $f.Add_Shown({ [void]$f.BeginInvoke([Action]$none) })
 [void]$f.ShowDialog()
@@ -176,7 +180,7 @@ $f.Add_Shown({ [void]$f.BeginInvoke([Action]$none) })
 
 
 def two(c, mb, v, n0):
-    """The window of TWO: no caret is told in box a while typing goes to box b."""
+    """The window of TWO: no caret is told while typing goes to box b and the caret is in box a."""
     tree = c.call("ui_tree", window="caret two boxes")[0]["content"][0]["text"]
     a, b = box(tree, r'Edit "box a"'), box(tree, r'Edit "box b"')
     m = re.search(r'(@\d+\.\d+) Edit "box b"', tree)
@@ -187,15 +191,23 @@ def two(c, mb, v, n0):
     time.sleep(0.5)
     after = c.call("ui_tree", window="caret two boxes")[0]["content"][0]["text"]
     check("no focus: typing goes to the box clicked last", re.search(r'Edit "box b".*value="xyz"', after) and not re.search(r'Edit "box a".*value="x', after), after[:300])
+    # What the test is about: the window's thread has no focus and its caret is in box a (the window says so in its title).
+    said = titles(c)
+    check("no focus: the thread has no focus, its caret is in box a", "no focus, caret in a" in said, said[:300])
     quiet, ack = control(c, mb, v, n0)
     check("no focus: control taken", not ack.get("error") and ack.get("holder") == v.viewer, str(ack))
-    told = []
+    live = os.path.join(mb, "live-jpeg.json")
+    first, metas = read_json(live), []
     for n in range(n0 + 1, n0 + 9):  # 2 s: the caret is looked for every 100 ms while a person has control
         beat(mb, n)
         v.send(hold=True)
-        told.append(caret(mb))
         time.sleep(0.25)
-    check("no focus: no caret is told in the other box (typing does not go there)", not any(inside(x, a) for x in told), "told %s, box a %s, box b %s" % (told, a, b))
+        metas.append(read_json(live))
+    # Every read read and the frames went on (a frame not read tells no caret: it proves nothing).
+    read = all("frame" in m for m in [first] + metas) and metas[-1]["frame"] > first["frame"]
+    told = [m.get("caret") for m in metas if m.get("caret")]
+    check("no focus: no caret is told (typing goes to box b, the caret is in box a)", read and not told,
+          "read %s, frames %s to %s, told %s, box a %s, box b %s" % (read, first.get("frame"), metas[-1].get("frame"), told[:3], a, b))
     v.send(hold=False, release=True)
     time.sleep(0.6)
 

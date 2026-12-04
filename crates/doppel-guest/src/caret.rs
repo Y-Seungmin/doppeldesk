@@ -93,9 +93,10 @@ pub fn ask() {
                         }
                     }
                 };
-                let input = input();
-                let caret = input.and_then(|(top, gti)| find(top, gti));
-                looks().answered(epoch, asked, input.map(|(top, gti)| target_of(top, gti)), caret);
+                // The target once, before the lock: the caret is looked for in it and recorded with it.
+                let input = input().map(|(top, gti)| (target_of(top, gti), gti));
+                let caret = input.and_then(|(target, gti)| find(HWND(target as *mut _), gti));
+                looks().answered(epoch, asked, input.map(|(target, _)| target), caret);
             }
         });
     });
@@ -141,13 +142,12 @@ fn target_of(top: HWND, gti: GUITHREADINFO) -> isize {
     (if gti.hwndFocus.is_invalid() { top } else { gti.hwndFocus }).0 as isize
 }
 
-/// The caret where typing goes (`input`), in screen pixels (left, top, right, bottom), or None when it does not
-/// say where it is. First the system caret of that window's thread (Win32 edit boxes, rich edits), when it is the
-/// focus's (in it, or in a window inside it; one left in another child is not where typing goes); else the caret
-/// its focus tells MSAA (Chromium and Electron draw their own caret and tell it there). A WPF box tells neither
+/// The caret in `focus`, where typing goes (`target_of` of `input`; `gti`: the state of the front window's thread),
+/// in screen pixels (left, top, right, bottom), or None when it does not say where it is. First the system caret of
+/// that thread (Win32 edit boxes, rich edits), when it is in `focus` (in it, or in a window inside it; one left in
+/// another child is not where typing goes); else the caret `focus` tells MSAA (Chromium and Electron draw their own caret and tell it there). A WPF box tells neither
 /// (measured 2026-11-30, docs/design/ime-caret.md): the viewer then puts the composition elsewhere.
-fn find(top: HWND, gti: GUITHREADINFO) -> Option<[i32; 4]> {
-    let focus = HWND(target_of(top, gti) as *mut _);
+fn find(focus: HWND, gti: GUITHREADINFO) -> Option<[i32; 4]> {
     if !gti.hwndCaret.is_invalid()
         && (gti.hwndCaret == focus || unsafe { IsChild(focus, gti.hwndCaret) }.as_bool())
         && let Some(r) = on_screen(gti.hwndCaret, gti.rcCaret).filter(|r| caret_like(*r))
