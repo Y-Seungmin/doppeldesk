@@ -1,14 +1,17 @@
-//! `doppel licenses` and `doppel skill` print texts longer than a pipe holds. A reader that stops early closes the
-//! pipe; the exe ends as usual, with no panic and nothing in the crash log.
+//! `doppel licenses` prints a text longer than a pipe holds (148 KB; Rust asks Windows for 64 KiB). A reader that
+//! stops early closes the pipe; the exe ends as usual, with no panic and nothing in the crash log. `doppel skill`
+//! writes the same way (`print_all`), but its 17 KB fit in the pipe: a test of it could pass with print! back.
 
 use std::process::{Command, Stdio};
 
-fn ends_quietly(arg: &str) {
-    let logs = std::env::temp_dir().join(format!("dd-reader-gone-{}-{arg}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&logs);
-    std::fs::create_dir_all(&logs).unwrap();
+#[test]
+fn licenses_end_quietly_when_the_reader_stops() {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let logs = std::env::temp_dir().join(format!("dd-reader-gone-{}-{stamp}", std::process::id()));
+    // Made new, never one that was there: only what this test made is removed after it.
+    std::fs::create_dir(&logs).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_doppel"))
-        .arg(arg)
+        .arg("licenses")
         // The crash log goes under LOCALAPPDATA: here, not the person's.
         .env("LOCALAPPDATA", &logs)
         .stdout(Stdio::piped())
@@ -20,15 +23,5 @@ fn ends_quietly(arg: &str) {
     let said = String::from_utf8_lossy(&out.stderr);
     let crash = std::fs::read_dir(logs.join("doppeldesk")).map(|d| d.count()).unwrap_or(0);
     let _ = std::fs::remove_dir_all(&logs);
-    assert!(out.status.success() && !said.contains("panicked") && crash == 0, "doppel {arg}: {:?} {said} ({crash} files)", out.status);
-}
-
-#[test]
-fn licenses_end_quietly_when_the_reader_stops() {
-    ends_quietly("licenses");
-}
-
-#[test]
-fn the_skill_ends_quietly_when_the_reader_stops() {
-    ends_quietly("skill");
+    assert!(out.status.success() && !said.contains("panicked") && crash == 0, "{:?} {said} ({crash} files)", out.status);
 }
