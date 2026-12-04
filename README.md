@@ -212,10 +212,11 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
 - **What does not work on the hidden desktop:** programs that read the real mouse ignore the agent's clicks or
   drags (Tk ignores both, though keys and the wheel reach it: move its focus with Tab; in Godot 4 clicks work and
   drags only partly), programs that read the keyboard themselves ignore its keys too (Blender), and a window drawn
-  with OpenGL, or with Vulkan in some apps, comes out blank or grey in screenshots (here `PrintWindow` gets a GPU-drawn
-  window only when the app presents it through DXGI): start such an app with its Vulkan or D3D12 option (Blender
-  `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); dragging something from one window into another (OLE
-  drag and drop);
+  with OpenGL, or with Vulkan in some apps, comes out black or grey in screenshots (here `PrintWindow` gets a
+  GPU-drawn window only when the app presents it through DXGI; Blender's Vulkan does, Godot's and Minecraft Java's do
+  not): start such an app with an option that shows (Blender `--gpu-backend vulkan`, Godot
+  `--rendering-driver d3d12`; Minecraft Java has none); dragging something from one window into another (OLE drag and
+  drop);
   Korean text typed into a PowerShell console window (in cmd it arrives). It has been tried on Windows 11 Pro, and
   on Windows 10 Education 22H2 and Windows 11 Home 25H2 (ARM64) for what the Status paragraph under Backends lists.
   It does not run in S mode.
