@@ -329,7 +329,8 @@ impl Doppel {
             return String::new();
         }
         let action = Action::WaitPainted { window: title.to_string(), timeout_ms: left.as_millis() as u32 };
-        match self.ask_until(action, deadline).await {
+        // Its answer comes a picture or so after `left`: not waited for longer than that (a title found is a success).
+        match self.ask_until(action, deadline.min(Instant::now() + left + Duration::from_secs(1))).await {
             Ok((r, _)) if r.data.get("painted").and_then(|p| p.as_bool()) == Some(false) => {
                 let ms = r.data.get("waited_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                 format!("; it was still all one colour {:.1} s later (it may not have drawn itself yet: look again before acting on it)", ms as f64 / 1000.0)

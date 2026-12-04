@@ -87,22 +87,44 @@ fn one_colour(px: &[u8]) -> bool {
     all.iter().filter(|p| (0..3).any(|c| p[c].abs_diff(first[c]) > 16)).count() <= all.len() / 1000
 }
 
-/// Wait until the window whose title contains `window` is more than one colour in a picture of the agent desktop
-/// (where it is: a window in front of it counts as its picture), at most `timeout`. (painted, ms waited): None when
-/// the window is not there (gone, minimized, hidden), false when the time ran out.
+/// How far inside the frame that shows a window's picture is judged (`judged_part`): past the frame's line and its
+/// rounded corners.
+const PAINT_INSET: i32 = 8;
+
+/// The part (x, y, w, h) of the screen where a window shows a picture of its own: the frame that shows (`frame`,
+/// DWMWA_EXTENDED_FRAME_BOUNDS, as x0, y0, x1, y1) within its rectangle (`rect`, which also holds the invisible resize
+/// border, where what is behind the window shows), less PAINT_INSET on each side. None when nothing is left.
+fn judged_part(rect: [i32; 4], frame: [i32; 4]) -> Option<[i32; 4]> {
+    let [l, t] = [frame[0].max(rect[0]) + PAINT_INSET, frame[1].max(rect[1]) + PAINT_INSET];
+    let [r, b] = [frame[2].min(rect[2]) - PAINT_INSET, frame[3].min(rect[3]) - PAINT_INSET];
+    (r > l && b > t).then_some([l, t, r - l, b - t])
+}
+
+/// Wait until the window whose title contains `window` (the one found first, followed by its handle: its title may
+/// change meanwhile) is more than one colour in a picture of the agent desktop (where it is: a window in front of it
+/// counts as its picture), at most `timeout`. (painted, ms waited): None when the window is not there (gone,
+/// minimized, hidden, off the screen), false when the time ran out.
 pub fn wait_painted(window: &str, timeout: Duration, hidden: bool) -> (Option<bool>, u64) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
     let t0 = Instant::now();
+    let ms = || t0.elapsed().as_millis() as u64;
+    let Ok(h) = crate::windows_list::find(window) else { return (None, ms()) };
     loop {
-        let Ok(Some(crop)) = crate::capture::crop_for(None, Some(window)) else {
-            return (None, t0.elapsed().as_millis() as u64);
+        let part = unsafe {
+            let (mut r, mut f) = (RECT::default(), RECT::default());
+            let shown = IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool();
+            let rect = (shown && GetWindowRect(h, &mut r).is_ok()).then_some([r.left, r.top, r.right, r.bottom]);
+            let framed = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut f as *mut _ as _, size_of::<RECT>() as u32).is_ok();
+            rect.and_then(|rect| judged_part(rect, if framed { [f.left, f.top, f.right, f.bottom] } else { rect }))
         };
-        let [x, y, cw, ch] = crop.rect;
-        let painted = crate::capture::grab_screen(hidden).is_ok_and(|(w, h, px)| {
-            // The window's part, if the picture still has the screen's size (it may have changed meanwhile).
-            (x + cw) as u32 <= w && (y + ch) as u32 <= h && !one_colour(&crate::capture::cut(&px, w, crop.rect))
-        });
+        let Some(part) = part else { return (None, ms()) };
+        let Ok((pw, ph, px)) = crate::capture::grab_screen(hidden) else { return (None, ms()) };
+        let Some(on_screen) = doppel_proto::clamp_rect(part, [0, 0, pw as i32, ph as i32]) else { return (None, ms()) };
+        let painted = !one_colour(&crate::capture::cut(&px, pw, on_screen));
         if painted || t0.elapsed() >= timeout {
-            return (Some(painted), t0.elapsed().as_millis() as u64);
+            return (Some(painted), ms());
         }
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -158,6 +180,35 @@ mod tests {
             px[2] = 0;
         }
         assert!(!one_colour(&drawn));
+    }
+
+    #[test]
+    fn what_shows_behind_the_invisible_border_and_the_frame_line_is_not_judged() {
+        // As the school PC's first picture (2026-12-03): Edge's rectangle at 10,10 holds a resize border 7 px wide
+        // (left, right, bottom) where the dark background shows, then a frame line, and white inside.
+        let (w, h) = (120, 120);
+        let (rect, frame) = ([10, 10, 110, 110], [17, 10, 103, 103]);
+        let mut px = [48, 42, 37, 255].repeat(w * h);
+        let fill = |px: &mut [u8], [x0, y0, x1, y1]: [i32; 4], c: [u8; 4]| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px[(y as usize * w + x as usize) * 4..][..4].copy_from_slice(&c);
+                }
+            }
+        };
+        fill(&mut px, frame, [60, 60, 60, 255]);
+        fill(&mut px, [18, 11, 102, 102], [255, 255, 255, 255]);
+        let whole = [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]];
+        assert!(!one_colour(&crate::capture::cut(&px, w as u32, whole)), "the rectangle: not one colour, though nothing is drawn");
+        let part = judged_part(rect, frame).unwrap();
+        assert_eq!(part, [25, 18, 70, 77]);
+        assert!(one_colour(&crate::capture::cut(&px, w as u32, part)));
+        // Something drawn inside is seen.
+        fill(&mut px, [40, 40, 60, 42], [0, 0, 0, 255]);
+        assert!(!one_colour(&crate::capture::cut(&px, w as u32, judged_part(rect, frame).unwrap())));
+        // A frame that cannot be read is the rectangle; a window smaller than the insets has nothing to judge.
+        assert_eq!(judged_part(rect, rect), Some([18, 18, 84, 84]));
+        assert_eq!(judged_part([0, 0, 16, 40], [0, 0, 16, 40]), None);
     }
 
     #[test]
