@@ -544,13 +544,20 @@ fn handle(dir: &Path, seq: u64, action: Action, hidden: bool, expires_ms: u64) -
             input::drag((from_x, from_y), (to_x, to_y), button).map_err(|e| e.to_string())
         }
         Action::Launch { command, args } => {
-            // In the session's folder (hidden\<pid>, beside the mailbox), which is removed when the session ends.
-            let profiles = dir.parent().unwrap_or(dir).join("profiles");
-            launch::launch(&command, &args, !hidden, &profiles).map(|(pid, added)| {
+            // In the session's folder (hidden\<pid>, beside the mailbox), which is removed when the session ends; this
+            // guest runs for one session. Numbered: a folder an earlier session of this server left (a program still
+            // held a file in it when it ended) is not used again.
+            static PROFILES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+            let profiles = PROFILES.get_or_init(|| {
+                let all = dir.parent().unwrap_or(dir).join("profiles");
+                (1u32..).map(|n| all.join(n.to_string())).find(|p| !p.exists()).unwrap_or(all)
+            });
+            launch::launch(&command, &args, !hidden, profiles).map(|(pid, added)| {
                 res.data.insert("pid".into(), pid.into());
                 if !added.args.is_empty() {
                     res.data.insert("added".into(), added.args.into());
                     res.data.insert("profile".into(), added.folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().into());
+                    res.data.insert("profile_made".into(), added.made.into());
                 }
             })
         }

@@ -242,12 +242,15 @@ async fn hand_off_filters_the_reason_before_deciding_whether_to_cancel() {
 #[tokio::test]
 async fn launch_says_what_was_added_to_the_programs_args() {
     let f = Fixture::new().await;
-    let added = json!({"ok":true,"data":{"pid":42,"added":["--user-data-dir=C:/s/profiles/msedge","--inprivate"],"profile":["C:/s/profiles/msedge"]}});
+    let added = json!({"ok":true,"data":{"pid":42,"added":["--user-data-dir=C:/s/profiles/1/msedge","--inprivate"],"profile":["C:/s/profiles/1/msedge"],"profile_made":true}});
+    let again = json!({"ok":true,"data":{"pid":45,"added":["--user-data-dir=C:/s/profiles/1/msedge","--inprivate"],"profile":["C:/s/profiles/1/msedge"],"profile_made":false}});
     for (seq, data, said) in [
-        (1, added, Some("with --user-data-dir=C:/s/profiles/msedge --inprivate added in front of its args (a profile folder of this session's own")),
+        (1, added, Some("with --user-data-dir=C:/s/profiles/1/msedge --inprivate added in front of its args (a profile folder of this session's own: new and empty")),
         // Edge given its own folder: only --inprivate, no folder of the session's.
         (2, json!({"ok":true,"data":{"pid":43,"added":["--inprivate"],"profile":[]}}), Some("with --inprivate added in front of its args\n")),
         (3, json!({"ok":true,"data":{"pid":44}}), None),
+        // The same folder again: not said to be new.
+        (4, again, Some("added in front of its args (the profile folder of this session's own that an earlier launch made: what was signed in to")),
     ] {
         let (result, action) = tokio::join!(f.server.launch(args(json!({"command":"msedge","args":["about:blank"]}))), f.reply(seq, data));
         assert!(matches!(action, Action::Launch { ref command, ref args } if command == "msedge" && args == &["about:blank"]), "sent as asked");

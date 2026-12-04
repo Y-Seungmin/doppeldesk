@@ -93,6 +93,8 @@ fn no_shell(name: &str) -> String {
 pub struct Added {
     pub args: Vec<String>,
     pub folders: Vec<PathBuf>,
+    /// One of `folders` was made by this launch (`launch_hidden`); the others were made by an earlier one of the session.
+    pub made: bool,
 }
 
 /// How a program is started on the hidden desktop (`on_hidden`).
@@ -178,12 +180,12 @@ fn own_profile(name: &str, args: &[String], profiles: &Path) -> Result<Added, St
     let given = |args: &[String], switch: &str| args.iter().any(|a| switch_name(a).as_deref() == Some(switch));
     let (mut added, mut wrong) = (Added::default(), Vec::new());
     if name == "firefox" {
-        // Firefox takes no lone `--`: a profile switch anywhere is given.
+        // Firefox takes no lone `--` (Mozilla's CheckArg reads every argument): a profile switch anywhere is given, and judged.
         if !given(args, "profile") {
             let folder = profiles.join(name);
             added.args.extend(["-profile".to_string(), folder.display().to_string()]);
             added.folders.push(folder);
-        } else if !firefox_profile(before) {
+        } else if !firefox_profile(args) {
             wrong.push("\"-profile\", \"<folder>\"".to_string());
         }
     } else if ONE_INSTANCE.contains(&name) {
@@ -225,8 +227,9 @@ const LINE: &str = "DOPPEL_LAUNCH_LINE";
 /// - conhost starts, and answers success, whatever it was asked to run: the shell is looked for first, and
 ///   conhost is given the path that was found (it would look again, from its own folder, and may not find it).
 fn launch_hidden(command: &str, args: &[String], shells: bool, profiles: &Path) -> Result<(u32, Added), String> {
-    let (path, Start { shell, args, added }) = judged(command, args, shells, profiles)?;
+    let (path, Start { shell, args, mut added }) = judged(command, args, shells, profiles)?;
     for folder in &added.folders {
+        added.made |= !folder.exists();
         std::fs::create_dir_all(folder).map_err(|e| format!("{command}: could not make its profile folder {}: {e}", folder.display()))?;
     }
     let args = &args[..];
@@ -256,7 +259,8 @@ fn judged(command: &str, args: &[String], shells: bool, profiles: &Path) -> Resu
 
 /// `judged`, with what finds the program (`found`; a test gives where a name is registered).
 fn judged_as(command: &str, args: &[String], shells: bool, profiles: &Path, found: impl Fn(&str) -> Option<String>) -> Result<(String, Start), String> {
-    let named = on_hidden(command, args, shells, profiles)?;
+    // The name first: a name that is refused is refused also when nothing of that name is found.
+    on_hidden(command, args, shells, profiles)?;
     // Every program is looked for the same way and started by the whole path that was found: left to
     // CreateProcess (or std's own search), a bare name is also looked for in the PATH's relative folders, which
     // are the current folder's, and a file put there would be started in place of the registered program.
@@ -264,11 +268,14 @@ fn judged_as(command: &str, args: &[String], shells: bool, profiles: &Path, foun
         return Err(format!("{command}: program not found"));
     };
     // What was found is judged as the name was: a name may be registered for another program (Notepad, a shell).
-    // Judged with what the name got (a profile folder is not added twice).
-    let mut start = on_hidden(&path, &named.args, shells, profiles)?;
-    start.shell |= named.shell;
-    start.added.args.splice(0..0, named.added.args);
-    start.added.folders.splice(0..0, named.added.folders);
+    // It is judged first, so a profile folder is named after the program that runs, whichever name it was asked by
+    // (`code-insiders` and `Code - Insiders.exe` get one folder); then the name, with what that added (nothing is
+    // added twice).
+    let by_path = on_hidden(&path, args, shells, profiles)?;
+    let mut start = on_hidden(command, &by_path.args, shells, profiles)?;
+    start.shell |= by_path.shell;
+    start.added.args.extend(by_path.added.args);
+    start.added.folders.extend(by_path.added.folders);
     Ok((path, start))
 }
 
@@ -702,6 +709,7 @@ mod tests {
         assert_eq!(on_hidden_adds("chrome.exe", &s(&[r"--user-data-dir=C:\t\p q"])), Ok(vec![]));
         assert_eq!(on_hidden_adds("Cursor.exe", &s(&[r"--user-data-dir=C:\t\p"])), Ok(vec![]));
         assert_eq!(on_hidden_adds("firefox.exe", &s(&["-profile", r"C:\t\p", "-private-window"])), Ok(vec![]));
+        assert_eq!(on_hidden_adds("firefox", &s(&["--", "-profile", r"C:\t\p"])), Ok(vec![]));
         // --inprivate in another spelling or after a blank: the one Edge is sure to take is added.
         assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", "--InPrivate"])), Ok(s(&["--inprivate"])));
         assert_eq!(on_hidden_adds("msedge", &s(&[r"--user-data-dir=C:\t\p", " --inprivate"])), Ok(s(&["--inprivate"])));
@@ -727,10 +735,11 @@ mod tests {
             assert!(on_hidden("chrome", &s(&[r"--user-data-dir=C:\t\p", extra])).is_err(), "{extra}");
             assert!(on_hidden("chrome", &s(&[extra, r"--user-data-dir=C:\t\p"])).is_err(), "{extra}");
         }
-        // Firefox: the folder is the next argument; `-profile=` and a lone `-profile` are no folder; it takes no lone `--`.
+        // Firefox: the folder is the next argument; `-profile=` and a lone `-profile` are no folder. A lone `--` ends
+        // nothing for it (Mozilla's CheckArg reads every argument): a profile after it is one, and a second one is two.
         for bad in [&[r"-profile=C:\t\p"][..], &["-profile"], &["-profile", ""], &["-profile", "-private-window"], &["-profile", "-profile", r"C:\t\p"],
             &["-profile", "", "-profile", r"C:\t\p"], &["-profile", "/private-window"], &["/profile", r"C:\t\p"], &["-profile", r"C:\t\a", "-profile", r"C:\t\b"],
-            &["--", "-profile", r"C:\t\p"]]
+            &["-profile", r"C:\t\a", "--", "-profile", r"C:\t\b"]]
         {
             assert!(on_hidden("firefox", &s(bad)).unwrap_err().contains("\"-profile\", \"<folder>\""), "{bad:?}");
         }
@@ -746,7 +755,11 @@ mod tests {
     /// The name and the path found for it are both judged: what the name got is not added a second time.
     #[test]
     fn a_profile_folder_is_added_once_for_a_name_and_the_program_found_for_it() {
-        // Edge comes with Windows 10 and 11, registered under App Paths.
+        // Edge comes with Windows 10 and 11, registered under App Paths; a Windows without it has nothing to judge.
+        if super::found("msedge").is_none() {
+            eprintln!("no msedge here: nothing to judge");
+            return;
+        }
         let (path, start) = super::judged("msedge", &s(&["about:blank"]), true, std::path::Path::new(HOME)).unwrap();
         assert!(path.to_ascii_lowercase().ends_with(r"\msedge.exe"), "{path}");
         let folder = format!(r"--user-data-dir={HOME}\msedge");

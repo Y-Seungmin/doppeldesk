@@ -176,6 +176,14 @@ def leftovers(c):
     return [l for l in out.split() if l.isdigit()]
 
 
+def command_lines(needle):
+    """The command lines of the processes whose command line has `needle` in it (Edge's own, not its helpers')."""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*%s*' -and "
+          "$_.CommandLine -notlike '*--type=*' } | Select-Object -ExpandProperty CommandLine" % needle)
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="mbcs", errors="replace").stdout
+    return [l for l in out.splitlines() if l.strip()]
+
+
 def edge(c):
     # No profile given: launch adds a folder of the session's own, and --inprivate (a fresh Edge profile otherwise
     # signs itself in with the user's Microsoft account and syncs into it).
@@ -185,9 +193,13 @@ def edge(c):
     said = " ".join(x["text"] for x in r["content"])
     if not check("edge: launch by its registered name (msedge)", not r.get("isError"), said[:120]):
         return
-    folder = os.path.join(session_dir(c), "profiles", "msedge")
+    # The session's first profiles folder (1), Edge's in it.
+    folder = os.path.join(session_dir(c), "profiles", "1", "msedge")
     check("edge: started with a profile folder of the session's own, and --inprivate", " --inprivate added" in said
-          and "--user-data-dir=" + folder in said and os.path.isdir(folder), said[:300])
+          and "--user-data-dir=" + folder in said and "new and empty" in said and os.path.isdir(folder), said[:300])
+    # What Edge was started with, not what the reply says.
+    lines = wait(lambda: command_lines("--user-data-dir=" + folder), 10)
+    check("edge: its process runs with that folder and --inprivate", bool(lines) and all("--inprivate" in l for l in lines), str(lines)[:300])
     check("edge: window on the hidden desktop", wait(lambda: page_state(c) is not None, 30))
     time.sleep(2)
     shot(c, "edge-1-start")
@@ -304,7 +316,7 @@ def edge(c):
     said = " ".join(x["text"] for x in r["content"])
     again = wait(lambda: find_window(c, "dd-test second"), 15)
     check("edge: launched again, the same folder, and its window on the hidden desktop", not r.get("isError") and again
-          and "--user-data-dir=" + folder in said, said[:200])
+          and "--user-data-dir=" + folder in said and "an earlier launch made" in said, said[:300])
 
 
 def vscode(c):

@@ -739,10 +739,13 @@ fn added(r: &doppel_proto::Response) -> String {
     if args.is_empty() {
         return String::new();
     }
+    let made = r.data.get("profile_made").and_then(|m| m.as_bool()) == Some(true);
     let folder = if folders.is_empty() {
         ""
-    } else {
+    } else if made {
         " (a profile folder of this session's own: new and empty, so signed in nowhere, and removed when the session ends)"
+    } else {
+        " (the profile folder of this session's own that an earlier launch made: what was signed in to or kept there in this session is still there; removed when the session ends)"
     };
     format!(" with {} added in front of its args{folder}", args.join(" "))
 }
