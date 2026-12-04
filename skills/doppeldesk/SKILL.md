@@ -127,10 +127,10 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
   moves the focus, then `type_text`), Godot 4 part of a drag (a slider follows a left drag, but a text selection does
   not grow and a middle or right drag does nothing), and a game may not follow the pointer. Where that blocks the
   task, say it needs the Sandbox. A few programs read the keyboard themselves and ignore keys too (Blender). A window
-  drawn with OpenGL, or with Vulkan in some apps, comes out black or grey in a screenshot (Blender's Vulkan shows,
-  Godot's Vulkan and Minecraft Java's do not): launch such an app with an option that shows (Blender
-  `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); if it has none (Minecraft Java) or you cannot, say so
-  rather than guess what it shows.
+  drawn with OpenGL, or with Vulkan in some apps, comes out black or grey in a screenshot (on the one Intel GPU
+  tried, Blender's Vulkan shows, Godot's Vulkan and Minecraft Java's do not): launch such an app with an option that
+  shows (Blender `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); if it has none (Minecraft Java) or you
+  cannot, say so rather than guess what it shows.
 - `drag` works inside a window (sliders, selections, resizing) in browsers, Electron apps and standard controls;
   dragging between windows or apps does not.
 - Where a click lands is worked out from window rectangles, not the real hit test: a see-through part of a layered

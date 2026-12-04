@@ -204,10 +204,10 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
 - **숨은 데스크탑에서 안 되는 것:** 실제 마우스를 읽는 프로그램은 에이전트의 클릭이나 끌기를 무시합니다(Tk는 둘 다
   무시하지만 키와 휠은 들어가니 포커스는 Tab으로 옮기면 됩니다. Godot 4는 클릭은 되고 끌기는 일부만 됩니다).
   키보드를 직접 읽는 프로그램은 키도 무시합니다(Blender). OpenGL로, 또는 일부 앱에서 Vulkan으로 그리는 창은
-  스크린샷에 검거나 회색으로 나옵니다(GPU로 그린 창은 앱이 DXGI로 내보낼 때만 `PrintWindow`가 받음. Blender의
-  Vulkan은 보이고 Godot의 Vulkan과 Minecraft Java는 안 보임). 그런 앱은 보이는 옵션으로 띄우면 됩니다(Blender
-  `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`. Minecraft Java에는 그런 옵션이 없음). 한 창에서 다른
-  창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
+  스크린샷에 검거나 회색으로 나옵니다(GPU로 그린 창은 앱이 DXGI로 내보낼 때만 `PrintWindow`가 받음. 시험한 Intel GPU
+  한 대에서는 Blender의 Vulkan은 보이고 Godot의 Vulkan과 Minecraft Java는 안 보임). 그런 앱은 보이는 옵션으로 띄우면
+  됩니다(Blender `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`. Minecraft Java는 거기서 보이는 옵션이
+  없었음). 한 창에서 다른 창으로 끌어다 놓기(OLE drag and drop)도 안 됩니다.
   PowerShell 콘솔 창에 친 한국어는 들어가지 않습니다(cmd에서는 들어감). Windows 11 Pro에서 해 봤고, Windows 10
   Education 22H2와 Windows 11 Home 25H2(ARM64)에서는 백엔드의 상태 문단에 적은 것만 확인했습니다. S 모드에서는 돌지
   않습니다.

@@ -600,11 +600,16 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
 
 pub fn scroll(x: i32, y: i32, dy: i32) -> Result<(), String> {
     let (target, p) = at_point(x, y).ok_or_else(|| format!("no window at {x},{y}"))?;
+    if dy == 0 {
+        return Ok(()); // no turns: no move either, as before
+    }
     let delta: i16 = if dy > 0 { -120 } else { 120 };
     // The wheel comes after a move to the same point, as with a real mouse: an app that lost track of the pointer
     // (Blender, after the WM_MOUSELEAVE in `drag`) scrolls where it is told, not at 0,0 (found 2026-12-04: the wheel
-    // alone did not zoom Blender's 3D view). One move, queued with all the turns before Blender's next WM_MOUSELEAVE:
-    // more would be frames for Godot to catch up on before a drag. A menu window reads screen coordinates, as in
+    // alone did not zoom Blender's 3D view). One move for all the turns, which follow it at once. Blender's next
+    // WM_MOUSELEAVE comes after what is queued when it takes that move, so a turn posted after that would go to 0,0;
+    // measured, none did (2026-12-05: 60 of 60 calls of 10, 20 and 40 turns zoomed by every turn). A move a turn would
+    // be a frame each for Godot 4.7 to catch up on before a drag. A menu window reads screen coordinates, as in
     // `click`.
     let at = if is_menu_window(target) { make_lparam(x, y) } else { make_lparam(p.x, p.y) };
     post(target, WM_MOUSEMOVE, 0, at)?;
