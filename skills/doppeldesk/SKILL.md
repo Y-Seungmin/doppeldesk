@@ -50,6 +50,9 @@ Tell the user which backend you got (the `session_start` reply says), because it
    moment to react: rather than looking again and again, `wait_for` a window `title` (or `title_gone`, or a
    `control`, which also answers with its rectangle), or `idle: true` when you know no name to wait for (it returns
    once the screen has stopped changing), with a `timeout_ms`.
+5. **Stop when the task is done**: `session_stop`, as your last call, unless the user wants to keep looking at the
+   result (see Finishing). Until then the desktop and its programs keep running, and the user's viewer keeps
+   showing the session as yours.
 
 **Fewer round trips.** Each tool call costs you a turn, and turns, not the desktop, make a task slow. When you can
 predict the next few steps, send them as one `batch`: `steps: [{"tool": "key", "keys": "ctrl+l"}, {"tool":
