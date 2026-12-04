@@ -182,9 +182,12 @@ def main():
             d.call("session_start", backend="hidden", network=False)
             r, _ = d.call("launch", command="cmd.exe", args=["/k", "title dd refused"])
             refused = r.get("isError") and "DOPPEL_ALLOW_SHELL=1" in r["content"][0]["text"]
-            d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
+            # Looked for while the session is still there (session_stop would close a window it had started).
+            time.sleep(1)
+            started = [w["title"] for w in windows(d) if "dd refused" in w["title"]]
             leaked = [t for t in titles_on_my_desktop() if "dd refused" in t]
-            print("launch refuses a shell unless allowed:", bool(refused), leaked); ok &= bool(refused) and not leaked
+            d.call("session_stop"); d.p.stdin.close(); d.p.wait(10)
+            print("launch refuses a shell unless allowed:", bool(refused), started, leaked); ok &= bool(refused) and not started and not leaked
         # Refs from ui_tree: set_value writes the text box without keys, a click by ref invokes the button, and a ref
         # from a snapshot more than 4 ui_tree calls old is refused.
         tree = c.call("ui_tree", window="dragged")[0]["content"][0]["text"]

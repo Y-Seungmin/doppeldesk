@@ -86,7 +86,7 @@ with the file path) and read it back with `ui_tree` before saying it is saved. C
 read it from a `screenshot`.
 
 **No shells on the hidden desktop unless the user allowed them**: there `launch` refuses programs that run the
-commands they are given (cmd, PowerShell, pwsh, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta,
+commands they are given (cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta,
 and `.bat` and `.cmd` files), because they would run commands as the user without the approval your client asks for
 shell commands. The hidden desktop is on the user's own computer: run commands and write files with your own tools.
 The user can allow them with `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment; do not get around the refusal

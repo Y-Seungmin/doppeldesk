@@ -175,7 +175,7 @@ Sandbox에는 해당하지 않습니다. `scripts/mcp_apps.py`가 Edge와 VS Cod
   아무것도 필요 없습니다.
 - **보안 경계가 아님.** 숨은 데스크탑에서 에이전트의 프로그램은 사용자의 파일과 네트워크를 가진 사용자 권한으로 돕니다.
   Windows Sandbox는 별도의 기계이고 쓰고 나면 버려집니다. 숨은 데스크탑에서 `launch`는 받은 명령을 돌리는
-  프로그램(cmd, PowerShell, pwsh, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta, 그리고 .bat과
+  프로그램(cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows Terminal, WSL, bash, sh, wscript, cscript, mshta, 그리고 .bat과
   .cmd 파일)을 거절합니다. 이것들은 에이전트의 셸 명령 승인 없이 사용자 권한으로 명령을 돌리기 때문입니다. MCP 서버
   환경에 `DOPPEL_ALLOW_SHELL=1`을 넣으면(백엔드의 `DOPPEL_SHARED_CLIPBOARD`와 같은 방법) 띄우고, 그때 `launch`를
   허용하는 것은 셸을 허용하는 것과 같습니다. 프로그램 이름으로 판단하므로, 받은 것을 실행하는 다른 프로그램(Python,

@@ -180,7 +180,7 @@ machine. `scripts/mcp_apps.py` runs Edge and VS Code this way and checks nothing
   a Windows feature, which needs an administrator; the hidden desktop needs nothing.
 - **Not a security boundary.** On the hidden desktop the agent's programs run as you, with your files and your
   network. Windows Sandbox is a separate machine that is thrown away. On the hidden desktop `launch` refuses
-  programs that run the commands they are given (cmd, PowerShell, pwsh, conhost, Windows Terminal, WSL, bash, sh,
+  programs that run the commands they are given (cmd, PowerShell, pwsh, PowerShell ISE, conhost, Windows Terminal, WSL, bash, sh,
   wscript, cscript, mshta, and .bat and .cmd files), which would run them as you without your agent's approval of
   shell commands, unless you set `DOPPEL_ALLOW_SHELL=1` in the MCP server's environment (as `DOPPEL_SHARED_CLIPBOARD`
   under Backends); with it set, allowing `launch` is allowing a shell. It goes by the program's name: other programs
