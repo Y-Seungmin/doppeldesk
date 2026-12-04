@@ -156,6 +156,50 @@ $k = New-Object Windows.Forms.Timer; $k.Interval = 100; $k.Add_Tick({ $l.Text = 
 """
 
 
+# A window whose thread keeps no focus (as some programs' on the hidden desktop: nothing there is ever activated): each
+# time a box gets the focus it is taken away again (SetFocus(NULL)), and the system caret is put in box a. Typing then
+# goes to the box clicked last (hidden_input: the focus, else the last click), here box b.
+TWO = r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Name W -Namespace Caret -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr h);
+[DllImport("user32.dll")] public static extern bool CreateCaret(IntPtr h, IntPtr b, int w, int hh);
+[DllImport("user32.dll")] public static extern bool SetCaretPos(int x, int y);
+[DllImport("user32.dll")] public static extern bool ShowCaret(IntPtr h);'
+$f = New-Object Windows.Forms.Form; $f.Text = 'caret two boxes'; $f.StartPosition = 'Manual'; $f.Location = '200,150'; $f.Size = '600,320'
+$a = New-Object Windows.Forms.TextBox; $a.AccessibleName = 'box a'; $a.Location = '20,20'; $a.Width = 520; $a.Font = New-Object Drawing.Font('Consolas', 16); $f.Controls.Add($a)
+$b = New-Object Windows.Forms.TextBox; $b.AccessibleName = 'box b'; $b.Location = '20,160'; $b.Width = 520; $b.Font = New-Object Drawing.Font('Consolas', 16); $f.Controls.Add($b)
+$none = { [void][Caret.W]::SetFocus([IntPtr]::Zero); [void][Caret.W]::CreateCaret($a.Handle, [IntPtr]::Zero, 2, 22); [void][Caret.W]::SetCaretPos(6, 3); [void][Caret.W]::ShowCaret($a.Handle) }
+$a.Add_GotFocus({ [void]$f.BeginInvoke([Action]$none) }); $b.Add_GotFocus({ [void]$f.BeginInvoke([Action]$none) })
+$f.Add_Shown({ [void]$f.BeginInvoke([Action]$none) })
+[void]$f.ShowDialog()
+"""
+
+
+def two(c, mb, v, n0):
+    """The window of TWO: no caret is told in box a while typing goes to box b."""
+    tree = c.call("ui_tree", window="caret two boxes")[0]["content"][0]["text"]
+    a, b = box(tree, r'Edit "box a"'), box(tree, r'Edit "box b"')
+    m = re.search(r'(@\d+\.\d+) Edit "box b"', tree)
+    if not check("no focus: both boxes are found", a and b and m, tree[:300]):
+        return
+    c.call("click", ref=m.group(1))
+    c.call("type_text", text="xyz")
+    time.sleep(0.5)
+    after = c.call("ui_tree", window="caret two boxes")[0]["content"][0]["text"]
+    check("no focus: typing goes to the box clicked last", re.search(r'Edit "box b".*value="xyz"', after) and not re.search(r'Edit "box a".*value="x', after), after[:300])
+    quiet, ack = control(c, mb, v, n0)
+    check("no focus: control taken", not ack.get("error") and ack.get("holder") == v.viewer, str(ack))
+    told = []
+    for n in range(n0 + 1, n0 + 9):  # 2 s: the caret is looked for every 100 ms while a person has control
+        beat(mb, n)
+        v.send(hold=True)
+        told.append(caret(mb))
+        time.sleep(0.25)
+    check("no focus: no caret is told in the other box (typing does not go there)", not any(inside(x, a) for x in told), "told %s, box a %s, box b %s" % (told, a, b))
+    v.send(hold=False, release=True)
+    time.sleep(0.6)
+
+
 def titles(c):
     return c.call("list_windows")[0]["content"][0]["text"]
 
@@ -228,6 +272,10 @@ try:
     wait(lambda: form(c), 30)
     run(c, mb, v, "doppel typing test", r'Edit ', 100, "winforms")
     c.call("window", action="close", window="doppel typing test")
+    c.call("launch", command="powershell.exe", args=["-NoProfile", "-WindowStyle", "Hidden", "-Command", TWO])
+    wait(lambda: "caret two boxes" in titles(c) or None, 30)
+    two(c, mb, v, 150)
+    c.call("window", action="close", window="caret two boxes")
     work = os.path.join(os.environ["LOCALAPPDATA"], "edge-work")
     os.makedirs(work)
     page = os.path.join(work, "caret.html")

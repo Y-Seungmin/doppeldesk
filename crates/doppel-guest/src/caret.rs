@@ -130,8 +130,14 @@ fn input() -> Option<(HWND, GUITHREADINFO)> {
     Some((top, gti))
 }
 
-/// The window typing goes to: the focus, or the window in front where its thread has none.
+/// The window typing goes to: the focus, or the window in front where its thread has none. On the hidden desktop the
+/// one keys are sent to (`hidden_input::typing_target`): there, with no focus, it is the control clicked last.
 fn target_of(top: HWND, gti: GUITHREADINFO) -> isize {
+    if crate::HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(h) = crate::hidden_input::typing_target()
+    {
+        return h.0 as isize;
+    }
     (if gti.hwndFocus.is_invalid() { top } else { gti.hwndFocus }).0 as isize
 }
 
