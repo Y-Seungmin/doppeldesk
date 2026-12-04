@@ -28,6 +28,7 @@ const WM_MOUSEMOVE: u32 = 0x200;
 const WM_MOUSEWHEEL: u32 = 0x20A;
 const BM_CLICK: u32 = 0xF5;
 const WM_GETDLGCODE: u32 = 0x87;
+const WM_GETTEXTLENGTH: u32 = 0x0E;
 const DLGC_WANTTAB: usize = 0x2;
 const DLGC_WANTALLKEYS: usize = 0x4;
 const VK_CONTROL: u16 = 0x11;
@@ -221,26 +222,54 @@ fn in_form(h: HWND) -> bool {
     seen.1
 }
 
-/// Whether the box takes Tab as its own key, as a box of several lines or an editor does (WM_GETDLGCODE:
-/// DLGC_WANTTAB or DLGC_WANTALLKEYS), so a form does not move the focus on it.
+/// Whether the box says it takes Tab as its own key, as a box of several lines or an editor does (WM_GETDLGCODE:
+/// DLGC_WANTTAB or DLGC_WANTALLKEYS). Only a hint: what the box answers here may not be what it does with the key.
 fn wants_tab(h: HWND) -> bool {
     let mut code = 0usize;
-    let r = unsafe { SendMessageTimeoutW(h, WM_GETDLGCODE, WPARAM(0x09), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut code)) };
+    let r = unsafe { SendMessageTimeoutW(h, WM_GETDLGCODE, WPARAM(0x09), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut code)) };
     r.0 != 0 && code & (DLGC_WANTTAB | DLGC_WANTALLKEYS) != 0
 }
 
-/// How long text after a Tab posted in a form waits for the focus to leave the box (`moved_on`). A form that checks
-/// the box as it is left can take a while (300 ms in the check); a Tab that moves nothing (a grid moving between its
-/// cells) costs this wait.
-const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// The length of the box's text (WM_GETTEXTLENGTH); None when it does not answer at once.
+fn text_length(h: HWND) -> Option<usize> {
+    let mut n = 0usize;
+    let r = unsafe { SendMessageTimeoutW(h, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut n)) };
+    (r.0 != 0).then_some(n)
+}
 
-/// Where keys go once the focus has left `from`, after a Tab posted to it; where they go after TAB_WAIT if it has not.
-fn moved_on(from: HWND) -> Result<HWND, String> {
+/// The window with the keyboard focus in the thread of `h`, on this desktop; None when it has none (no last click
+/// or front window in its place, as focus_target takes).
+fn focus_of(h: HWND) -> Option<HWND> {
+    let tid = unsafe { GetWindowThreadProcessId(h, None) };
+    let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let ok = tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok();
+    (ok && !gti.hwndFocus.is_invalid() && on_this_desktop(gti.hwndFocus)).then_some(gti.hwndFocus)
+}
+
+/// How long the text after a Tab posted in a form waits to see where the Tab went (`after_tab`). A form that checks
+/// the box as it is left moves the focus only after that (300 ms in the check).
+const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Where the text after a Tab posted to `from` goes: the box the focus moved to, or `from` when the Tab went into it
+/// as text (a box that says it takes Tab, one character longer than the `length` it had). Neither within TAB_WAIT
+/// (the window kept the focus there, a check it failed, or is still busy): an error, and the rest is not typed. It
+/// would go into the box before the Tab, a password into the user box.
+fn after_tab(from: HWND, length: Option<usize>) -> Result<HWND, String> {
+    let keeps = wants_tab(from);
     let start = std::time::Instant::now();
     loop {
-        let now = focus_target()?;
-        if now != from || start.elapsed() >= TAB_WAIT {
+        if let Some(now) = focus_of(from).filter(|&f| f != from) {
             return Ok(now);
+        }
+        if keeps && length.is_some_and(|n| text_length(from) == Some(n + 1)) {
+            return Ok(from);
+        }
+        if start.elapsed() >= TAB_WAIT {
+            return Err("stopped at a Tab that did not move the focus out of its box within 2 s (the window may have \
+                        kept it there, or a check of the box failed): the text before the Tab was typed, the text \
+                        after it was not, since it would have gone into the same box. Look (screenshot) before typing \
+                        the rest where it belongs"
+                .into());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -545,15 +574,16 @@ pub fn type_text(text: &str) -> Result<(), String> {
         match c {
             '\r' => {}
             // In a form of several controls (a dialog box, WinForms, MFC) the message loop moves the focus on Tab
-            // (IsDialogMessage and the like), unless the box takes Tab itself. Sent straight to the box, the Tab was
-            // dropped there and all the text after it went into that box: a password typed after a user name, in
-            // plain sight (found 2026-12-04, a WinForms login window). Posted, it goes through that loop like a real
-            // key, and the text after it goes where the focus went.
-            '\t' if in_form(target) && !wants_tab(target) => {
+            // (IsDialogMessage and the like). Sent straight to the box, the Tab was dropped there and all the text
+            // after it went into that box: a password typed after a user name, in plain sight (found 2026-12-04, a
+            // WinForms login window). Posted, it goes through that loop like a real key, and the text after it goes
+            // where the Tab sent it (after_tab).
+            '\t' if in_form(target) => {
+                let length = text_length(target);
                 let k = Key { vk: 0x09, extended: false };
                 post(target, WM_KEYDOWN, 0x09, key_lparam(k, false, false))?;
                 post(target, WM_KEYUP, 0x09, key_lparam(k, true, false))?;
-                target = moved_on(target)?;
+                target = after_tab(target, length)?;
             }
             // In a dialog, Enter sent straight to the edit control skips the dialog manager and presses nothing; posted,
             // it goes through the dialog's message loop like a real key. Wait for it before typing on.

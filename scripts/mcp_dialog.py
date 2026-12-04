@@ -4,8 +4,9 @@
 2. a path typed with a trailing newline saves (Enter has to reach the dialog's own message loop);
 3. set_value on the file name box and a click by ref on Save save too.
 4. In a login window of two boxes (WinForms), "user<Tab>password" typed in one type_text puts the password in the
-   password box, also when the window checks the first box for 300 ms as it is left; a box that takes Tab as text
-   gets it without that wait. The password is a dummy.
+   password box, also when the window checks the first box for 300 ms as it is left, and from a one-line box with
+   AcceptsTab; a window that keeps the focus in the first box (its check fails) gets an error and nothing after the
+   Tab; a box that takes Tab as text gets it without a wait. The password is a dummy.
 Each save is checked on disk. Run after `cargo build --release`: python scripts/mcp_dialog.py"""
 import os, re, sys, time
 
@@ -96,16 +97,24 @@ try:
         c.call("wait_for", title=title, timeout_ms=30000)
         time.sleep(0.5)
         t0 = time.time()
-        c.call("type_text", text=typed)
+        r, _ = c.call("type_text", text=typed)
         ms = (time.time() - t0) * 1000
         c.call("window", window=title, action="close")
-        return wait(lambda: os.path.exists(out) and open(out).read() or None, 8), ms
+        return wait(lambda: os.path.exists(out) and open(out).read() or None, 8), ms, r
     right = "user=[dd-user] pass=[dd-secret-123]"
-    got, ms = login("plain", "", "dd-user\tdd-secret-123")
+    got, ms, _ = login("plain", "", "dd-user\tdd-secret-123")
     check("user<Tab>password in a login window: the password goes in the password box", got == right, "%r, %.0f ms" % (got, ms))
-    got, ms = login("late", "$u.Add_Validating({ Start-Sleep -Milliseconds 300 })", "dd-user\tdd-secret-123")
+    got, ms, _ = login("late", "$u.Add_Validating({ Start-Sleep -Milliseconds 300 })", "dd-user\tdd-secret-123")
     check("... also when the window checks the first box for 300 ms as it is left", got == right, "%r, %.0f ms" % (got, ms))
-    got, ms = login("keeps", "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30", "a\tb")
+    got, ms, _ = login("one-line", "$u.AcceptsTab = $true", "dd-user\tdd-secret-123")
+    check("... also from a one-line box with AcceptsTab (it says it takes Tab, and the form moves on)", got == right,
+          "%r, %.0f ms" % (got, ms))
+    # The check fails once: the form keeps the focus in the user box. Closing the window checks it again.
+    held = "$global:held = $true; $u.Add_Validating({ if ($global:held) { $global:held = $false; $_.Cancel = $true } })"
+    got, ms, r = login("held", held, "dd-user\tdd-secret-123")
+    check("a form that keeps the focus at the Tab: an error, and nothing after the Tab typed",
+          got == "user=[dd-user] pass=[]" and r.get("isError") and "stopped at a Tab" in text(r), "%r, %.0f ms" % (got, ms))
+    got, ms, _ = login("keeps", "$u.Multiline = $true; $u.AcceptsTab = $true; $u.Height = 30", "a\tb")
     check("a box that takes Tab as text gets it, without the wait for the focus to move",
           got == "user=[a\tb] pass=[]" and ms < 900, "%r, %.0f ms" % (got, ms))
 finally:
