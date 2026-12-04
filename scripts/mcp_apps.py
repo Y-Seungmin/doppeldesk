@@ -368,7 +368,11 @@ def main():
         try:
             fn(c)
         finally:
-            leaked = [t for t in titles_on_my_desktop() if "dd-test" in t or "dd-code" in t]
+            # A failed listing is a failed check, not an exception: what follows (the session, the profiles) still goes.
+            try:
+                leaked = [t for t in titles_on_my_desktop() if "dd-test" in t or "dd-code" in t]
+            except OSError as e:
+                leaked = ["(the windows on your desktop could not be listed: %s)" % e]
             check("%s: nothing on the user's desktop" % name, not leaked, str(leaked))
             c.call("session_stop")
             # The session's folder, with the profile launch made in it, goes when the session ends.
