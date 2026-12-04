@@ -143,10 +143,12 @@ the agent's args:
 | Cursor, Windsurf, Slack, Discord, Obsidian, Notion, Figma | `--user-data-dir=<folder>` |
 
 The folders are under `%LOCALAPPDATA%\doppeldesk\hidden\<server's process id>\profiles`. An agent may give a folder of
-its own (`--user-data-dir=<folder>`, once and written exactly so) to keep a profile beyond the session; another spelling
-of the switch is refused, as programs differ in which spelling they take.
+its own (`--user-data-dir=<folder>`, for Firefox `-profile <folder>`; once and written exactly so) to keep a profile
+beyond the session; another spelling of the switch is refused, as programs differ in which spelling they take.
 
-Explorer and Office cannot be separated this way; use the Sandbox backend for them.
+Explorer and Office cannot be separated this way, nor can an Edge whose profile folder your organization sets by
+policy (UserDataDir) or a portable VS Code (a `data` folder beside `Code.exe`): those use that folder whatever is
+given. Use the Sandbox backend for them.
 
 To make the hidden desktop the default where Windows Sandbox is available too (so the agent can use your installed
 programs and files), set `DOPPEL_BACKEND=hidden` in the MCP server's environment (Claude Code:

@@ -138,10 +138,11 @@ Electron 앱에 세션 전용 프로필 폴더를 붙여 별도 인스턴스로 
 | Cursor, Windsurf, Slack, Discord, Obsidian, Notion, Figma | `--user-data-dir=<folder>` |
 
 폴더는 `%LOCALAPPDATA%\doppeldesk\hidden\<서버 프로세스 번호>\profiles` 아래에 생깁니다. 세션 뒤에도 프로필을 남기려면
-에이전트가 직접 폴더를 줄 수 있습니다(`--user-data-dir=<folder>`, 한 번, 정확히 이 철자로). 같은 스위치를 다른 철자로 주면
-프로그램마다 받아들이는 철자가 달라서 거절됩니다.
+에이전트가 직접 폴더를 줄 수 있습니다(`--user-data-dir=<folder>`, Firefox는 `-profile <folder>`. 한 번, 정확히 이 철자로).
+같은 스위치를 다른 철자로 주면 프로그램마다 받아들이는 철자가 달라서 거절됩니다.
 
-탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 이것들에는 Sandbox 백엔드를 쓰세요.
+탐색기와 Office는 이렇게 떼어 낼 수 없습니다. 조직 정책(UserDataDir)으로 프로필 폴더가 정해진 Edge와 portable VS Code
+(`Code.exe` 옆에 `data` 폴더가 있는 것)도 마찬가지로, 무엇을 줘도 그 폴더를 씁니다. 이것들에는 Sandbox 백엔드를 쓰세요.
 
 Windows Sandbox를 쓸 수 있는 곳에서도 숨은 데스크탑을 기본으로 하려면(에이전트가 설치된 프로그램과 파일을 쓰게),
 MCP 서버 환경에 `DOPPEL_BACKEND=hidden`을 넣으세요(Claude Code:

@@ -113,8 +113,9 @@ Cursor, Slack...) a profile folder of the session's own, new and empty, and remo
 args, and Edge also gets `--inprivate` (a fresh Edge profile otherwise signs itself in with the user's Windows
 Microsoft account and syncs their favourites, history and passwords into it). The reply says what was added. Just
 launch them: `command: "msedge", args: ["--no-first-run", "<url>"]`. Launching the same program again in the session
-uses the same folder (its open instance takes the new window). Give `--user-data-dir=<folder>` yourself only to keep
-a profile beyond the session, once and written exactly so; another spelling of it is refused.
+uses the same folder (its open instance takes the new window). Give `--user-data-dir=<folder>` (Firefox:
+`"-profile", "<folder>"`, two arguments) yourself only to keep a profile beyond the session, once and written exactly
+so; another spelling of it is refused.
 
 A fresh profile (or InPrivate window) is signed out of everything. Explorer and Office cannot be separated this way; on the hidden
 desktop, do not open them, and ask for the Sandbox backend if the task needs them.
