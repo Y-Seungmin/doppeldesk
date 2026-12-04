@@ -231,14 +231,16 @@ fn wants_tab(h: HWND) -> bool {
     r.0 != 0 && code & (DLGC_WANTTAB | DLGC_WANTALLKEYS) != 0
 }
 
-/// A mark of the box's text, its length and a hash, only to tell whether it changed: the text itself (a password,
-/// perhaps) is not kept, shown or written anywhere. A password box gives no text to another program, so it never
-/// changes here. None when the box does not answer at once.
-fn text_mark(h: HWND) -> Option<(usize, u64)> {
-    use std::hash::{Hash, Hasher};
+/// How many tab characters the box's text holds, the only thing read of it: the text itself (a password, perhaps)
+/// is not kept, shown or written anywhere. A Tab that went into the box makes one more; a form that rewrites the box
+/// as it is left (upper case, trimmed) does not. A password box gives no text to another program: none, ever. None
+/// when the box does not answer at once.
+fn tabs_in(h: HWND) -> Option<usize> {
     let mut n = 0usize;
     let r = unsafe { SendMessageTimeoutW(h, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut n)) };
-    if r.0 == 0 {
+    // A length the program makes up (near isize::MAX) is not a buffer to make: over 1M chars reads as no answer,
+    // which stops at the Tab (the safe side).
+    if r.0 == 0 || n > 1 << 20 {
         return None;
     }
     let mut buf = vec![0u16; n + 1];
@@ -246,23 +248,22 @@ fn text_mark(h: HWND) -> Option<(usize, u64)> {
     let r = unsafe {
         SendMessageTimeoutW(h, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize), SMTO_ABORTIFHUNG, 200, Some(&mut got))
     };
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    buf[..got.min(n)].hash(&mut hash);
+    let tabs = buf[..got.min(n)].iter().filter(|&&u| u == 0x09).count();
     buf.fill(0);
-    (r.0 != 0).then_some((got, hash.finish()))
+    (r.0 != 0).then_some(tabs)
 }
 
 /// The box a Tab is posted to, as it was just before: once the Tab is handled it may be gone or busy. Its thread,
-/// and a mark of its text (`text_mark`) when it says it takes Tab (`wants_tab`), else None.
+/// and its tab characters (`tabs_in`) when it says it takes Tab (`wants_tab`), else None.
 struct TabFrom {
     h: HWND,
     tid: u32,
-    text: Option<(usize, u64)>,
+    tabs: Option<usize>,
 }
 
 impl TabFrom {
     fn of(h: HWND) -> Self {
-        TabFrom { h, tid: unsafe { GetWindowThreadProcessId(h, None) }, text: if wants_tab(h) { text_mark(h) } else { None } }
+        TabFrom { h, tid: unsafe { GetWindowThreadProcessId(h, None) }, tabs: if wants_tab(h) { tabs_in(h) } else { None } }
     }
 }
 
@@ -279,16 +280,20 @@ fn focus_in(tid: u32) -> Option<HWND> {
 const TAB_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Where the text after a Tab posted to the box `b` goes: the box the focus moved to, or the same box when the Tab
-/// went into it (a box that says it takes Tab, whose text changed). Neither within TAB_WAIT: an error, and the rest
-/// is not typed, since it could go into the box before the Tab, a password into the user box.
+/// went into it (a box that says it takes Tab, with one more tab character in it). Neither within TAB_WAIT: an
+/// error, and the rest is not typed, since it could go into the box before the Tab, a password into the user box.
 fn after_tab(b: &TabFrom) -> Result<HWND, String> {
     let start = std::time::Instant::now();
     loop {
         if let Some(now) = focus_in(b.tid).filter(|&f| f != b.h) {
             return Ok(now);
         }
-        if b.text.is_some() && text_mark(b.h).is_some_and(|m| Some(m) != b.text) {
-            return Ok(b.h);
+        if let Some(before) = b.tabs
+            && tabs_in(b.h).is_some_and(|t| t > before)
+        {
+            // The read comes back once the app has handled the Tab: a form that rewrote the box as it was left may
+            // have moved the focus on since the look above.
+            return Ok(focus_in(b.tid).filter(|&f| f != b.h).unwrap_or(b.h));
         }
         if start.elapsed() >= TAB_WAIT {
             return Err("stopped at a Tab: in 2 s the focus did not leave the box, and the box did not show that it \
