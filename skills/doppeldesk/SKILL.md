@@ -122,12 +122,14 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
 
 ## Hidden-desktop limits
 
-- Clicks reach browsers, Electron apps, standard Windows controls and Godot 4. Apps that take the mouse button's
-  state from the real mouse miss what they use it for: Tk misses clicks and drags (use the keyboard there: `tab`
-  moves the focus, then `type_text`), Godot 4 part of a drag (a slider moves partway, a text selection does not
-  grow), and a game may not follow the pointer. Where that blocks the task, say it needs the Sandbox. A few
-  programs read the keyboard themselves and ignore keys too (Blender). A window drawn with Vulkan or OpenGL (many
-  games, Blender) can come out blank in a screenshot: say so rather than guess what it shows.
+- Clicks reach browsers, Electron apps, standard Windows controls and Godot 4. Apps that take the mouse button's state
+  from the real mouse miss what they use it for: Tk misses clicks and drags (use the keyboard there: `tab` moves the
+  focus, then `type_text`), Godot 4 part of a drag (a slider follows a left drag, but a text selection does not grow
+  and a middle or right drag does nothing), and a game may not follow the pointer. Where that blocks the task, say it
+  needs the Sandbox. A few programs read the keyboard themselves and ignore keys too (Blender). A window drawn with
+  OpenGL, or with Vulkan in some apps, comes out blank or grey in a screenshot: launch such an app with its Vulkan or
+  D3D12 option (Blender `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); if you cannot, say so rather than
+  guess what it shows.
 - `drag` works inside a window (sliders, selections, resizing) in browsers, Electron apps and standard controls;
   dragging between windows or apps does not.
 - Where a click lands is worked out from window rectangles, not the real hit test: a see-through part of a layered
