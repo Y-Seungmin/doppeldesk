@@ -344,7 +344,7 @@ try:
     call(c, "wait_for", title="dd ticking", timeout_ms=30000)
     took, ack, (err, t), secs = waiting({"idle": True, "quiet_ms": 500, "timeout_ms": 20000}, 1.5)
     check("asked for while wait_for waits for a still screen, the control is given at once", held(ack) and took < 1, "%.2f s %s" % (took, ack))
-    check("... and wait_for stops at once with an error that says why", err and "the person asked for control" in t and secs < 3, "%.1f s %s" % (secs, t[:140]))
+    check("... and wait_for stops at once with an error that says why", err and "a person asked for control" in t and "hand_off says whether they have it" in t and secs < 3, "%.1f s %s" % (secs, t[:140]))
     hand_back()
 finally:
     c.call("session_stop"); c.p.stdin.close(); c.p.wait(10)

@@ -146,7 +146,7 @@ pub fn wait_idle(quiet: Duration, timeout: Duration, hidden: bool, stop: impl Fn
     loop {
         if stop() {
             return Err(format!(
-                "stopped waiting after {:.1} s: the person asked for control of the agent desktop at a viewer. Wait for them to hand it back: hand_off with wait_s waits",
+                "stopped waiting after {:.1} s: a person asked for control of the agent desktop at a viewer. hand_off says whether they have it; with wait_s it waits until they hand it back",
                 t0.elapsed().as_secs_f64()
             ));
         }
