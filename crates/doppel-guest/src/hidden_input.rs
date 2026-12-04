@@ -3,7 +3,10 @@
 //! What follows from that (measured in the spike, see README):
 //!   - Chromium/Electron and most controls take coordinates from the message, so clicks work.
 //!   - Standard Win32 buttons get BM_CLICK, which does not depend on the cursor.
-//!   - Apps that read the real cursor (GetCursorPos) or raw input, such as Tk and games, do not see clicks.
+//!   - Apps that take the button state from the real mouse (GetKeyState(VK_LBUTTON)) do not see clicks or drags:
+//!     Tk (measured 2026-12-04). Godot 4 takes a click from the message, but a drag's moves carry no button there.
+//!   - GetCursorPos fails on this desktop, so a pointer position an app reads for itself is garbage (Tk, Godot).
+//!   - Some programs read the keyboard themselves and ignore key messages (Blender).
 
 use std::sync::Mutex;
 

@@ -122,8 +122,11 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
 
 ## Hidden-desktop limits
 
-- Clicks reach browsers, Electron apps and standard Windows controls. Apps that read the real cursor (games, some
-  custom-drawn programs) may ignore them: use the keyboard there, or say the task needs the Sandbox.
+- Clicks reach browsers, Electron apps, standard Windows controls and Godot 4. Apps that read the real mouse button
+  (Tk) ignore clicks and drags: use the keyboard there (`tab` moves the focus, then `type_text`), or say the task
+  needs the Sandbox. In a game a drag, or anything that follows the pointer, may not work. A few programs read the
+  keyboard themselves and ignore keys too (Blender). A window drawn with Vulkan or OpenGL (many games, Blender) can
+  come out blank in a screenshot: say so rather than guess what it shows.
 - `drag` works inside a window (sliders, selections, resizing); dragging between windows or apps does not.
 - Where a click lands is worked out from window rectangles, not the real hit test: a see-through part of a layered
   overlay window (a click-through effect, a shaped window) still takes the click there, while on a real screen it

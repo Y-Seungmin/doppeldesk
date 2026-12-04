@@ -1,6 +1,6 @@
 //! Refs to UI Automation elements that ui_tree printed (`@4.12` = snapshot 4, element 12), and the actions that take
 //! one. Acting on the element itself (Invoke, Toggle, Select, Expand, SetValue) needs no pointer and no focus, so it
-//! works on the hidden desktop even in apps that read the real cursor. A ref from a snapshot older than the last few,
+//! works on the hidden desktop even in apps that read the real mouse. A ref from a snapshot older than the last few,
 //! or to an element that has gone, is refused rather than guessed.
 
 use std::cell::RefCell;
