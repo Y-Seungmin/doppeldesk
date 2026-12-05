@@ -92,6 +92,7 @@ if ($Exe) {
         'Remove-InstallDir' = 'if ($env:DOPPEL_TEST_DIR -and $path -eq $env:DOPPEL_TEST_DIR) { throw "injected: remove $path" }'
         'Remove-InstallFile' = 'if ($env:DOPPEL_TEST_REMOVE -and $path -like $env:DOPPEL_TEST_REMOVE) { throw "injected: remove $path" }'
         'Set-UserPath' = 'if ($env:DOPPEL_TEST_PATH) { throw "injected: PATH" }'
+        'Get-DirEntries' = '$script:lists++; if ("$script:lists" -eq $env:DOPPEL_TEST_LIST) { throw "injected: list $path" }'
     }
     $src = [IO.File]::ReadAllText($script)
     $tree = [Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
@@ -114,7 +115,7 @@ if ($Exe) {
     [IO.File]::WriteAllText($faulty, $src, (New-Object Text.UTF8Encoding $true))
     $env:DOPPEL_TEST_LOG = Join-Path $work 'moves.log'
     $setFaults = { param([hashtable]$on)
-        foreach ($n in 'MOVES', 'COPY', 'DIR', 'PATH', 'REMOVE') { Remove-Item "Env:DOPPEL_TEST_$n" -ErrorAction SilentlyContinue }
+        foreach ($n in 'MOVES', 'COPY', 'DIR', 'PATH', 'REMOVE', 'LIST') { Remove-Item "Env:DOPPEL_TEST_$n" -ErrorAction SilentlyContinue }
         foreach ($k in $on.Keys) { Set-Item "Env:DOPPEL_TEST_$k" $on[$k] }
         Remove-Item -LiteralPath $env:DOPPEL_TEST_LOG -ErrorAction SilentlyContinue
     }
@@ -458,6 +459,14 @@ if ($Exe) {
         $toldOk = $out -match 'terminals opened from now on find it' -and $out -notmatch 'see the warning'
         Check 'PATH changed: the message says new terminals find it' $toldOk $true
         Check 'a file of an earlier release cannot be removed: the new program is in, PATH not; run again, all of it' ($half -and (& $names $fresh) -eq '.doppeldesk,doppel.exe' -and (& $onKey $fresh)) $true
+        # The copies moved aside cannot be listed at the end (the folder's third listing over an install: after the
+        # look at what is in it and whether it is empty): a warning, and the rest is done, PATH too.
+        $listed = Join-Path $work 'listed'
+        $null = & $run @('-Exe', $exePath, '-Dir', $listed, '-NoPath')
+        & $setFaults @{ LIST = '3' }
+        $out = & $runFile $faulty @('-Exe', $exePath, '-Dir', $listed)
+        & $setFaults @{}
+        Check 'the copies moved aside cannot be listed at the end: a warning, and PATH is changed all the same' ($out -match 'could not be listed' -and $out -match 'Installed to' -and (& $prog $listed) -eq $newProg -and (& $onKey $listed)) $true
         # The tray's start with Windows: kept while it starts a doppel elsewhere; taken out with the install it starts.
         $runs = Join-Path $work 'runs'
         $null = & $runFile $faulty @('-Exe', $exePath, '-Dir', $runs, '-NoPath')

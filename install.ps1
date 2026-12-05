@@ -411,8 +411,9 @@ param(
             }
         } catch { & $stop 'removing the files of an earlier release' $_ 'Run this again to finish.' }
         # The copies moved aside, by this install and earlier ones, that nothing runs from any more (one that still
-        # runs stays until a later install).
-        foreach ($rel in @(Get-AsideCopies $Dir)) { Remove-Item -LiteralPath (Join-Path $Dir $rel) -Force -ErrorAction SilentlyContinue }
+        # runs stays until a later install). The new program is in already: when they cannot be listed, a warning.
+        try { foreach ($rel in @(Get-AsideCopies $Dir)) { Remove-Item -LiteralPath (Join-Path $Dir $rel) -Force -ErrorAction SilentlyContinue } }
+        catch { Write-Warning "the copies moved aside could not be listed ($($_.Exception.Message)); a later install takes them away" }
         try { $onPath = if ($NoPath) { $false } else { Set-UserPath $Dir $true } }
         catch { & $stop 'changing PATH' $_ 'Run this again, or add the folder to PATH yourself.' }
 
