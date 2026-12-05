@@ -1,9 +1,9 @@
-# Checks of install.ps1 that touch nothing of the user's: how it edits a PATH (a string in, a string out), and how
-# it reads and writes the value in the registry, on a key of its own that is deleted afterwards. Then, given a
-# release's doppel.exe (its .sha256 beside it), an install from it into a temporary folder (PATH left alone), a
-# second install over a running doppel, refused exes, an install over one of an earlier release (a zip's files),
-# and the uninstall; and the same run from a copy of install.ps1 whose operations on the folder fail where a check
-# turns a fault on (DOPPEL_TEST_* variables), its PATH a registry key of the test's own.
+# Checks of install.ps1 that touch nothing of the user's: how it edits a PATH (a string in, a string out), and how it
+# reads and writes the value in the registry, on a key of its own that is deleted afterwards. Then, given a release's
+# doppel.exe (its .sha256 beside it), an install from it into a temporary folder (PATH left alone), installs over
+# doppels that still run (from each copy moved aside), refused exes, an install over one of an earlier release (a
+# zip's files), and the uninstall; and the same run from a copy of install.ps1 whose operations on the folder fail
+# where a check turns a fault on (DOPPEL_TEST_* variables), its PATH a registry key of the test's own.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_test.ps1 [-Exe dist\doppel.exe]
 param([string]$Exe)
 $ErrorActionPreference = 'Stop'
@@ -81,6 +81,7 @@ if ($Exe) {
     # Its errors are read as text: a refused exe is what is checked. One line: a long message wraps mid-word.
     $run = { param($a) $ErrorActionPreference = 'Continue'; (& powershell -NoProfile -ExecutionPolicy Bypass -File $script @a 2>&1 | Out-String) -replace "`r?`n", '' }
     $runFile = { param($file, $a) $ErrorActionPreference = 'Continue'; (& powershell -NoProfile -ExecutionPolicy Bypass -File $file @a 2>&1 | Out-String) -replace "`r?`n", '' }
+    $names = { param($dir) (@(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object Name | Sort-Object) -join ',') }
     # install.ps1 with faults that a check turns on, and nothing else of it changed: a line first in the body of
     # each operation on the folder, which fails it when its variable says so (a rename by its number, and the
     # renames are written down in order), and Set-UserPath's key is one of the test's own.
@@ -125,14 +126,40 @@ if ($Exe) {
         Check 'install from the exe: doppel.exe and the mark, nothing else' ((Test-Path (Join-Path $to 'doppel.exe')) -and $out -match 'sha256 ok' -and (@(Get-ChildItem -LiteralPath $to -Force | ForEach-Object Name | Sort-Object) -join ',') -eq '.doppeldesk,doppel.exe') $true
         $v = & (Join-Path $to 'doppel.exe') --version
         # A doppel that runs: an MCP server waiting on its input, as an agent keeps it.
-        $si = New-Object Diagnostics.ProcessStartInfo (Join-Path $to 'doppel.exe'), 'mcp'
-        $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
-        $p = [Diagnostics.Process]::Start($si)
+        $mcpFrom = { param($dir)
+            $si = New-Object Diagnostics.ProcessStartInfo (Join-Path $dir 'doppel.exe'), 'mcp'
+            $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+            [Diagnostics.Process]::Start($si)
+        }
+        # What an install said (installed, or what it could not remove) and what the folder holds then.
+        $state = { param($out) "$(if ($out -match 'Installed to') { 'installed' } elseif ($out -match '[^\\]+ could not be removed') { $Matches[0] } else { 'stopped' }): $(& $names $to)" }
+        $want = { param([string[]]$aside) "installed: $((@('.doppeldesk', 'doppel.exe') + @($aside) | Where-Object { $_ } | Sort-Object) -join ',')" }
+        $running = New-Object Collections.ArrayList
+        try {
+            $p = & $mcpFrom $to
+            [void]$running.Add($p)
+            $out = & $run @('-Exe', $exePath, '-Dir', $to, '-NoPath')
+            Check 'install again over a doppel that runs' ($out -match 'sha256 ok' -and (& (Join-Path $to 'doppel.exe') --version) -eq $v) $true
+            $held = -not $p.HasExited -and (Test-Path (Join-Path $to 'doppel.old.exe'))
+            Check 'the running one was moved aside' $held $true
+            # Upgraded again and again, the agents not restarted in between: a doppel runs from each copy moved
+            # aside. Each install finishes; a copy that runs stays (the next one moved aside takes the next free
+            # name), and one that no longer runs is taken away by the next install.
+            [void]$running.Add((& $mcpFrom $to))
+            $out = & $run @('-Exe', $exePath, '-Dir', $to, '-NoPath')
+            Check 'upgraded again while the doppel moved aside last time still runs, and the one moved aside now: both stay' (& $state $out) (& $want 'doppel.old.exe', 'doppel.old1.exe')
+            [void]$running.Add((& $mcpFrom $to))
+            $out = & $run @('-Exe', $exePath, '-Dir', $to, '-NoPath')
+            Check 'and again, three generations running: the third under the next free name' (& $state $out) (& $want 'doppel.old.exe', 'doppel.old1.exe', 'doppel.old2.exe')
+            $running[1].Kill(); $running[1].WaitForExit()
+            $out = & $run @('-Exe', $exePath, '-Dir', $to, '-NoPath')
+            Check 'the one between no longer runs: the next install takes it away, and the copy it moved aside itself' (& $state $out) (& $want 'doppel.old.exe', 'doppel.old2.exe')
+            Check '(the installs stopped none of the doppels that run)' (@($running | Where-Object { $_.HasExited }).Count) 1
+        } finally {
+            foreach ($q in $running) { if (-not $q.HasExited) { $q.Kill() }; $q.WaitForExit() }
+        }
         $out = & $run @('-Exe', $exePath, '-Dir', $to, '-NoPath')
-        Check 'install again over a doppel that runs' ($out -match 'sha256 ok' -and (& (Join-Path $to 'doppel.exe') --version) -eq $v) $true
-        $held = -not $p.HasExited -and (Test-Path (Join-Path $to 'doppel.old.exe'))
-        Check 'the running one was moved aside' $held $true
-        $p.Kill(); $p.WaitForExit()
+        Check 'none runs any more: the next install takes every copy moved aside away' (& $state $out) (& $want)
         Copy-Item -LiteralPath $exePath (Join-Path $work 'bad.exe')
         Set-Content -LiteralPath (Join-Path $work 'bad.exe.sha256') ('0' * 64 + '  doppel.exe')
         $out = & $run @('-Exe', (Join-Path $work 'bad.exe'), '-Dir', (Join-Path $work 'no'), '-NoPath')
@@ -149,6 +176,13 @@ if ($Exe) {
         & $refused 'nor does the uninstall' $to @('-Uninstall', '-Dir', $to, '-NoPath')
         Check '(the file and the install are as they were)' ((Get-Content (Join-Path $to 'README.old.md')) -eq 'mine' -and (Get-FileHash (Join-Path $to 'doppel.exe')).Hash -eq $before) $true
         Remove-Item -LiteralPath (Join-Path $to 'README.old.md')
+        # Only the names an install gives a copy it moves aside are doppeldesk's: not one numbered otherwise, nor
+        # with a digit other than 0-9, nor in another case.
+        foreach ($f in 'doppel.old01.exe', "doppel.old$([char]0x661).exe", 'doppel.OLD1.exe') {
+            Set-Content -LiteralPath (Join-Path $to $f) 'mine'
+            & $refused "a file named $($f -replace [char]0x661, '<U+0661>') is not doppeldesk's" $to @('-Exe', $exePath, '-Dir', $to, '-NoPath')
+            Remove-Item -LiteralPath (Join-Path $to $f)
+        }
         $mine = Join-Path $work 'mine'
         New-Item -ItemType Directory -Path (Join-Path $mine 'doppeldesk') | Out-Null
         Set-Content -LiteralPath (Join-Path $mine 'doppeldesk\SKILL.md') 'mine'
@@ -193,8 +227,10 @@ if ($Exe) {
         $lock = [IO.File]::Open((Join-Path $to 'THIRD-PARTY-NOTICES.txt'), 'Open', 'Read', 'Read')
         try { $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath') } finally { $lock.Close() }
         Check 'an uninstall that stops part way leaves the mark (the programs, removed first, are gone)' ($out -match 'removing the files failed' -and -not (Test-Path (Join-Path $to 'doppel.exe')) -and (Test-Path (Join-Path $to 'THIRD-PARTY-NOTICES.txt')) -and (Test-Path (Join-Path $to '.doppeldesk'))) $true
+        # Copies moved aside that nothing runs from any more go with the rest.
+        foreach ($f in 'doppel.old.exe', 'doppel.old7.exe', 'doppel-guest.old2.exe') { Set-Content -LiteralPath (Join-Path $to $f) 'moved aside' }
         $out = & $run @('-Uninstall', '-Dir', $to, '-NoPath')
-        Check 'uninstall removes the install and its folder, and says nothing of PATH it did not touch' ((-not (Test-Path $to)) -and $out -notmatch 'from your PATH') $true
+        Check 'uninstall removes the install, the copies moved aside, and its folder, and says nothing of PATH it did not touch' ((-not (Test-Path $to)) -and $out -notmatch 'from your PATH') $true
         # Relative to where PowerShell is, not to the process's working folder (run in one session that moves).
         # The paths reach that session in variables, so a quote in one (O'Brien) is only a character.
         $quoted = Join-Path $work "O'Brien"
@@ -299,8 +335,8 @@ if ($Exe) {
         $left = @(Get-ChildItem -LiteralPath $old -Force | ForEach-Object Name | Sort-Object) -join ','
         Check 'over an earlier release: doppel.exe and the mark are left, its other files gone' ($out -match 'once they are restarted' -and $left -eq '.doppeldesk,doppel.exe' -and (Get-FileHash -LiteralPath (Join-Path $old 'doppel.exe')).Hash -eq (Get-FileHash -LiteralPath $exePath).Hash) $true
         # Its guest still running (a session of a doppel started before runs it; here the release's exe run under
-        # that name, which makes it a guest on a mailbox of the test's): moved aside, and taken away by the next
-        # install once it has ended.
+        # that name, which makes it a guest on a mailbox of the test's): moved aside, kept by an install run again
+        # while it runs, and taken away by the next install once it has ended.
         $old2 = Join-Path $work 'old2'
         & $earlier $old2
         Copy-Item -LiteralPath $exePath -Destination (Join-Path $old2 'doppel-guest.exe') -Force
@@ -311,9 +347,11 @@ if ($Exe) {
             for ($i = 0; $i -lt 100 -and -not (Test-Path (Join-Path $box 'ready.json')); $i++) { Start-Sleep -Milliseconds 100 }
             $out = & $run @('-Exe', $exePath, '-Dir', $old2, '-NoPath')
             $aside = (Test-Path (Join-Path $box 'ready.json')) -and (Test-Path (Join-Path $old2 'doppel-guest.old.exe')) -and -not (Test-Path (Join-Path $old2 'doppel-guest.exe'))
+            $out = & $run @('-Exe', $exePath, '-Dir', $old2, '-NoPath')
+            $kept = $out -match 'Installed to' -and -not $g.HasExited -and (Test-Path (Join-Path $old2 'doppel-guest.old.exe'))
         } finally { if (-not $g.HasExited) { $g.Kill() }; $g.WaitForExit() }
         $null = & $run @('-Exe', $exePath, '-Dir', $old2, '-NoPath')
-        Check 'an earlier release''s guest that runs is moved aside, then gone with the next install' ($aside -and (@(Get-ChildItem -LiteralPath $old2 -Force | ForEach-Object Name | Sort-Object) -join ',') -eq '.doppeldesk,doppel.exe') $true
+        Check 'an earlier release''s guest that runs is moved aside, kept by an install run again meanwhile, then gone with the next install' ($aside -and $kept -and (& $names $old2) -eq '.doppeldesk,doppel.exe') $true
         # The uninstall takes such a folder too, a skill folder marked read-only with it.
         $ro = Join-Path $work 'ro'
         & $earlier $ro
@@ -334,9 +372,8 @@ if ($Exe) {
         $hashOf = { param($dir, $name) $f = Join-Path $dir $name; if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f).Hash } else { 'none' } }
         $prog = { param($dir) & $hashOf $dir 'doppel.exe' }
         $newProg = (Get-FileHash -LiteralPath $exePath).Hash
-        $leftover = { param($dir) @('doppel.old.exe', 'doppel-guest.old.exe', 'doppel.new.exe', 'doppel-guest.new.exe' | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) }) }
+        $leftover = { param($dir) @(Get-ChildItem -LiteralPath $dir -Force -Name | Where-Object { $_ -cmatch '\.(old[0-9]*|new)\.exe\z' }) }
         $makeOld = { param($dir) [IO.File]::AppendAllText((Join-Path $dir 'doppel.exe'), 'old') }
-        $names = { param($dir) (@(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object Name | Sort-Object) -join ',') }
 
         # I6 and RB1..RB4: over an install made different (so the two releases can be told apart), each of the two
         # renames fails once: the old program is back, nothing left beside.
@@ -374,15 +411,16 @@ if ($Exe) {
         & $setFaults @{ COPY = '*doppel.new.exe' }
         $out = & $runFile $faulty @('-Exe', $exePath, '-Dir', $up, '-NoPath')
         Check 'over an install, the new program cannot be written: the old one is as it was' ($out -match 'writing the new program failed' -and (& $prog $up) -eq $oldProg -and -not (& $leftover $up)) $true
-        # I4: a copy left by an earlier run, and an old copy still in use: the run stops, and does not take away
-        # what it did not write.
+        # I4: a copy left by an earlier run, and an old copy still in use (held open): the install finishes, the copy
+        # left is gone, the old copy stays until an install finds it unused.
         Set-Content -LiteralPath (Join-Path $up 'doppel-guest.new.exe') 'left'
         Set-Content -LiteralPath (Join-Path $up 'doppel.old.exe') 'in use'
         & $setFaults @{}
         $lock = [IO.File]::Open((Join-Path $up 'doppel.old.exe'), 'Open', 'Read', 'Read')
         try { $out = & $run @('-Exe', $exePath, '-Dir', $up, '-NoPath') } finally { $lock.Close() }
-        Check 'an old copy in use stops the run, and the copy it did not write stays' ($out -match 'doppel.old.exe could not be removed' -and (Get-Content (Join-Path $up 'doppel-guest.new.exe')) -eq 'left' -and (& $prog $up) -eq $oldProg) $true
-        Remove-Item -LiteralPath (Join-Path $up 'doppel-guest.new.exe'), (Join-Path $up 'doppel.old.exe')
+        $inUse = $out -match 'Installed to' -and (& $prog $up) -eq $newProg -and (& $names $up) -eq '.doppeldesk,doppel.exe,doppel.old.exe' -and (Get-Content (Join-Path $up 'doppel.old.exe')) -eq 'in use'
+        $null = & $run @('-Exe', $exePath, '-Dir', $up, '-NoPath')
+        Check 'an old copy in use: the install finishes, the copy left is gone, the old one stays until the next install' ($inUse -and (& $names $up) -eq '.doppeldesk,doppel.exe') $true
         # RB on a new folder: the new doppel.exe cannot be put in: nothing was installed, and the folder is gone again.
         $first = Join-Path $work 'first'
         & $setFaults @{ MOVES = '1' }

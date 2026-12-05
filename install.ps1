@@ -88,12 +88,12 @@ param(
 
     # The folder holds doppeldesk's files and nothing else: the release's program, doppel.exe, the files releases up
     # to 0.2.1 put beside it (the guest was a program of its own then: doppel-guest.exe, and the documents and the
-    # skill's two folders), the copies an install makes of a program while it replaces it (<name>.old<.ext> moved
-    # aside, <name>.new<.ext> written before going in), and the mark (.doppeldesk, an empty file the release does not
-    # have) that says the folder is doppeldesk's. What else is there, a folder in place of a file, or a link
-    # (junction, symbolic link) anywhere, and the folder is not touched at all: no file of anyone else's can be
-    # written over or removed, and nothing outside it can be reached through it. A name counts as the release spells
-    # it, case and all: a folder may tell case apart (SKILLS beside skills).
+    # skill's two folders), the copies an install makes of a program while it replaces it (<name>.new<.ext> written
+    # before going in, <name>.old<.ext> moved aside, numbered while an earlier one is there: below), and the mark
+    # (.doppeldesk, an empty file the release does not have) that says the folder is doppeldesk's. What else is
+    # there, a folder in place of a file, or a link (junction, symbolic link) anywhere, and the folder is not touched
+    # at all: no file of anyone else's can be written over or removed, and nothing outside it can be reached through
+    # it. A name counts as the release spells it, case and all: a folder may tell case apart (SKILLS beside skills).
     $main, $oldHelper = 'doppel.exe', 'doppel-guest.exe'
     $programs = @($main)
     # What an earlier release put there: taken away by an install (the old guest moved aside, as it may still run a
@@ -102,7 +102,20 @@ param(
     $folders = @('skills', 'skills\doppeldesk')
     $files = @($main, $oldHelper) + $oldDocs
     function Get-AsideName([string]$rel, [string]$as = 'old') { [IO.Path]::ChangeExtension($rel, ".$as" + [IO.Path]::GetExtension($rel)) }
-    $copies = @(@($main, $oldHelper) | ForEach-Object { Get-AsideName $_; Get-AsideName $_ 'new' })
+    # Written before going in: one that is there was left by an install that stopped.
+    $copies = @(@($main, $oldHelper) | ForEach-Object { Get-AsideName $_ 'new' })
+    # Moved aside, as a doppel may still run from it (a program that runs can be renamed, not removed):
+    # <name>.old<.ext>, or while that one is there <name>.old1<.ext>, .old2 and on, the first free name. Each goes at
+    # the end of an install once nothing runs from it; one that still runs stays for a later install, however many.
+    function Test-AsideCopy([string]$rel) {
+        @(@($main, $oldHelper) | Where-Object { $rel -cmatch ('^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($_)) + '\.old([1-9][0-9]*)?' + [regex]::Escape([IO.Path]::GetExtension($_)) + '\z') }).Count -gt 0
+    }
+    function Get-AsideCopies([string]$dir) { @(Get-DirEntries $dir | Where-Object { -not $_.PSIsContainer -and (Test-AsideCopy $_.Name) } | ForEach-Object { $_.Name }) }
+    function Get-FreeAsideName([string]$dir, [string]$rel) {
+        $name = Get-AsideName $rel
+        for ($n = 1; Test-Path -LiteralPath (Join-Path $dir $name); $n++) { $name = Get-AsideName $rel "old$n" }
+        $name
+    }
     $mark = '.doppeldesk'
     $mayBe = @($files) + $copies + $mark
     $isLink = { param($item) [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
@@ -201,8 +214,8 @@ param(
         while ($next.Count) {
             foreach ($item in @(Get-DirEntries $next.Dequeue())) {
                 $rel = $item.FullName.Substring($root.Length + 1)
-                $known = if ($item.PSIsContainer) { $folders } else { $mayBe }
-                if ((& $isLink $item) -or -not (& $holds $known $rel) -or ($rel -ceq $mark -and $item.Length)) { return @($rel) }
+                $ours = if ($item.PSIsContainer) { & $holds $folders $rel } else { (& $holds $mayBe $rel) -or (Test-AsideCopy $rel) }
+                if ((& $isLink $item) -or -not $ours -or ($rel -ceq $mark -and $item.Length)) { return @($rel) }
                 if ($item.PSIsContainer) { $next.Enqueue($item.FullName) }
             }
         }
@@ -257,7 +270,7 @@ param(
         # the mark: until then the folder stays doppeldesk's, so an uninstall that stops at any step is finished by
         # running it again. Last the folder, empty.
         try {
-            foreach ($rel in $copies + $programs + @($oldHelper) + $oldDocs) {
+            foreach ($rel in @(Get-AsideCopies $Dir) + $copies + $programs + @($oldHelper) + $oldDocs) {
                 $p = Join-Path $Dir $rel
                 if (Test-Path -LiteralPath $p) { Remove-InstallFile $p }
             }
@@ -345,12 +358,12 @@ param(
         }
         try {
             if ($madeMark) { New-Item -ItemType File -Path $markPath | Out-Null; [void]$did.Add("wrote $markPath") }
-            # Copies an install left (moved aside by the last one, or written by one that stopped): gone before
-            # anything is written. One that a doppel still runs from stays, and nothing is done.
+            # Copies written by an install that stopped: gone before anything is written. One that cannot be removed
+            # (held open) stops the run, and nothing is done.
             foreach ($rel in $copies) {
                 $p = Join-Path $Dir $rel
                 try { if (Test-Path -LiteralPath $p) { Remove-InstallFile $p } }
-                catch { throw "$p could not be removed ($($_.Exception.Message)); a doppel started before the last install may still run from it: close it and run this again" }
+                catch { throw "$p could not be removed ($($_.Exception.Message)); close what holds it open and run this again" }
             }
             # The new program beside the old one: when it cannot be written, the install there is untouched. What is
             # at that name now is this run's (the copies there were removed above), part-written too.
@@ -369,14 +382,14 @@ param(
         # then not there at all, and running this again (or -Uninstall) finishes.
         $at = { param($name) Join-Path $Dir $name }
         $had = (Test-Path -LiteralPath (& $at $main)) -or (Test-Path -LiteralPath (& $at $oldHelper))
-        $movedMain = $false
+        $movedMain = $null
         try {
-            if (Test-Path -LiteralPath (& $at $main)) { Move-InstallFile (& $at $main) (Get-AsideName $main); $movedMain = $true }
+            if (Test-Path -LiteralPath (& $at $main)) { $aside = Get-FreeAsideName $Dir $main; Move-InstallFile (& $at $main) $aside; $movedMain = $aside }
             Move-InstallFile (& $at (Get-AsideName $main 'new')) $main
         } catch {
             $err = $_
             try {
-                if ($movedMain) { Move-InstallFile (& $at (Get-AsideName $main)) $main }
+                if ($movedMain) { Move-InstallFile (& $at $movedMain) $main }
             } catch {
                 & $stop 'putting the program in place' "$err; then putting the old one back: $_" "doppel.exe is $(if (-not (Test-Path -LiteralPath (& $at $main))) { 'not ' })in the folder now. Run this again to install, or with -Uninstall to remove it."
             }
@@ -387,7 +400,7 @@ param(
         # removed, then the skill's folders, empty by then. When one cannot be, the new program is in already and
         # running this again finishes.
         try {
-            if (Test-Path -LiteralPath (& $at $oldHelper)) { Move-InstallFile (& $at $oldHelper) (Get-AsideName $oldHelper) }
+            if (Test-Path -LiteralPath (& $at $oldHelper)) { Move-InstallFile (& $at $oldHelper) (Get-FreeAsideName $Dir $oldHelper) }
             foreach ($rel in $oldDocs) {
                 $p = Join-Path $Dir $rel
                 if (Test-Path -LiteralPath $p) { Remove-InstallFile $p }
@@ -397,9 +410,9 @@ param(
                 if (Test-Path -LiteralPath $p) { Remove-InstallDir $p }
             }
         } catch { & $stop 'removing the files of an earlier release' $_ 'Run this again to finish.' }
-        # The copies moved aside, now that nothing of theirs runs any more (one that still runs stays until the next
-        # install).
-        foreach ($rel in @($main, $oldHelper)) { Remove-Item -LiteralPath (Join-Path $Dir (Get-AsideName $rel)) -Force -ErrorAction SilentlyContinue }
+        # The copies moved aside, by this install and earlier ones, that nothing runs from any more (one that still
+        # runs stays until a later install).
+        foreach ($rel in @(Get-AsideCopies $Dir)) { Remove-Item -LiteralPath (Join-Path $Dir $rel) -Force -ErrorAction SilentlyContinue }
         try { $onPath = if ($NoPath) { $false } else { Set-UserPath $Dir $true } }
         catch { & $stop 'changing PATH' $_ 'Run this again, or add the folder to PATH yourself.' }
 
