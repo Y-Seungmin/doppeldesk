@@ -86,7 +86,7 @@ Codex and install the agent skill, run it with switches:
 doppeldesk`, and `-s local` in a project's folder where it was registered for that project, or `codex mcp remove
 doppeldesk`). `-Skill` puts the skill where Claude Code reads it
 (`~/.claude/skills`); for another agent run `doppel skill install --dir <its skills folder>`. Installing over a doppel
-that is running works: the running file is renamed aside and deleted by the next install; agents use the new one
+that is running works: the running file is renamed aside and deleted by the first install after the program running from it has ended; agents use the new one
 once restarted. doppeldesk's tray and window viewers that run from the folder are closed first, as by their own Quit
 or close button (the tray is started again after an install); one that does not close within 5 seconds stops the run
 before the folder is touched. `-Uninstall` closes nothing and removes nothing while an agent's MCP server runs from the
