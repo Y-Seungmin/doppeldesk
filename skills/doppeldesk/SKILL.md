@@ -129,8 +129,8 @@ desktop, do not open them, and ask for the Sandbox backend if the task needs the
   task, say it needs the Sandbox. A few programs read the keyboard themselves and ignore keys too (Blender). A window
   drawn with OpenGL, or with Vulkan in some apps, comes out black or grey in a screenshot (on the one Intel GPU
   tried, Blender's Vulkan shows, Godot's Vulkan and Minecraft Java's do not): launch such an app with an option that
-  shows (Blender `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); if it has none (Minecraft Java) or you
-  cannot, say so rather than guess what it shows.
+  shows (Blender `--gpu-backend vulkan`, Godot `--rendering-driver d3d12`); if none shows it (Minecraft Java there)
+  or you cannot, say so rather than guess what it shows.
 - `drag` works inside a window (sliders, selections, resizing) in browsers, Electron apps and standard controls;
   dragging between windows or apps does not.
 - Where a click lands is worked out from window rectangles, not the real hit test: a see-through part of a layered
